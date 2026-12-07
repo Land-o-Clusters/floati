@@ -262,7 +262,7 @@ class RecordingOwner:
         if admitted!=expected:
             if self.arm_bank is not None:
                 raise AssertionError("owned child launched without exact restored seed bytes")
-            if (argv[4] in {"consume","work-complete","inbox","node-drain","seat-board","wake-wait"}
+            if (argv[4] in {"consume","work-complete","inbox","node-drain","seat-board","wake-wait","ask"}
                     or (argv[4] in {"node-prep-clear","seat-teardown"}
                         and any(path.startswith(".inbox-prefix/") for path in admitted))):
                 expected=self.verify_inbox_clone(home,expected)

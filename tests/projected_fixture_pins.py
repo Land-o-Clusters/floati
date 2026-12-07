@@ -18,6 +18,8 @@ from tests.export_inventory import export_policy_is_present
 ROOT = Path(__file__).resolve().parents[1]
 PINS_RELATIVE = "tests/fixtures/projected-fixture-pins.v0.json"
 SOURCE_FIXTURE_DIGESTS = {
+    "tests/fixtures/bus-scale-census/attended-pairing-contract.v0.json":
+        "f0754d52e0786d434c16c61edac9fcb04ca5be8b9956bf45604c6fa750afe60a",
     "tests/fixtures/bus-scale-census/native-command-contract-dca44932.json":
         "cf70f08cec6725a53cb58066833495fa68a4b68e16c81bf5b0507b9b2f31889b",
     "tests/fixtures/bus-scale-census/native-command-contract-1f2f40f6.json":
@@ -34,6 +36,10 @@ SOURCE_FIXTURE_DIGESTS = {
         "c19992536c3309ca5dfa69ab1bf0ad89220bc6ace61b95d54c301c3ed0c85c3a",
     "tests/fixtures/bus-scale-census/native-command-amendment-0aeb5d0a.json":
         "1d564e1d88343cd278a709e56a90063b59615ec9bedae81c29b645872bb21140",
+    "tests/fixtures/bus-scale-census/native-command-amendment-422e614b.json":
+        "0e99b3cc1e47c53f2e9f220cea39f8ba5c8e8e440a0b03436c1c0bcf3c8a4c06",
+    "tests/fixtures/bus-scale-census/native-command-amendment-993dc54d.json":
+        "4bfd72ffd72ecb16a6592e760926d10de3ff5f6846f4a519bcbe3d09f31b3324",
     "tests/fixtures/node-spinup-command-contract.v0.json":
         "57c5fd86638fff7456513814f152d5abfe2102253e55fc60aeaa6093087d1e80",
     "tests/fixtures/update-prepare-command-contract.v0.json":

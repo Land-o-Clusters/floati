@@ -21,6 +21,7 @@ from floati.events import EventLog
 from floati.root import FloatiRoot
 from floati.seat_teardown_prefix import prefix_proof
 from tests.bus_scale_case_seeds import inventory
+from tests.bus_scale_control_outcomes import observe_control
 from tests.bus_scale_test_profile import banked_send_repository, full_scale_enabled, seed_counts
 from tests.harbor_bus_scale_expanded_observation import ADAPTER, ENTRY, RecordingOwner, load
 from tests.test_bus_scale_seat_teardown_boundary import ACTOR, SESSION, SOURCE, _inventory, _json
@@ -184,7 +185,7 @@ class SeatTeardownRefusalObservationTests(StableSourceFixture, unittest.TestCase
         self.assertEqual(seed_counts()[0], seed["events.jsonl"].count(b"\n"))
         place = self.place("positive-1k")
         owner = RecordingOwner(self.owner, seed)
-        result = self.adapter.expanded_observation(owner, CASE, self.pair, "1", self.workspace, place, ENTRY)
+        result = observe_control(self.adapter, owner, CASE, self.pair, "1", self.workspace, place, ENTRY)
         self.assertEqual({"exit_code": 0, "status": "ok", "effect": {
             "kind": "seat_teardown_completed", "count": 1}}, result["native"])
         self.assertEqual(seed_counts()[0], result["records"])
@@ -213,7 +214,7 @@ class SeatTeardownRefusalObservationTests(StableSourceFixture, unittest.TestCase
         self.assertFalse(EventLog(initial_root).unacked_ids(ACTOR))
         place = self.place("completed-10k")
         owner = RecordingOwner(self.owner, seed)
-        result = self.adapter.expanded_observation(owner, CASE, self.pair, "10", self.workspace, place, ENTRY)
+        result = observe_control(self.adapter, owner, CASE, self.pair, "10", self.workspace, place, ENTRY)
         self.assertEqual({"exit_code": 0, "status": "ok", "effect": {
             "kind": "seat_teardown_completed", "count": 1}}, result["native"])
         self.assertNotIn("disposition", result)

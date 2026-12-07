@@ -58,6 +58,28 @@ def _journal_constant(_value: str) -> object:
     raise ValueError("nonfinite journal value")
 
 
+def _check_cursor_row_depth(text: str) -> None:
+    """Bound containers before decoding, independently of the interpreter's recursion limit."""
+    depth = 0
+    quoted = escaped = False
+    for character in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+        elif character == '"':
+            quoted = True
+        elif character in "[{":
+            depth += 1
+            if depth > 64:
+                raise ValueError("Cursor journal row exceeds the JSON depth limit")
+        elif character in "]}":
+            depth -= 1
+
+
 def _session_summaries(observations: list[tuple]) -> list[Dict[str, object]]:
     """Aggregate source rows without confusing chronology with append order."""
     grouped: Dict[str, list[tuple]] = {}
@@ -125,8 +147,9 @@ def _cursor_publications(root: FloatiRoot, node: str, start: datetime, end: date
         try:
             if line_number == len(lines) and not data.endswith(b"\n"):
                 raise ValueError("incomplete row")
-            row = json.loads(raw.decode("utf-8"), object_pairs_hook=_journal_object,
-                parse_constant=_journal_constant)
+            text = raw.decode("utf-8")
+            _check_cursor_row_depth(text)
+            row = json.loads(text, object_pairs_hook=_journal_object, parse_constant=_journal_constant)
             if not isinstance(row, dict) or row.get("node") != node:
                 raise ValueError("foreign or malformed row")
             if "publication" not in row and "published_at" not in row:

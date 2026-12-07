@@ -6,7 +6,7 @@ durable action leaves a receipt, and repeated commands are idempotent under an
 explicit key. You never have to guess whether your own action worked — read
 the artifact and the receipt.
 
-Floati itself makes zero model calls and sends no telemetry. Its four counted
+Floati itself makes zero model calls and sends no telemetry. Its five counted
 outbound paths are explicit and fenced below; it is operable BY agents, but it
 does not contain one.
 

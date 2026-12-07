@@ -14,19 +14,56 @@ import resource
 import shutil
 import tempfile
 import unittest
+import zlib
 
 from floati import cli, send_prefix
 from floati.events import EventLog
 from floati.root import FloatiRoot
+from tests.bus_scale_census import _warm_fixture
 from tests.bus_scale_lifecycle_fixture import HELPER, fixture, load, raw_delta
 from tests.bus_scale_test_profile import StableSourceFixture
 from tests.temp_roots import REAL_TEMP_ROOT
 
 
 class NativeWarmCutCompositionTests(StableSourceFixture, unittest.TestCase):
+    def test_warm_proof_rejects_resealed_mail_projection_with_wrong_native_facts(self):
+        from tests.fixtures.bus_scale_census.bus_scale_prefix_effects import verify_warmed_clone
+        from floati.registry import Registry
+
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary:
+            home = Path(temporary).resolve() / "fleet"
+            root = FloatiRoot.open_direct_home(home, create=True)
+            for node in ("sender", "recipient"):
+                Registry(root).register(node, "worker")
+            EventLog(root).send("sender", "recipient", "floati", "a" * 40,
+                "note.md", "mail projection")
+            shutil.rmtree(home / ".send-prefix")
+            send_prefix.warm(root)
+            frozen = {path.relative_to(home).as_posix(): path.read_bytes()
+                      for path in home.rglob("*") if path.is_file()}
+            certificate = verify_warmed_clone(home, frozen)
+            self.assertTrue(certificate)
+            cache = home / ".send-prefix"
+            page = cache / "doctor-mail.bin"
+            manifest = cache / "doctor-mail.json"
+            old = page.read_bytes()
+            rows = json.loads(zlib.decompress(old[36:]))
+            next(row for row in rows if row is not None)[2] = "other-recipient"
+            compact = zlib.compress(send_prefix._bytes(rows))
+            forged = old[:32] + len(compact).to_bytes(4, "big") + compact
+            page.write_bytes(forged)
+            body = json.loads(manifest.read_bytes())["body"]
+            body["tail"] = hashlib.sha256(forged).hexdigest()
+            body["size"] = len(forged)
+            seal = hmac.digest((cache / "seal.key").read_bytes(),
+                               send_prefix._bytes(body), "sha256").hex()
+            manifest.write_bytes(send_prefix._bytes({"body": body, "seal": seal}))
+            with self.assertRaisesRegex(ValueError, "projection differs from native"):
+                verify_warmed_clone(home, frozen)
+            self.assertEqual(forged, page.read_bytes())
+
     def test_copied_fixture_warms_and_independently_certifies_only_the_exact_cut_bank(self):
         from floati.registry import Registry
-        from tests.bus_scale_census import _warm_fixture
         from tests.fixtures.bus_scale_census.bus_scale_cut_prefix_effects import CACHE
         from tests.fixtures.bus_scale_census.bus_scale_prefix_effects import verify_warmed_clone
 
@@ -71,11 +108,13 @@ class NativeWarmCutCompositionTests(StableSourceFixture, unittest.TestCase):
                         target.unlink()
             bank_path = clone / ".send-prefix/bank.bin"
             bank_raw = bank_path.read_bytes()
-            header = len(b"FLOATI-SEND-BANK\x00\x01") + 8
+            legacy_magic = b"FLOATI-SEND-BANK\x00\x01"
+            header = len(legacy_magic) + 8
             count = int.from_bytes(bank_raw[header - 8:header], "big")
+            start = header + 4 * (16384 + 1)
             members = []
             for index in range(count):
-                record = bank_raw[header + index * 44:header + (index + 1) * 44]
+                record = bank_raw[start + index * 44:start + (index + 1) * 44]
                 offset = int.from_bytes(record[32:40], "big")
                 length = int.from_bytes(record[40:], "big")
                 members.append((record[:32], bank_raw[offset:offset + length]))
@@ -87,12 +126,13 @@ class NativeWarmCutCompositionTests(StableSourceFixture, unittest.TestCase):
                 directory.extend(digest + offset.to_bytes(8, "big") + len(raw).to_bytes(4, "big"))
                 values.extend(raw)
                 offset += len(raw)
-            orphan_bank = bank_raw[:header - 8] + len(members).to_bytes(8, "big") + directory + values
+            orphan_bank = legacy_magic + len(members).to_bytes(8, "big") + directory + values
             corruptions = {
                 "header": b"!" + bank_raw[1:],
                 "count": bank_raw[:header - 8] + len(bank_raw).to_bytes(8, "big") + bank_raw[header:],
-                "offset": bank_raw[:header + 32] + bytes(8) + bank_raw[header + 40:],
-                "hash": bank_raw[:header] + bytes(32) + bank_raw[header + 32:],
+                "routing": bank_raw[:header] + b"\x01" + bank_raw[header + 1:],
+                "offset": bank_raw[:start + 32] + bytes(8) + bank_raw[start + 40:],
+                "hash": bank_raw[:start] + bytes(32) + bank_raw[start + 32:],
                 "truncated": bank_raw[:-1],
                 "trailing": bank_raw + b"unexplained",
                 "orphan": orphan_bank,
@@ -262,9 +302,14 @@ class NativePrefixEffectTests(unittest.TestCase):
             for fault, key, change in faults:
                 with self.subTest(fault=fault):
                     value = json.loads(after[".send-prefix/checkpoint.json"])
+                    projection = home / ".send-prefix/doctor-mail.json"
                     if fault == "generation":
                         original = value["payload"]["generation"]
                         value["payload"]["generation"] = ("0" if original[0] != "0" else "1") + original[1:]
+                        manifest = json.loads(projection.read_bytes())
+                        manifest["body"]["source"]["generation"] = value["payload"]["generation"]
+                        manifest["seal"] = hmac.digest(secret, send_prefix._bytes(manifest["body"]), "sha256").hex()
+                        projection.write_bytes(send_prefix._bytes(manifest))
                     elif fault == "baseline":
                         value["payload"]["mail_base_count"] = 0 if value["payload"]["mail_base_count"] else 1
                     else:
@@ -280,6 +325,8 @@ class NativePrefixEffectTests(unittest.TestCase):
                         self.assertEqual(forged, helper.snapshot(home), "rejection must preserve forged evidence")
                     finally:
                         path.write_bytes(after[".send-prefix/checkpoint.json"])
+                        if fault == "generation":
+                            projection.write_bytes(after[".send-prefix/doctor-mail.json"])
                         for target in nodes.iterdir():
                             if target.relative_to(home).as_posix() not in after:
                                 target.unlink()

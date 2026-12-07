@@ -155,6 +155,34 @@ class LaneWorkspaceCliTests(unittest.TestCase):
                             and row['source'] == 'territory_leases'
                             for row in unidentified['reasons']), unidentified)
 
+    def test_territory_refuses_a_future_start_inside_the_current_millisecond(self):
+        from floati.errors import ProtocolRefusal
+        from floati.territory import TerritoryLedger
+
+        current = datetime(2026, 11, 29, 12, 0, 0, 123400, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return current
+
+        _, opened = self.open_row()
+        ledger = TerritoryLedger(self.fixture.root)
+        path = opened["evidence"]["workspace"]
+        with patch("floati.territory.datetime", Clock):
+            with self.assertRaises(ProtocolRefusal) as caught:
+                ledger.declare("builder", [path], 600, "future",
+                               now=current + timedelta(microseconds=100))
+            self.assertEqual("territory_time_invalid", caught.exception.code)
+            self.assertEqual([], ledger.records())
+            lease = ledger.declare("builder", [path], 600, "present", now=current)
+        expires = datetime.fromisoformat(lease["expires_at"].replace("Z", "+00:00"))
+        for instant, state in ((expires - timedelta(microseconds=100), "live"),
+                               (expires, "expired"),
+                               (expires + timedelta(microseconds=100), "expired")):
+            with self.subTest(instant=instant):
+                self.assertEqual(state, ledger.show(now=instant)["territories"][0]["state"])
+
     def test_checkout_liveness_tracks_live_sessions_and_work_and_node_leases(self):
         from floati.codex_wait_contract import CodexWaitConsentLedger, CodexWaitSessionLedger, resolve_participant
         from floati.ids import uuid7_hex

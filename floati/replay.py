@@ -10,7 +10,7 @@ from typing import Dict, Iterable, Iterator, Mapping, Optional, Sequence
 
 from .consumption import ConsumptionLedger
 from .errors import IntegrityFailure, SnapshotRefusal
-from .jsonl import read_records_snapshot
+from .jsonl import _decode_path_records, read_records_snapshot
 from .root import FloatiRoot
 from .snapshot import SnapshotStore, SourceSpec
 from .work import WORK_KINDS
@@ -144,8 +144,8 @@ class ReplayTimeline:
         store = None
         try:
             store = _replay_snapshot_store(root)
-            loaded = store.load()
-            return _timeline_from_snapshot(root, loaded.payload, loaded.tails)
+            loaded = store.load(retain_source_bytes=True)
+            return _timeline_from_snapshot(root, loaded.payload, loaded.tails, loaded.source_bytes)
         except SnapshotRefusal:
             before_scan = None
             if store is not None:
@@ -241,14 +241,15 @@ class ReplayArtifact(dict):
 
 
 class _LazyReplayEvents(Sequence[Mapping[str, object]]):
-    def __init__(self, root: FloatiRoot, count: int) -> None:
+    def __init__(self, root: FloatiRoot, count: int, source_bytes: Dict[str, bytes]) -> None:
         self.root = root
         self.count = count
+        self.source_bytes = source_bytes
         self._loaded: Optional[tuple[Mapping[str, object], ...]] = None
 
     def _events(self) -> tuple[Mapping[str, object], ...]:
         if self._loaded is None:
-            self._loaded = tuple(_read_full_timeline(self.root).events)
+            self._loaded = tuple(_read_full_timeline(self.root, self.source_bytes).events)
         return self._loaded
 
     def __len__(self) -> int:
@@ -272,13 +273,19 @@ def _replay_snapshot_store(root: FloatiRoot) -> SnapshotStore:
     )
 
 
-def _read_full_timeline(root: FloatiRoot) -> ReplayTimeline:
+def _read_full_timeline(
+    root: FloatiRoot, source_bytes: Optional[Mapping[str, bytes]] = None,
+) -> ReplayTimeline:
     events: list[Dict[str, object]] = []
     populated_sources: list[str] = []
     source_ordinals: Dict[str, int] = {}
     read_findings: list[Dict[str, object]] = []
     for source, kinds in REPLAY_SOURCES:
-        if source == DENIALS_SOURCE:
+        if source_bytes is not None:
+            records = _decode_path_records(
+                root.tenant_home / source, root.tenant_id, kinds, source_bytes[source.as_posix()]
+            )
+        elif source == DENIALS_SOURCE:
             records, read_finding = _denials_observation(root, source, kinds)
             if read_finding is not None:
                 read_findings.append(read_finding)
@@ -326,6 +333,7 @@ def _timeline_from_snapshot(
     root: FloatiRoot,
     payload: Dict[str, object],
     tails: Dict[str, Sequence[Dict[str, object]]],
+    source_bytes: Dict[str, bytes],
 ) -> ReplayTimeline:
     fields = {
         "plain",
@@ -393,16 +401,19 @@ def _timeline_from_snapshot(
                 "snapshot_tail_history_required",
                 "replay tail would precede retained source history",
             )
-        denial_path = Path("receipts/denials.jsonl")
+        denial_path = DENIALS_SOURCE
+        denial_key = denial_path.as_posix()
+        tail = nonempty[denial_key]
         tail_events = []
-        for index, record in enumerate(nonempty[denial_path.as_posix()], start=1):
+        for index, record in enumerate(tail, start=1):
             event = _normalize(
                 record,
                 denial_path,
-                int(source_ordinals[denial_path.as_posix()]) + index,
+                int(source_ordinals[denial_key]) + index,
             )
             if event is not None:
                 tail_events.append(event)
+        source_ordinals[denial_key] += len(tail)
         if tail_events:
             if first_timestamp is None:
                 first_timestamp = str(tail_events[0]["timestamp"])
@@ -436,7 +447,7 @@ def _timeline_from_snapshot(
                 sources.append(denial_path.as_posix())
                 sources.sort()
     return ReplayTimeline(
-        _LazyReplayEvents(root, event_count),
+        _LazyReplayEvents(root, event_count, source_bytes),
         tuple(sources),
         {str(key): int(value) for key, value in source_ordinals.items()},
         plain,

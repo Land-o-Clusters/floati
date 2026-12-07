@@ -125,7 +125,7 @@ def source_only_git(argv, kwargs):
         return (environment == fixed_git_environment("/usr/bin/git")
                 and kwargs.get("cwd", ROOT) in (None, ROOT))
     for executable in ("git", "/usr/bin/git"):
-        for query in (("rev-parse", "--show-toplevel"), ("ls-files", "-z")):
+        for query in (("rev-parse", "--show-toplevel"), ("--no-pager", "ls-files", "-z")):
             if tuple(argv) == tuple(fixed_git_command(executable, ROOT, query)):
                 return (environment == fixed_git_environment(executable)
                         and kwargs.get("cwd", ROOT) in (None, ROOT))
@@ -199,6 +199,63 @@ def scratch_git_probe(argv, kwargs, workspace):
                         for key in environment))
 
 
+def checkout_liveness_git(argv, kwargs, workspace):
+    import subprocess
+    from floati.git_process import fixed_git_command, fixed_git_environment
+
+    head = workspace_send_sha(workspace)
+    queries = (
+        ("rev-parse", "--show-prefix"),
+        ("worktree", "list", "--porcelain", "-z"),
+        ("config", "--get-regexp", r"^filter\..*\.(clean|process)$"),
+        ("ls-files", "-v", "--stage", "-z"),
+        ("status", "--porcelain=v1", "-z", "--untracked-files=all",
+         "--ignored=matching", "--no-renames", "--ignore-submodules=dirty"),
+        ("rev-parse", "--is-shallow-repository"),
+        ("rev-list", "--count", head, "--not", "--remotes"),
+    )
+    return (kwargs == {"env": fixed_git_environment("/usr/bin/git", local_only=True),
+                       "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+            and tuple(argv) in {tuple(fixed_git_command("/usr/bin/git", workspace, query))
+                                for query in queries})
+
+
+def bound_read_git(argv, kwargs, workspace, ref):
+    import subprocess
+    from floati.git_process import fixed_git_command, fixed_git_environment
+
+    queries = (
+        ("rev-parse", "--show-toplevel"),
+        ("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"),
+    )
+    return (kwargs == {"env": fixed_git_environment("/usr/bin/git", local_only=True),
+                       "stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+            and tuple(argv) in {tuple(fixed_git_command("/usr/bin/git", workspace, ("--literal-pathspecs", *query)))
+                                for query in queries})
+
+
+def replay_git(argv, kwargs, workspace, context):
+    import subprocess
+    from floati.git_process import fixed_git_command, fixed_git_environment
+
+    queries = []
+    for coordinate in context["replay_git"].values():
+        sha, tree = coordinate["commit"], coordinate["tree"]
+        if any(re.fullmatch(r"[a-f0-9]{40}", value) is None for value in (sha, tree)):
+            return False
+        queries.extend((
+            ("show", "--no-patch", "--no-notes", "--no-show-signature", "--no-decorate",
+             "--format=%H%n%T", sha, "--"),
+            ("ls-tree", "--full-tree", "-z", tree, "--", ":(literal)note.md"),
+        ))
+    environment = dict(fixed_git_environment("/usr/bin/git", local_only=True),
+                       GIT_CEILING_DIRECTORIES=str(workspace.parent))
+    return (kwargs == {"env": environment, "stdin": subprocess.DEVNULL,
+                       "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
+            and tuple(argv) in {tuple(fixed_git_command("/usr/bin/git", workspace, query))
+                                for query in queries})
+
+
 def routine_subprocess(case, argv, kwargs, fixture, workspace, context):
     """Exact native commands over the retained private case coordinates.
 
@@ -209,7 +266,8 @@ def routine_subprocess(case, argv, kwargs, fixture, workspace, context):
     import stat
     if case == "seat-teardown":
         return teardown_subprocess(argv, kwargs, fixture, workspace, context)
-    if (case not in {"overlap-report", "lane-open", "lane-close", "node-prep-clear", "doctor"}
+    if (case not in {"overlap-report", "lane-open", "lane-close", "node-prep-clear", "doctor",
+                     "checkout-liveness", "dispatch-show", "work-handoff-show", "replay"}
             or type(context) is not dict or case != "doctor" and context.get("case") != case
             or not isinstance(argv, (list, tuple)) or not all(type(x) is str for x in argv)
             or set(kwargs) - {"env", "cwd", "stdin", "stdout", "stderr", "text", "encoding", "errors"}
@@ -229,6 +287,13 @@ def routine_subprocess(case, argv, kwargs, fixture, workspace, context):
                 return False
         if workspace_send_sha(workspace) is None:
             return False
+        if case == "checkout-liveness":
+            return context.get("workspace") == str(workspace) and checkout_liveness_git(argv, kwargs, workspace)
+        if case in {"dispatch-show", "work-handoff-show"}:
+            ref = "refs/heads/main" if case == "dispatch-show" else "HEAD"
+            return context.get("workspace") == str(workspace) and bound_read_git(argv, kwargs, workspace, ref)
+        if case == "replay":
+            return context.get("workspace") == str(workspace) and replay_git(argv, kwargs, workspace, context)
         if case == "doctor":
             import subprocess
             return (list(argv) == ["/bin/ps", "-eo", "pid=,ppid=,command="]
@@ -530,7 +595,13 @@ def main():
     # CPU entries for wait-start and every other command install no observer.
     watcher = patch.object(codex_wait._WaiterInputsWatch, "changed", observe) if case == "wait-idle" else nullcontext()
     with (probe if probe else nullcontext()), watcher, prepared_stdin(case, context):
-        if argv is not None:
+        if case == "ask":
+            code, result = routine_module(case).execute_ask(fixture, workspace, context, argv)
+            print(json.dumps(result, sort_keys=True))
+        elif case == "replay":
+            code, result = routine_module(case).execute_replay(fixture, workspace, context, argv)
+            print(json.dumps(result, sort_keys=True))
+        elif argv is not None:
             code = cli.main(argv)
         elif case == "readiness-read":
             from floati.mail_health import RecipientReadiness

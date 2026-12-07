@@ -8,13 +8,14 @@ byte judgment for reads and CPU; ledger-lock hold remains absolute.
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import date, datetime, timezone
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+from random import Random
 import resource
 import runpy
 import shutil
@@ -23,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from unittest.mock import patch
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -40,6 +42,7 @@ ORIGINAL_REMAINING = ("status", "doctor", "readiness-read", "receipt-append",
                       "log-history", "receipts-history", "wait-idle", "wait-start")
 EXPANDED_SPLIT_CLOCK = frozenset({"seat-teardown", "wake-daemon-serve", "wake-wait"})
 SPLIT_CLOCK = EXPANDED_SPLIT_CLOCK | {"wait-start", "wait-idle"}
+_SENT_SEED_AT = datetime(2026, 10, 9, tzinfo=timezone.utc)
 
 
 class UncollectedChild(RuntimeError):
@@ -131,9 +134,9 @@ def case_disposition(case, *, disposition=None):
 
 def compare_case_pairs(case, pairs, *, disposition=None):
     judgment = case_disposition(case, disposition=disposition)
-    compared = (compare_output_proportional_pairs(pairs)
-                if judgment["class"] == "output_proportional" else compare_pairs(pairs))
-    return dict(compared, disposition=judgment)
+    compare = (compare_output_proportional_pairs
+               if judgment["class"] == "output_proportional" else compare_pairs)
+    return dict(compare(pairs, ledger_hold_floor=True), disposition=judgment)
 
 
 def _expanded_emitted_bytes(case, seeds, place, collection):
@@ -609,7 +612,7 @@ def _source_witness():
         ROOT / "tests/bus_scale_metrics.py", ROOT / "tests/bus_scale_commands.py",
         ROOT / "tests/fixtures/bus_scale_census/bus_scale_prefix_effects.py",
         ROOT / "tests/__init__.py", ROOT / "tests/temp_roots.py", ROOT / "tests/banked_sha_fixture.py",
-        ROOT / "tests/bus_scale_workloads.py", ENTRY,
+        ROOT / "tests/bus_scale_workloads.py", ENTRY, ROOT / "scripts/fixture_finalizer.py",
         ROOT / "scripts/bus-scale-census.py",
         ROOT / "tests/fixtures/bus_scale_census/census-bus-scale-2026-10-09.py",
         ROOT / "tests/fixtures/bus_scale_census/run-bus-scale-census-2026-10-09.py", ROOT / "bundle-manifest.v0.json"})
@@ -713,7 +716,7 @@ def remaining_census(bank, *, cases=None, case_runner=None, prior_dispositions=N
                 result["pending"].remove(case)
                 result["selected_pending"].remove(case)
                 for metric, row in comparison["metrics"].items():
-                    if row["classification"] != "pass":
+                    if row["classification"] not in {"pass", "below_resolution_floor"}:
                         result["findings"].append(dict(command=case, metric=metric, **row))
             except (Exception, SystemExit) as error:
                 result["errors"][case] = {"type": type(error).__name__, "detail": str(error),
@@ -757,6 +760,12 @@ def _native_child(entry_args, cleanup_path):
     # path. Reapply the sealed native launch shape after that import, before
     # the real entry installs its unchanged subprocess/I/O policy.
     native_environment = _environment(home)
+    if entry_args[1] == "sequencer-status":
+        from floati.host_paths import HOST_TEMP_ROOT_VARIABLE, host_temp_root_override
+
+        socket_root = host_temp_root_override()
+        if socket_root is not None:
+            native_environment[HOST_TEMP_ROOT_VARIABLE] = str(socket_root)
     try:
         os.environ.clear()
         os.environ.update(native_environment)
@@ -1363,14 +1372,65 @@ def _original_observation(case, seed, workspace, place, owner, producer):
     return values, records
 
 
+@contextmanager
+def _sent_seed_inputs(entry):
+    """Pin the facts that route packed lookups in the native sent workload."""
+    from floati import cursor, epoch_rotation, events, registry
+    from floati.ids import uuid7_hex
+
+    # Retain the controlled native fixture that exceeded the read-byte bound.
+    entropy = Random(92)
+    epoch_seconds = int(_SENT_SEED_AT.timestamp())
+
+    class SeedTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _SENT_SEED_AT.astimezone(tz)
+
+        fromisoformat = staticmethod(datetime.fromisoformat)
+
+    def record_id():
+        return uuid7_hex(timestamp_ms=epoch_seconds * 1000,
+                         random_bits=entropy.getrandbits(74))
+
+    def utc_now(*, timespec="milliseconds"):
+        return _SENT_SEED_AT.isoformat(timespec=timespec).replace("+00:00", "Z")
+
+    ack = cursor.SparseCursor.ack
+    observe = epoch_rotation.observe_policy
+
+    def ack_at_seed_time(owner, *args, **kwargs):
+        kwargs.setdefault("now", _SENT_SEED_AT)
+        return ack(owner, *args, **kwargs)
+
+    def observe_at_seed_time(root, *, now):
+        return observe(root, now=_SENT_SEED_AT)
+
+    routine_module = entry.routine_module
+
+    def load_routine(case):
+        adapter = routine_module(case)
+        adapter.datetime = SeedTime
+        return adapter
+
+    with ExitStack() as inputs:
+        for module in (registry, events, cursor):
+            inputs.enter_context(patch.object(module, "uuid7_hex", record_id))
+        for module in (registry, events):
+            inputs.enter_context(patch.object(module, "utc_now", utc_now))
+        inputs.enter_context(patch.object(cursor.SparseCursor, "ack", ack_at_seed_time))
+        inputs.enter_context(patch.object(epoch_rotation, "observe_policy", observe_at_seed_time))
+        inputs.enter_context(patch.object(entry, "routine_module", load_routine))
+        yield
+
+
 def _remaining_case(case, bank):
     """Qualify one native case, retaining incomplete raw evidence on failure."""
+    from scripts.fixture_finalizer import cleanup_path, owned_mkdir, retain_path
     from tests.bus_scale_test_profile import banked_send_repository
     started = time.monotonic()
     start_load1 = os.getloadavg()[0]
     deadline = started + 570
-    scratch = Path(tempfile.mkdtemp(prefix="bus-scale-census-owned-" + case + "-",
-                                    dir=REAL_TEMP_ROOT)).resolve()
     producer = _load(ROOT / "tests/fixtures/bus_scale_census/census-bus-scale-2026-10-09.py",
                      "remaining_native_producer")
     entry = producer.native_entry_module()
@@ -1382,8 +1442,22 @@ def _remaining_case(case, bank):
     if report_clocks:
         result["pair_clocks"] = []
     uncollected = False
+    if case == "sent":
+        # The native readiness facts cite absolute source paths. Atomically
+        # reserve their repeatable coordinate and refuse any existing owner.
+        scratch = Path(REAL_TEMP_ROOT) / f"bus-scale-census-owned-sent-{os.getuid():08x}"
+        owned_mkdir(scratch)
+    else:
+        scratch = Path(tempfile.mkdtemp(prefix="bus-scale-census-owned-" + case + "-",
+                                        dir=REAL_TEMP_ROOT)).resolve()
     try:
-        repository, _ = banked_send_repository(scratch)
+        if case == "sent":
+            from tests.banked_sha_fixture import banked_send_repository as fresh_repository
+            stamp = _SENT_SEED_AT.isoformat()
+            with patch.dict(os.environ, {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}):
+                repository, _ = fresh_repository(scratch)
+        else:
+            repository, _ = banked_send_repository(scratch)
         workspace = scratch / "workspace"
         if case == "seat-teardown":
             seat_home = scratch / "seat-home"
@@ -1411,7 +1485,8 @@ def _remaining_case(case, bank):
             observer = None
         else:
             seed_bounds = {"preparation_check": owner.preparation_phase} if report_clocks else {}
-            seeds = _expanded_native_seeds(case, scratch, workspace, entry, deadline, **seed_bounds)
+            with _sent_seed_inputs(entry) if case == "sent" else nullcontext():
+                seeds = _expanded_native_seeds(case, scratch, workspace, entry, deadline, **seed_bounds)
             if report_clocks:
                 owner.preparation_phase("seed_validation")
             _qualify_expanded_family(case, seeds)
@@ -1516,9 +1591,16 @@ def _remaining_case(case, bank):
             with tarfile.open(archive, "x:gz") as stream:
                 stream.add(scratch, arcname="scratch")
             result["raw_archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
-            shutil.rmtree(scratch)
-            result["scratch_removed"] = not scratch.exists()
+            if case == "sent":
+                cleanup_path(scratch)
+                retain_path(scratch)
+                result["scratch_removed"] = True
+            else:
+                shutil.rmtree(scratch)
+                result["scratch_removed"] = not scratch.exists()
         else:
+            if case == "sent":
+                retain_path(scratch)
             result["retained_scratch"] = str(scratch)
         result["load1"]["end"] = os.getloadavg()[0]
         result["source_after"] = _source_witness()
@@ -1582,7 +1664,7 @@ def first_finding(bank, *, small_count=32, sample_runner=None):
                       native_measurement=sample_runner is None)
         result["pending"].remove("send")
         for metric, row in comparison["metrics"].items():
-            if row["classification"] != "pass":
+            if row["classification"] not in {"pass", "below_resolution_floor"}:
                 result["findings"].append(dict(command="send", metric=metric, **row))
         result["status"] = "red" if result["findings"] else "incomplete"
         print("BUS_SCALE_CASE send ordinary measured", flush=True)

@@ -74,6 +74,20 @@ with `complete: false` leaves launcher attribution unavailable.
 Exported files have owner-only permissions. During replacement or after an
 interrupted export, the sidecar can be absent. Rerun the export to restore it.
 
+The desktop consumer's directory export can include `codex-activity.json`.
+A per-fleet opt-in controls the activity sidecar and defaults to off. The
+consumer needs its own active receipts grant. The next directory export
+retires the activity sidecar when the opt-in is off.
+
+For v2 and v3 desktop directory exports, the CLI reports `codex_activity`
+with the opt-in state, a typed status and a generation. With consent, the
+v0 activity sidecar carries this summary, the SHA-256 of both sibling
+files, and typed records joined to the native launch receipt ID and
+child session ID. It includes measured token counters and vetted lifecycle
+markers.
+Conversation text, slot paths, credentials and settings are excluded.
+Verify the sibling digests and the observation validity before use.
+
 The v2 bundle also exports an optional `roster` array, projected by
 `floati/roster.py` for active nodes. Each row names `node_id` and carries
 `owner`, `harness`, `repository_branch`, `activity`, `current_action`, and

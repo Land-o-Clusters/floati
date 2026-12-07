@@ -78,7 +78,7 @@ class BusScaleNativeEntryPolicyTests(unittest.TestCase):
 
     def test_exact_native_manifest_source_reads_are_accepted_with_fixed_environment(self):
         for executable in ("git", "/usr/bin/git"):
-            for query in (("rev-parse", "--show-toplevel"), ("ls-files", "-z")):
+            for query in (("rev-parse", "--show-toplevel"), ("--no-pager", "ls-files", "-z")):
                 with self.subTest(executable=executable, query=query):
                     command = fixed_git_command(executable, _entry.ROOT, query)
                     self.assertTrue(_entry.source_only_git(command,

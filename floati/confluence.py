@@ -40,6 +40,7 @@ _GRANT_SOURCES: tuple[tuple[str, frozenset[str]], ...] = (
 _DELIVERY_SOURCES = ("receipts/deliveries", "receipts/acks")
 _BUNDLE_ENTRY_CEILING = 100000
 _DIRECTORY_BUNDLE_BASENAME = "receipts-read.json"
+_ACTIVITY_OPT_IN = "puddle-codex-activity"
 
 _GRANT_ACT = (
     "run: floati confluence grant --root ROOT --consumer CONSUMER "
@@ -106,9 +107,11 @@ class ConfluenceGrantLedger:
 
         # transact returns the decide() result: the stored record on a
         # fresh append, the matching prior record on an idempotent replay.
-        return transact(
-            self.root, GRANT_LEDGER, choose,
-            allowed_kinds=set(GRANT_KINDS))
+        # Serialize opt-in changes with publication under the shared epoch.
+        with epoch_guard(self.root, exclusive=consumer == _ACTIVITY_OPT_IN):
+            return transact(
+                self.root, GRANT_LEDGER, choose,
+                allowed_kinds=set(GRANT_KINDS))
 
     def _active(self, consumer: str) -> Optional[Dict[str, object]]:
         active: Optional[Dict[str, object]] = None
@@ -153,6 +156,12 @@ class ConfluenceGrantLedger:
 
     def require_active(self, consumer: object) -> Dict[str, object]:
         consumer = _consumer(consumer)
+        if consumer == _ACTIVITY_OPT_IN:
+            raise ProtocolRefusal(
+                "confluence_activity_opt_in_only",
+                "Use the puddle consumer for the receipts bundle.",
+                remedy="export with --consumer puddle under its own active grant",
+            )
         active = self._active(consumer)
         if active is None:
             raise ProtocolRefusal("confluence_grant_required", _GRANT_ACT)
@@ -220,16 +229,16 @@ def confluence_release(
     session: object,
     manager: object,
     authority_epoch: int,
+    adoption_id: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Release one adopted session through the seam; both trust gates
-    apply here exactly as on adopt."""
+    """Close the named adoption under the consumer's active grant."""
     consumer = _consumer(consumer)
     ledger = ConfluenceGrantLedger(root)
     ledger.require_active(consumer)
     from .managed import ManagedSessions
 
     return ManagedSessions(root).release(
-        str(session), str(manager), authority_epoch)
+        str(session), str(manager), authority_epoch, adoption_id=adoption_id)
 
 
 def materialize_bundle(
@@ -239,35 +248,60 @@ def materialize_bundle(
     grant. Physically read-only against the root: every ledger read uses
     the existing read-only semantics, and the only write is the
     operator-specified output path — never a file inside the fleet root."""
+    path, _, _ = materialize_bundle_result(root, consumer=consumer, out=out, version=version)
+    return path
+
+
+def materialize_bundle_result(
+    root: FloatiRoot, *, consumer: object, out: object, version: int = 1,
+) -> tuple[Path, dict, Optional[dict]]:
+    """Publish the bundle and return its path, receipt document and CLI summary."""
     if not isinstance(root, FloatiRoot):
         raise ProtocolRefusal(
             "confluence_root_invalid",
             "the confluence seam requires one validated direct-home root",
         )
     consumer = _consumer(consumer)
+    from .confluence_codex_launches import (
+        LAUNCHES_BASENAME, codex_launch_snapshot, publish_bundle_files,
+    )
+    from .confluence_codex_activity import ACTIVITY_BASENAME, encode_activity, project_activity
+
     with epoch_guard(root):
         document = _bundle_document(root, consumer, version)
         if not isinstance(out, Path) or not out.is_absolute():
             raise ProtocolRefusal(
                 "confluence_out_invalid",
                 "the bundle output must be one explicit absolute path")
-        publish_launches = version in (2, 3) and out.name == _DIRECTORY_BUNDLE_BASENAME
+        directory_bundle = out.name == _DIRECTORY_BUNDLE_BASENAME
         out = out.resolve()
         if out == root.path or root.path in out.parents:
             raise ProtocolRefusal(
                 "confluence_out_invalid",
                 "the bundle output must be outside the fleet root")
 
-        launches = None
-        if publish_launches and out.name == _DIRECTORY_BUNDLE_BASENAME:
-            from .confluence_codex_launches import codex_launch_projection_bytes
-
-            launches = codex_launch_projection_bytes(root)
-    from .confluence_codex_launches import publish_bundle_files
-
+        sidecars = {}
+        summary = None
+        activity = None
+        if out.name == _DIRECTORY_BUNDLE_BASENAME:
+            if directory_bundle and version in (2, 3):
+                launch_snapshot = codex_launch_snapshot(root)
+                sidecars[LAUNCHES_BASENAME] = launch_snapshot[0]
+                if consumer == "puddle":
+                    ledger = ConfluenceGrantLedger(root, _sealed_snapshot_reads=True)
+                    enabled = ledger._active(_ACTIVITY_OPT_IN) is not None
+                    summary, activity = project_activity(root, launch_snapshot, enabled)
+            sidecars[ACTIVITY_BASENAME] = None
+        data = (json.dumps(document, indent=2) + "\n").encode("utf-8")
+        if activity is not None:
+            sidecars[ACTIVITY_BASENAME] = encode_activity(activity, data, sidecars[LAUNCHES_BASENAME])
+        if sidecars:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            publish_bundle_files(out, data, sidecars)
+            return out, document, summary
     out.parent.mkdir(parents=True, exist_ok=True)
-    publish_bundle_files(out, (json.dumps(document, indent=2) + "\n").encode("utf-8"), launches)
-    return out
+    publish_bundle_files(out, data, sidecars)
+    return out, document, summary
 
 
 def _bundle_document(root, consumer, version):

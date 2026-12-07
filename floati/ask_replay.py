@@ -75,7 +75,7 @@ def replay_ask(root, question_id: str, *, repository: str | None = None) -> dict
 def _receipt_chain(root, question_id: str) -> tuple[list[dict], dict | None]:
     rows_by_id = {}
     with epoch_guard(root):
-        epochs, gap = event_epochs(root)
+        epochs, gap = event_epochs(root, question_id=question_id)
         for _archive, rows in epochs:
             for row in rows:
                 if row["kind"] not in ASK_RECORD_KINDS:

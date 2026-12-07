@@ -52,6 +52,20 @@ class EpochHistoryTests(unittest.TestCase):
         self.assertEqual(snapshot._owned_epoch_archives(self.root), tuple(self.paths))
         self.assertTrue(all(path.is_dir() for path in self.paths))
 
+    def test_lineage_reads_only_the_live_anchor_with_a_larger_tail(self):
+        from tests.bus_scale_io import IOProbe
+
+        log = EventLog(self.root)
+        log.send("actor", "recipient", "floati", "a" * 40,
+                 "AGENTS.md", "unrelated live note", idempotency_key="live-tail")
+        with log.path.open("rb") as stream:
+            first_bytes = len(stream.readline())
+        with IOProbe(self.root.tenant_home) as probe:
+            history = self.history()
+        probe.assert_complete()
+        self.assertEqual(self.receipts, [archive.receipt for archive in history])
+        self.assertEqual(first_bytes, probe.read_bytes_by_path["events.jsonl"])
+
     def test_a_chain_over_the_reader_quota_refuses_instead_of_truncating(self):
         with mock.patch.object(snapshot, "MAX_LEDGER_RECORDS", 1):
             with self.assertRaises(IntegrityFailure) as caught:

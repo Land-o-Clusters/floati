@@ -266,6 +266,7 @@ cross_gate_ownership_unproved
 cross_hold_evidence_invalid
 cross_human_act_unavailable
 cross_journal_absent
+cross_journal_corrupt
 cross_journal_exists
 cross_key_store_unavailable
 cross_kind_refused
@@ -278,6 +279,7 @@ cross_listener_unavailable
 cross_maintenance_due
 cross_output_token_invalid
 cross_pair_absence_unproved
+cross_pair_address_unqualified
 cross_pair_capacity
 cross_pair_history_unknown
 cross_pair_label_in_use
@@ -293,7 +295,6 @@ cross_pairing_publication_unknown
 cross_pairing_self
 cross_panel_input_refused
 cross_panel_output_refused
-cross_panel_unavailable
 cross_peer_silent_close
 cross_pin_mismatch
 cross_priced_record_invalid
@@ -308,10 +309,14 @@ cross_record_over_price
 cross_resolution_evidence_required
 cross_runtime_unsupported
 cross_sender_replay_invalid
+cross_ssh_input_invalid
 cross_stream_owner_invalid
 cross_tls_handshake_failed
 cross_transition_invalid
 cross_transport_diagnostic_invalid
+cross_transport_grant_unproved
+cross_transport_receipt_invalid
+cross_transport_ssh_failed
 cross_transport_unreachable
 cross_trust_anchor_mismatch
 cross_trust_counter_exhausted
@@ -908,6 +913,7 @@ t3_dispatch_key_conflict
 t3_dispatch_key_invalid
 t3_dispatch_ledger_redirected
 t3_dispatch_root_changed
+t3_extended_child_ledger_redirected
 t3_gate_list_invalid
 t3_grant_key_conflict
 t3_grant_scope_invalid
@@ -931,6 +937,15 @@ t3_target_registration_mismatch
 t3_target_registration_required
 t3_timeout_invalid
 t3_token_source_invalid
+t3_work_binding_conflict
+t3_work_binding_invalid
+t3_work_binding_missing
+t3_work_child_unbound
+t3_work_commit_unbound
+t3_work_gate_conflict
+t3_work_gate_invalid
+t3_work_item_not_open
+t3_work_link_ledger_redirected
 task_contract_missing
 task_contract_policy_mismatch
 tenant_symlinked_entry

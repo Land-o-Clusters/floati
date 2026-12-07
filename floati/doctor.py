@@ -46,6 +46,8 @@ from .version_skew import older_readers, vocabulary_skew_fact
 
 def _codex_home_path(relative: str) -> Path:
     try:
+        if os.environ.get("HOME") == "":
+            raise ValueError("HOME is empty")
         home = Path.home()
         if not home.is_absolute():
             raise ValueError("HOME must be absolute")
@@ -2161,6 +2163,7 @@ class Doctor:
         codex_config: Path | str | None = None,
         codex_gateway_host: Path | str | None = None,
         no_sandbox: bool = False,
+        deep: bool = False,
     ) -> None:
         if profile is not None and profile not in RULED_PROFILES:
             raise ProtocolRefusal("doctor_profile_invalid", DOCTOR_PROFILE_INVALID_DETAIL)
@@ -2186,6 +2189,7 @@ class Doctor:
             else Path(codex_gateway_host).expanduser()
         )
         self.no_sandbox = no_sandbox
+        self.deep = deep
 
     def _currency(self) -> tuple[Dict[str, object], bool]:
         source = self.source_arg
@@ -2536,10 +2540,12 @@ class Doctor:
             try:
                 from .events import EventLog
                 from .mail_summary import observe
-                from .send_prefix import _CACHE_ERRORS
+                from .doctor_mail_cache import ProjectionDamaged
+                from .send_prefix import BankDigestMismatch, _CACHE_ERRORS
 
                 mail_observation = observe(root)
                 receipt_facts = None
+                cache_scope = "cache_commitments_unavailable"
                 if mail_observation is None:
                     events_snapshot, unrecognized_kinds, skew = EventLog(
                         root
@@ -2560,13 +2566,32 @@ class Doctor:
                     if row.get("state") == "active"
                 )
                 if mail_observation is not None:
+                    if not self.deep:
+                        try:
+                            events_snapshot, receipt_facts = mail_observation.compact_health_projection(active_nodes)
+                            cache_scope = "cache_commitments_checked"
+                        except ProjectionDamaged:
+                            cache_scope = "cache_projection_damaged"
+                        except _CACHE_ERRORS:
+                            pass
                     try:
-                        events_snapshot, receipt_facts = mail_observation.health_projection(active_nodes)
-                    except _CACHE_ERRORS:
+                        if receipt_facts is None:
+                            events_snapshot, receipt_facts = mail_observation.health_projection(active_nodes)
+                    except _CACHE_ERRORS as exc:
+                        if isinstance(exc, BankDigestMismatch):
+                            cache_scope = "cache_node_digest_mismatch"
                         mail_observation = None
                         events_snapshot, unrecognized_kinds, skew = EventLog(
                             root
                         )._compatible_event_records_with_skew(snapshot=True)
+                if not self.deep or cache_scope == "cache_node_digest_mismatch":
+                    cache_detail = {
+                        "cache_commitments_checked": "Checked sealed mail-cache commitments. Run `floati doctor --deep` to re-read the indexed health records.",
+                        "cache_commitments_unavailable": "Sealed mail-cache commitments were unavailable. Used the full mail-health reader.",
+                        "cache_projection_damaged": "A sealed mail-cache projection was damaged. Used the full mail-health reader.",
+                        "cache_node_digest_mismatch": "An indexed mail-cache record failed its digest check. Used the native ledgers.",
+                    }[cache_scope]
+                    findings.append(_finding(cache_scope, "info", "mail cache", cache_detail))
                 legacy_findings: list[Dict[str, object]] = []
                 role_bindings = _role_bindings(
                     self.source_arg, active_nodes, registry_rows, root=root,

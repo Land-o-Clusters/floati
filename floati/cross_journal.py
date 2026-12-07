@@ -54,10 +54,11 @@ from .cross_coordinates import (
     successor_quota_sha256,
 )
 from .cross_delivery import (
-    next_sequence, request_commitment, retirable_through, sender_receipt, sender_replay, sender_replay_price,
-    validate_outbound, validate_sender_replay,
+    ingress_budget, next_sequence, request_commitment, retirable_through, sender_receipt, sender_replay,
+    sender_replay_price, validate_outbound, validate_sender_replay,
 )
 from .cross_gate import DIRECTIONS, GateFloors, GateImage, GateOwner, gate_history, validate_gate_link
+from .cross_dial import DIAL_FAILURES, DirectBind, SshRelay, grant_target, missing_grant, validate_dial_outcome
 from .cross_records import pair_seen_record, priced_frame, validate_pair_activation, validate_pair_revocation
 from .cross_reserve import (
     obligations,
@@ -198,7 +199,7 @@ class Storage:
 
     def make_directory(self) -> None:
         self.before("mkdir", ".")
-        self.directory.mkdir(exist_ok=True)
+        self.directory.mkdir(mode=0o700, exist_ok=True)
         descriptor = os.open(self.directory.parent, os.O_RDONLY)
         try:
             self._sync_observed(descriptor, "make_directory", ".")
@@ -511,6 +512,8 @@ def verify_prefix(data: bytes, journal_id: str) -> Tuple[List[Dict[str, object]]
                     validate_gate_link(semantic(record))
             if record["kind"] == "remote_endpoint_registered" and record.get("schema_version") != 0:
                 validate_endpoint_registration(semantic(record))
+            if record["kind"] == "remote_transport_attempt" and record.get("schema_version") == 2:
+                validate_dial_outcome(semantic(record))
             if record["kind"] == "remote_sender_replay":
                 if index > 999999:
                     raise _corrupt("the replay sequence exceeds its priced width")
@@ -1578,8 +1581,8 @@ class CrossJournal:
                     if not pair_advance:
                         raise ProtocolRefusal("cross_pair_maintenance_required", "pair activation needs its own recovery authority")
                     activation = semantic(records[-1])
-                    self._check_pairing_material(records, require_attended=activation["schema_version"] == 1)
-                    if activation["schema_version"] == 1:
+                    self._check_pairing_material(records, require_attended=activation["schema_version"] in (1, 2))
+                    if activation["schema_version"] in (1, 2):
                         self._require_pair_opening(records[:-1], activation)
                         self._require_pair_material(activation, phase=pair_phase)
                     elif self._prove_pair_material is not None:
@@ -1782,7 +1785,7 @@ class CrossJournal:
     def _priced(self, candidate):
         kind, version = candidate["kind"], candidate.get("schema_version")
         return (
-            version == 2 and (kind in COMPLETION_KINDS or kind in {"cross_ceremony_closed", "cross_optin"})
+            version == 2 and (kind in COMPLETION_KINDS or kind in {"cross_ceremony_closed", "cross_optin", "cross_pair_active"})
             or version == 1 and (self._narrowing(candidate) or kind == "cross_pair_active"
                                 or (kind == "cross_teardown_receipt" and candidate.get("outcome") == "complete"))
         )
@@ -1982,7 +1985,7 @@ class CrossJournal:
                                     trust_count=count, trust_head=head, previous_trust_head=head)
                 link.update(schema_version=1, previous_trust_head=head)
                 if _carry_gate:
-                    pair_ids = {key for key, pair in state.active_pairs.items() if pair.get("schema_version") == 1}
+                    pair_ids = {key for key, pair in state.active_pairs.items() if pair.get("schema_version") in (1, 2)}
                     maxima = {
                         key: dict(enable_id=enable_id, enable_generation=epoch,
                                   max_session=floor.max_session, max_out_next=floor.outbound_min_next)
@@ -2049,6 +2052,11 @@ class CrossJournal:
             "pair_id": pair, "direction": direction, "frontier": target,
             "checkpoint_digest": checkpoint_digest, "archive_sha256": _sha256(archive), "exceptions": [],
         }
+        # Retirement must not replenish a live pair's receive budget. The
+        # local charge is independent of the checkpoint's wire digest.
+        budget = ingress_budget(records, pair)
+        if budget is not None:
+            retirement["ingress_budget"] = budget
         return removed, archive, retirement
 
     @staticmethod
@@ -2898,7 +2906,7 @@ class CrossJournal:
             return next(row for row in records if row["id"] == activation["id"])
         self._require_pair_opening(records, activation)
         if any((row["kind"] in {"cross_pair_active", "cross_pair_revoked"} and row.get("pair_id") == pair)
-               or (row["kind"] == "cross_pair_active" and row.get("schema_version") == 1
+               or (row["kind"] == "cross_pair_active" and row.get("schema_version") in (1, 2)
                    and row.get("ceremony_id") == activation["ceremony_id"]) for row in records):
             raise ProtocolRefusal("cross_pairing_collision", "this root has already used the pair identity")
         if len(state.active_pairs) >= 64:
@@ -2971,7 +2979,7 @@ class CrossJournal:
                 and row["kind"] in {"cross_pair_active", "cross_pair_revoked"}}
         activation = rows.get("cross_pair_active")
         revoked = rows.get("cross_pair_revoked")
-        review = None if activation is None or activation.get("schema_version") != 1 else activation_review_item(activation)
+        review = None if activation is None or activation.get("schema_version") not in (1, 2) else activation_review_item(activation)
         state = "revoked" if revoked is not None else "absent"
         if revoked is None and activation is not None:
             state = "published" if review is not None else "legacy_fenced"
@@ -2979,7 +2987,7 @@ class CrossJournal:
 
     def _fence_legacy_pair(self, state, pair_id):
         active = state.active_pairs.get(pair_id)
-        if self._prove_pair_material is not None and active is not None and active.get("schema_version") != 1:
+        if self._prove_pair_material is not None and active is not None and active.get("schema_version") not in (1, 2):
             raise ProtocolRefusal("cross_legacy_admission_fenced", "an old activation grants no live pair authority")
 
     def _require_admitting_pair(self, state, pair_id, checkpoint, raw, records):
@@ -2991,7 +2999,7 @@ class CrossJournal:
             raise self._pair_pending()
         if pair_id is not None:
             pair = state.active_pairs.get(pair_id)
-            if pair is None or pair.get("schema_version") != 1:
+            if pair is None or pair.get("schema_version") not in (1, 2):
                 raise self._pair_material_refusal()
             self._require_pair_material(semantic(pair), phase="traffic")
 
@@ -3102,8 +3110,10 @@ class CrossJournal:
                      if row["kind"] == "cross_peer_address" and row.get("pair_id") in active}
         pairs = []
         for pair_id, pair in sorted(active.items()):
-            if pair is None or pair.get("schema_version") != 1 or (pair["enable_id"], pair["enable_generation"]) != (enable, epoch):
+            if pair is None or pair.get("schema_version") not in (1, 2) or (pair["enable_id"], pair["enable_generation"]) != (enable, epoch):
                 raise self._gate_refusal()
+            if pair.get("schema_version") == 2:
+                grant_target(pair)
             self._require_pair_material(semantic(pair), phase="traffic")
             owner = GateOwner(journal_id, enable, epoch, pair["ceremony_token"], pair_id)
             counters = {}
@@ -3114,6 +3124,10 @@ class CrossJournal:
                 if (next_counter < floors.outbound_min_next if direction == outgoing else inbound < floors.max_session):
                     raise self._gate_refusal()
                 counters[direction] = floors
+            if pair.get("schema_version") == 1:
+                if existing_open:
+                    raise missing_grant()
+                continue
             pairs.append(GatePairProjection(owner, semantic(deepcopy(pair)), counters, addresses.get(pair_id)))
         active_keys = frozenset(key for pair in pairs for key in pair.owner.keys())
         return GateProjection(_GateStorage(self, lease, writable, active_keys), image, tuple(pairs))
@@ -3163,6 +3177,56 @@ class CrossJournal:
                 _, _, _, start = self._lan_prefix()
                 return endpoint_bind_spec(dict(approved)) in start["plan"]["listen"]
             except (OSError, ProtocolRefusal, TypeError, ValueError):
+                return False
+
+    def register_stdio(self, capability, start_token, *, owner):
+        """Register this OS process under the settled enable before reading its pipes."""
+        self._endpoint_authority(capability)
+        with self._listener_lock() as lock:
+            if lock != "locked" or self._verify_endpoint is None:
+                raise endpoint_refusal()
+            _, records, _, start = self._lan_prefix()
+            record = dict(kind="remote_endpoint_registered", id="cross-endpoint-" + secrets.token_hex(16),
+                          schema_version=2, enable_id=start["enable_id"], enable_generation=start["enable_generation"],
+                          pid=os.getpid(), start_token=start_token)
+            validate_endpoint_registration(record)
+            if self._verify_endpoint(deepcopy(record), owner) != "stdio":
+                raise endpoint_refusal()
+            live = 0
+            for prior in records:
+                if prior["kind"] != "remote_endpoint_registered" or prior.get("schema_version") != 2:
+                    continue
+                prior = semantic(prior)
+                if prior["enable_id"] != start["enable_id"]:
+                    continue
+                observed = self._verify_endpoint(deepcopy(prior), owner)
+                if observed == "inert":
+                    continue
+                if observed != "stdio" or (prior["pid"], prior["start_token"]) == (record["pid"], start_token):
+                    raise endpoint_refusal()
+                live += 1
+            if live >= 4:
+                raise endpoint_refusal()
+            self._origin = capability.writer
+            result = self._append_with_reserve_file(capability, record)
+            if result.status != "committed":
+                raise self._pair_pending()
+            return record["id"]
+
+    def stdio_current(self, identifier, *, owner):
+        with self._listener_lock() as lock:
+            if lock != "locked" or self._verify_endpoint is None:
+                return False
+            try:
+                _, records, _, start = self._lan_prefix(
+                    permit_stopped=getattr(self._lock_context, "authenticating_open", None) is not None)
+                record = next((semantic(row) for row in records if row["id"] == identifier), None)
+                return (record is not None and record["kind"] == "remote_endpoint_registered"
+                        and record.get("schema_version") == 2 and record["pid"] == os.getpid()
+                        and record["enable_id"] == start["enable_id"]
+                        and record["enable_generation"] == start["enable_generation"]
+                        and self._verify_endpoint(record, owner) == "stdio")
+            except (OSError, ProtocolRefusal):
                 return False
 
     def register_listener(self, capability: Capability, identifier: str, binding: Mapping[str, object], *, owner):
@@ -3238,6 +3302,17 @@ class CrossJournal:
 
     def begin_local_dial(self, capability: Capability, record_id: str, sender: str) -> LocalDial:
         """Publish the authorized local attempt before acquiring transport witnesses."""
+        try:
+            return self._begin_local_dial(capability, record_id, sender)
+        except IntegrityFailure as exc:
+            if exc.code != "cross_journal_corrupt":
+                raise
+            refusal = ProtocolRefusal("cross_journal_corrupt", "The sealed journal prefix is invalid.")
+            refusal.refusal_detail = {"outcome": "refused_before_dial", "receipt": "UNKNOWN",
+                                      "reason": "sealed-prefix-invalid"}
+            raise refusal from None
+
+    def _begin_local_dial(self, capability, record_id, sender):
         self._require_root_providers()
         if self._dial_prerequisites is None or not self.directory.is_dir() or capability.writer != "L":
             raise ProtocolRefusal("cross_capability_refused", "dial requires local prerequisites")
@@ -3248,6 +3323,25 @@ class CrossJournal:
             records, _ = self._verified(loaded[0])
             outbound = self._local_dial_source(capability, sender, record_id, records)
             self._require_admitting_pair(project(records), capability.pair_id, *loaded, records)
+            if not self._fixture_mode:
+                pair = project(records).active_pairs[capability.pair_id]
+                try:
+                    target = grant_target(pair)
+                    if isinstance(target, (DirectBind, SshRelay)):
+                        raise missing_grant()
+                except ProtocolRefusal as refusal:
+                    coordinates = {key: outbound[key] for key in ("enable_id", "enable_generation", "pair_id",
+                                   "direction", "envelope_id", "envelope_digest", "delivery_seq")}
+                    receipt = dict(coordinates, kind="remote_transport_attempt", schema_version=2,
+                                   id="cross-dial-refused-" + secrets.token_hex(16), outbound_id=record_id,
+                                   outcome="refused_before_dial", code=refusal.code)
+                    validate_dial_outcome(receipt)
+                    check(capability, receipt)
+                    result = self._append_with_reserve_file(capability, receipt)
+                    if result.status != "committed":
+                        raise self._pair_pending()
+                    refusal.refusal_detail = {"receipt_id": result.record_id, "outcome": "refused_before_dial"}
+                    raise
             if self._dial_prerequisites(capability, outbound) is not True:
                 raise ProtocolRefusal("cross_capability_refused", "dial requires local prerequisites")
             row = {key: outbound[key] for key in ("enable_id", "enable_generation", "pair_id", "direction",
@@ -3268,7 +3362,7 @@ class CrossJournal:
         source, = decode_frames(dial.outbound_frame)
         attempt, = decode_frames(dial.attempt_frame)
         outbound = self._local_dial_source(dial.capability, dial.sender, source["id"], records)
-        if outbound != source or not any(semantic(row) == attempt for row in records):
+        if attempt.get("schema_version") != 1 or outbound != source or not any(semantic(row) == attempt for row in records):
             raise ProtocolRefusal("cross_stream_owner_invalid", "the local dial source or attempt is unproved")
         return source, attempt
 
@@ -3280,7 +3374,7 @@ class CrossJournal:
             _, records, state, _ = self._lan_prefix()
             source, _ = self._current_dial_source(dial, records)
             pair = state.active_pairs[source["pair_id"]]
-            if pair.get("schema_version") != 1:
+            if pair.get("schema_version") not in (1, 2):
                 return False
             self._require_pair_material(semantic(pair), phase="traffic")
             return (source["enable_id"], source["enable_generation"]) == (
@@ -3288,6 +3382,35 @@ class CrossJournal:
             ) and (source["direction"] == "S-to-T") == (pair["role"] == "S")
         except (OSError, ProtocolRefusal):
             return False
+
+    def finish_local_dial(self, dial, code, diagnostic=None):
+        """Record a local failure against this still-owned attempt, without transport coordinates."""
+        from .cross_pair import Diagnostic
+        if code not in DIAL_FAILURES:
+            raise self._gate_refusal()
+        with self._listener_lock() as lock:
+            if lock != "locked" or dial not in self._pending_dials:
+                raise self._gate_refusal()
+            loaded = self._load()
+            if loaded is None or self._maintenance_due():
+                raise self._pair_pending()
+            records, _ = self._verified(loaded[0])
+            outbound, attempt = self._current_dial_source(dial, records)
+            self._require_admitting_pair(project(records), outbound["pair_id"], *loaded, records)
+            row = {key: attempt[key] for key in ("enable_id", "enable_generation", "direction", "pair_id",
+                                                 "outbound_id", "envelope_id", "envelope_digest", "delivery_seq")}
+            row.update(kind="remote_transport_attempt", schema_version=2, id=attempt["id"] + "-outcome",
+                       attempt_id=attempt["id"], outcome="UNKNOWN", code=code)
+            if diagnostic is not None:
+                if code != "cross_transport_ssh_failed" or type(diagnostic) is not Diagnostic:
+                    raise self._gate_refusal()
+                row["diagnostic"] = diagnostic.record()
+            validate_dial_outcome(row)
+            check(dial.capability, row)
+            result = self._append_with_reserve_file(dial.capability, row)
+            if result.status not in {"committed", "existing"}:
+                raise self._pair_pending()
+            return result.record_id
 
     def discard_local_dial(self, dial: LocalDial) -> None:
         """Retire only the volatile dial witness, preserving all published history."""
@@ -3329,6 +3452,7 @@ class CrossJournal:
             check_data_scope(state, body, capability.pair_id)
             if not self._fixture_mode:
                 pair = state.active_pairs[body["pair_id"]]
+                grant_target(pair)
                 outgoing = "S-to-T" if pair["role"] == "S" else "T-to-S"
                 if (body["peer_der_sha256"] != pair["peer_sha256"]
                     or (body["direction"] == outgoing) != (body["local_side"] == "dialler")):
@@ -3389,6 +3513,46 @@ class CrossJournal:
         finally:
             self._lock_context.authenticating_open = None
 
+    @contextmanager
+    def ingress_frame(self, opened: AuthenticatedOpen, verb: str):
+        """Serialize frame correlation and publication with the same live-open checks."""
+        if not isinstance(opened, AuthenticatedOpen) or verb not in {
+            "admission", "reconcile", "envelope", "receipt", "receipt_ack", "notice",
+        }:
+            raise ProtocolRefusal("cross_stream_owner_invalid", "frame dispatch requires an authenticated stream")
+        capability = opened.capability(verb)
+        scope = decode_frames(opened.record_frame)[0]
+        self._require_root_providers()
+        with self._lock(exclusive=True):
+            self._maintain_as(capability)
+            loaded = self._load()
+            if loaded is None:
+                raise self._pair_pending()
+            checkpoint, raw = loaded
+            records, _ = self._verified(checkpoint)
+            state = project(records)
+            stopped = "disable_started" in state.phases
+            self._check_live_stream(capability, records, disabling=stopped)
+            self._require_admitting_pair(state, opened.pair_id, checkpoint, raw, records)
+            if ("enable_complete" not in state.phases or "disable_complete" in state.phases
+                or (stopped and verb not in {"receipt", "receipt_ack", "notice"})
+                or state.active_pairs.get(opened.pair_id) is None
+                or (trust_coordinate(records) or ())[:2] != (scope["enable_id"], scope["enable_generation"])):
+                raise ProtocolRefusal("cross_disabled", "the authenticated enable is no longer eligible")
+
+            def publish(record):
+                body = self._validate(record)
+                check(capability, body)
+                if body["kind"] not in {
+                    "remote_inbound", "remote_peer_receipt", "remote_receipt_confirmed", "remote_reconcile_progress",
+                    "remote_reconcile_frontier", "remote_session_refused", "remote_unpair_notice_received",
+                } or any(body.get(key) != scope[key] for key in ("enable_id", "enable_generation", "pair_id")):
+                    raise ProtocolRefusal("cross_capability_refused", "the received frame cannot write this record")
+                self._origin = capability.writer
+                return self._append_with_reserve_file(capability, body)
+
+            yield checkpoint["journal_id"], records, state.active_pairs[opened.pair_id], publish
+
     def _local_output_evidence(self, capability, opened, sender, outbound, checkpoint, raw, records):
         if (
             capability.writer != "L" or capability.verb not in ("ask", "send")
@@ -3412,6 +3576,9 @@ class CrossJournal:
             or opened.permit_output(outbound.get("direction")) is not True
         ):
             raise ProtocolRefusal("cross_stream_owner_invalid", "the exact local request has no eligible reverse permit")
+        inventory = getattr(opened.stream, "check_local_output_inventory", None)
+        if callable(inventory) and inventory(checkpoint["journal_id"], records) is not True:
+            raise ProtocolRefusal("cross_reconcile_evidence_invalid", "the checked sender inventory changed before output")
         if any(row["kind"] == "remote_sender_replay" and row.get("envelope_id") == outbound["envelope_id"]
                and (row.get("enable_id"), row.get("enable_generation"))
                == (outbound["enable_id"], outbound["enable_generation"]) for row in records):
@@ -3665,6 +3832,8 @@ class CrossJournal:
         check(capability, candidate)
         if not self._fixture_mode and candidate["kind"] == "remote_endpoint_registered":
             raise endpoint_refusal()
+        if candidate["kind"] == "remote_transport_attempt" and candidate.get("schema_version") == 2:
+            raise ProtocolRefusal("cross_stream_owner_invalid", "Only the originating local dial can record its outcome.")
         if not self._fixture_mode and capability.writer == "M" and candidate.get("cause") in {
             "anchor_absent_reconstructed", "crash"
         }:
@@ -3678,6 +3847,8 @@ class CrossJournal:
             raise self._pair_material_refusal()
         if (self._authenticate_open is not None or not self._fixture_mode) and candidate["kind"] == "remote_session_opened":
             raise ProtocolRefusal("cross_stream_owner_invalid", "only the local lifecycle publishes an authenticated open")
+        if candidate["kind"] == "remote_reconcile_progress":
+            raise ProtocolRefusal("cross_stream_owner_invalid", "reconciliation progress requires its validated frame entry")
         if candidate["kind"] == "remote_outbound" and candidate.get("schema_version") == 2:
             raise ProtocolRefusal("cross_capability_refused", "the local allocator owns the immutable sender row")
         if candidate["kind"] == "cross_inventory_item" and self._enable_approval is not None:
@@ -4628,6 +4799,8 @@ class CrossJournal:
         check(capability, candidate)
         if not self._fixture_mode and candidate["kind"] == "remote_endpoint_registered":
             raise endpoint_refusal()
+        if candidate["kind"] == "remote_transport_attempt" and candidate.get("schema_version") == 2:
+            raise ProtocolRefusal("cross_stream_owner_invalid", "Only the originating local dial can record its outcome.")
         if not self._fixture_mode and capability.writer == "L" and candidate["kind"] in _SENDER_KINDS:
             if candidate["kind"] != "remote_outbound" or candidate.get("schema_version") != 2:
                 raise ProtocolRefusal("cross_resolution_evidence_required", "resolve the sender through its command entry")

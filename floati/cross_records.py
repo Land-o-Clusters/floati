@@ -8,6 +8,8 @@ from datetime import datetime
 
 from .cross_attended import verified_start
 from .cross_coordinates import MAX_INTEGER, envelope_id, receipt_id, trust_step_head
+from .cross_dial import grant_target
+from .cross_pair_codes import grant_panel_digest
 from .cross_reserve import ACTIVATION_PRICE, COMPLETION_KINDS, COMPLETION_PRICE, PRICES, REPAIR_PRICE, completion_id, delivery_key
 from .errors import ProtocolRefusal
 from .framing import encode_frame
@@ -52,8 +54,10 @@ def _within(value, start, end=MAX_INTEGER):
 
 def validate_pair_activation(body: dict) -> None:
     """Validate the closed attended activation body, before assigning storage coordinates."""
-    if (set(body) != _PAIR_ACTIVATION or body["kind"] != "cross_pair_active"
-        or not _within(body["schema_version"], 1, 1) or not _within(body["enable_generation"], 1)
+    version = body.get("schema_version")
+    fields = _PAIR_ACTIVATION | {"transport"} if version == 2 else _PAIR_ACTIVATION
+    if (set(body) != fields or body["kind"] != "cross_pair_active"
+        or not _within(version, 1, 2) or not _within(body["enable_generation"], 1)
         or not all(_match(_HEX16, body[key]) for key in _OPENING | {"enable_id"})
         or len({body["opening_id"], body["ceremony_id"], body["ceremony_token"]}) != 3
         or body["id"] != f"cross-pair-active-{body['pair_id']}" or body["role"] not in ("S", "T")
@@ -76,6 +80,8 @@ def validate_pair_activation(body: dict) -> None:
         or not isinstance(peer["lan"], list) or len(peer["lan"]) > 16
         or any(not isinstance(address, str) or len(address) > 256 for address in peer["lan"])):
         raise _invalid()
+    if version == 2:
+        grant_target(body)
     for nodes in (body["allowlist"], body["wake_list"]):
         if (not isinstance(nodes, list) or any(not _match(IDENTIFIER_PATTERN, node) for node in nodes)
             or len(set(nodes)) != len(nodes)):
@@ -86,6 +92,11 @@ def validate_pair_activation(body: dict) -> None:
     if (not isinstance(act, dict) or set(act) != {"channel", "rendered_digest"}
         or act["channel"] != "controlling_terminal" or not _match(_HEX32, act["rendered_digest"])):
         raise _invalid()
+    if version == 2:
+        allow, wake = body["allowlist"], body["wake_list"]
+        if (allow != sorted(allow) or wake != sorted(wake)
+            or act["rendered_digest"] != grant_panel_digest(body["role"], body["transcript_receipt_digest"], allow, wake)):
+            raise _invalid()
 
 
 def pair_seen_record(activation: dict) -> dict:

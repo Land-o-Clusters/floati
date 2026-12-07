@@ -37,6 +37,10 @@ class CacheMiss(Exception):
     """Private optimization refusal; native validation remains authoritative."""
 
 
+class BankDigestMismatch(CacheMiss):
+    """Selected packed node bytes did not match their committed digest."""
+
+
 def _bytes(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
@@ -349,6 +353,8 @@ class Prefix:
         if before != _identity(self.path):
             raise IntegrityFailure("ledger_identity_changed_during_read", "events.jsonl changed during prefix validation")
         self.publish()
+        from .doctor_mail_cache import refresh
+        refresh(self, physical)
         # The complete cold prefix now lives in one compact bank. Retired
         # incremental paths can be reclaimed only after its seal is durable.
         # Ordinary sends never enumerate or rewrite the historical bank.
@@ -401,11 +407,15 @@ class Prefix:
         self.publish()
 
     def appended(self, batch, encoded, identity):
+        from .doctor_mail_cache import refresh
+
         self._check_append_identity(encoded, identity)
+        previous = self.payload.copy()
         self._appending_to = list(identity)
         try:
             self._advance(batch, encoded)
             self._seal_append(identity)
+            refresh(self, batch, previous=previous)
         finally:
             self._appending_to = None
 
@@ -714,6 +724,8 @@ class _StageState:
         self.failure = failure
 
     def install(self, identity):
+        from .doctor_mail_cache import refresh
+
         prefix = self.prefix
         prefix._check_append_identity(self.encoded, identity)
         for digest, data in self.data.items():
@@ -727,6 +739,7 @@ class _StageState:
                 pass
             os.replace(pending, target)
         prefix._seal_append(identity)
+        refresh(prefix, self.batch, previous=self.before)
 
 
 @contextmanager

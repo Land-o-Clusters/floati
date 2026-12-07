@@ -21,10 +21,9 @@ the constraint; when there is more of it, this page changes and says so.
 
 ## The ground rules
 
-- Tests run with `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover` —
-  Python 3.9 or newer and unittest, without pytest. The runtime has zero
-  third-party dependencies; the full verification suite requires Minisign on
-  `PATH`, plus Pillow and jsonschema in the Python environment running tests.
+- The full verification suite uses unittest, Minisign on `PATH`, and the
+  test environment below. Floati itself runs on Python 3.9 or newer with
+  zero third-party runtime dependencies.
 - `python3 -m floati.selftest` must pass, including manifest verification.
 - Every invited commit needs a DCO sign-off (the Developer Certificate of
   Origin): `git commit -s` adds the `Signed-off-by:` line, and the certificate
@@ -35,17 +34,24 @@ the constraint; when there is more of it, this page changes and says so.
 
 Install verification tools before running the suite. On macOS, install Minisign
 with `brew install minisign`; on Debian/Ubuntu, use `sudo apt-get install minisign`.
-Install the Python verification packages with `python3 -m pip install pillow jsonschema`
-in your chosen development environment. These tools support signature, image and
-schema checks; they are not required for the basic install and solo work-log flow.
+Install uv, then provision the pinned worktree environment and use it for
+tests and captures:
+
+```sh
+uv python install 3.12.13
+scripts/agent-bootstrap.sh
+.venv/bin/python -B -m unittest discover
+```
+
+Bootstrap selects the installed uv-managed Python 3.12.13 and creates an
+isolated `.venv` from `scripts/agent-test-requirements.txt`. If Doctor finds
+an older environment, move `.venv` aside and run bootstrap again.
 
 ### T3 worktrees on the Harbor Mac
 
-Run `scripts/agent-bootstrap.sh` from the checkout. It creates a worktree-local
-`.venv` from `scripts/agent-test-requirements.txt`. Repository setup takes no
-packages or build output from the primary checkout. The host needs Python
-matching `pyproject.toml`, Node 26 for the OpenCode bridge tests, Git, and
-Minisign. The bridge uses Node's built-ins and requires no npm install.
+Repository setup takes its test packages from the worktree lock. The host
+also needs Node 26 for the OpenCode bridge tests, Git, and Minisign. The
+bridge uses Node's built-ins and requires no npm install.
 
 Run `scripts/agent-bootstrap.sh doctor` (the `doctor` Make target) to check the
 test tools, free disk space, and installed Codex project-job profile. The

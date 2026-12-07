@@ -54,6 +54,49 @@ class ParallelSourceIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "untracked_python"):
             launcher.source_identity(self.root)
 
+    def test_bootstrapped_environment_is_exempt_but_scratch_python_is_refused(self):
+        import venv
+        from unittest import mock
+        from scripts import agent_bootstrap
+
+        launcher = self._launcher()
+        before = launcher.source_identity(self.root)
+        builder = venv.EnvBuilder(with_pip=False)
+
+        def install_fixture(*args, **kwargs):
+            package = self.root / ".venv/lib/python/site-packages/fixture_package"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("VALUE = 1\n")
+
+        # Bootstrap owns directory creation and sealing. Use a local payload
+        # in place of downloading and installing the worktree test tools.
+        with mock.patch.object(agent_bootstrap, "ROOT", self.root),\
+                mock.patch.object(agent_bootstrap.venv, "EnvBuilder", return_value=builder),\
+                mock.patch.object(agent_bootstrap.subprocess, "run", side_effect=install_fixture),\
+                mock.patch.object(agent_bootstrap, "check_venv"):
+            agent_bootstrap.bootstrap()
+        self.assertEqual(before, launcher.source_identity(self.root))
+
+        scratch = self.root / "test_scratch.py"
+        try:
+            scratch.write_text("import unittest\n")
+            for ignored in (False, True):
+                with self.subTest(ignored=ignored):
+                    if ignored:
+                        (self.root / ".git/info/exclude").write_text("/test_scratch.py\n")
+                    with self.assertRaisesRegex(ValueError, r"untracked_python: test_scratch\.py"):
+                        launcher.source_identity(self.root)
+        finally:
+            scratch.unlink()
+
+        marker = self.root / ".venv/.agent-bootstrap"
+        marker.write_text(str(self.root / "foreign-worktree") + "\n")
+        with self.assertRaisesRegex(ValueError, r"untracked_python: \.venv/"):
+            launcher.source_identity(self.root)
+        marker.unlink()
+        with self.assertRaisesRegex(ValueError, r"untracked_python: \.venv/"):
+            launcher.source_identity(self.root)
+
     def test_deleted_tracked_input_is_refused(self) -> None:
         launcher = self._launcher()
         (self.root / "subject.py").unlink()

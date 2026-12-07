@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import select
 import ssl
+import stat
 import sys
 from dataclasses import dataclass, field
 from hmac import compare_digest
@@ -111,6 +114,58 @@ def raw_send(stream: _Stream, payload: bytes, deadline: float) -> None:
     stream.sendall(payload)
 
 
+class StdioStream:
+    """Own the endpoint's dedicated protocol descriptors, with absolute I/O deadlines."""
+
+    def __init__(self, reader, writer):
+        self.reader, self.writer = reader, writer
+        self._deadline = monotonic()
+        try:
+            if reader == writer:
+                raise ValueError("distinct protocol descriptors required")
+            for fd in (reader, writer):
+                mode = os.fstat(fd).st_mode
+                if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+                    raise ValueError("protocol descriptors must be pipes or sockets")
+                os.set_blocking(fd, False)
+        except BaseException:
+            self.close()
+            raise
+
+    def fileno(self):
+        return self.reader
+
+    def settimeout(self, timeout):
+        self._deadline = monotonic() + timeout
+
+    def recv(self, size):
+        while select.select([self.reader], [], [], remaining(self._deadline))[0]:
+            try:
+                return os.read(self.reader, size)
+            except BlockingIOError:
+                continue
+        raise TimeoutError
+
+    def sendall(self, data):
+        pending = memoryview(data)
+        while pending:
+            if not select.select([], [self.writer], [], remaining(self._deadline))[1]:
+                raise TimeoutError
+            try:
+                written = os.write(self.writer, pending)
+            except BlockingIOError:
+                continue
+            if not written:
+                raise BrokenPipeError
+            pending = pending[written:]
+
+    def close(self):
+        descriptors = {self.reader, self.writer} - {-1}
+        self.reader = self.writer = -1
+        for fd in descriptors:
+            os.close(fd)
+
+
 class TlsStream:
     def __init__(self, stream: _Stream, identity: TlsIdentity, *, server: bool, deadline: float):
         self._stream = stream
@@ -203,6 +258,15 @@ class LanPairChannel:
             raise EOFError
         return self._secure
 
+    def accepted_local_address(self):
+        if self._role != "S":
+            raise ProtocolRefusal("cross_endpoint_unproved", "A local accepted address is unavailable.")
+        address = self._stream.getsockname()
+        host, port = address[:2]
+        if len(address) == 4 and address[3] and "%" not in host:
+            host = f"{host}%{address[3]}"
+        return {"host": host, "port": port}
+
     def send(self, payload: bytes, deadline: float) -> None:
         if not 0 < len(payload) <= 16384:
             raise ProtocolRefusal("cross_pairing_protocol", "The pairing message exceeds the frame bounds.")
@@ -214,6 +278,13 @@ class LanPairChannel:
             secure.send(frame, deadline)
 
     def receive(self, deadline: float) -> bytes:
+        return self._receive_frame(deadline, wait_for_start=False)
+
+    def receive_started(self, deadline: float) -> bytes:
+        """Allow the final to start late, then bound the rest of its frame."""
+        return self._receive_frame(deadline, wait_for_start=True)
+
+    def _receive_frame(self, deadline, *, wait_for_start):
         secure = self._use()
 
         def receive(size, expiry):
@@ -221,7 +292,11 @@ class LanPairChannel:
                 return raw_receive(self._stream, size, expiry)
             return secure.receive(size, expiry)
 
-        size = int.from_bytes(read_exact(receive, 4, deadline), "big")
+        prefix = b""
+        if wait_for_start:
+            prefix = read_exact(receive, 1, deadline)
+            deadline = min(deadline, monotonic() + 30)
+        size = int.from_bytes(prefix + read_exact(receive, 4 - len(prefix), deadline), "big")
         if not 0 < size <= 16384:
             raise ProtocolRefusal("cross_pairing_protocol", "The pairing message exceeds the frame bounds.")
         return read_exact(receive, size, deadline)
@@ -243,3 +318,27 @@ class LanPairChannel:
 
     def close(self) -> None:
         self._stream.close()
+
+
+class SshPairChannel(LanPairChannel):
+    """Keep the outer SSH child attached through comparison and both finals."""
+
+    def __init__(self, process, cert, key, runtime, *, password=None):
+        self._process = process
+        try:
+            super().__init__(process.stream, "T", cert, key, runtime, password=password)
+        except BaseException:
+            process.close()
+            raise
+
+    def _receive_frame(self, deadline, *, wait_for_start):
+        from .cross_pair import TransportFailure
+
+        try:
+            return super()._receive_frame(deadline, wait_for_start=wait_for_start)
+        except (OSError, EOFError):
+            result = self._process.outcome(min(deadline, monotonic() + 1))
+            raise TransportFailure(result) from None
+
+    def close(self):
+        self._process.close()

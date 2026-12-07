@@ -277,3 +277,34 @@ def verify_complete_consumed_bank(home, raw, *, node, worker_session_id=None):
         worker_session_id=worker_session_id)
     return verify_consumed_prefix_effect(home, raw, raw, {}, testimony, node=node,
         worker_session_id=worker_session_id)
+
+
+@_refusal
+def verify_consumed_roll_fallback(root, raw, *, node, worker_session_id):
+    """Validate a native roll fallback with no usable current-epoch bank."""
+    from floati.message_consumption import MessageConsumption
+
+    relative, _, _ = _coordinates(root, node, worker_session_id)
+    name = cache_name(relative)
+    cache = _base._cache(raw, name)
+    seal = name + "/seal.key"
+    require(set(cache) == {seal} and len(cache[seal]) == 32,
+            "rolled fallback bank must have only its retained seal")
+    metadata = _base._metadata(root.tenant_home, name)
+    _base._check_metadata(metadata, cache, name, bucketed=True)
+    require((root.tenant_home / seal).read_bytes() == cache[seal],
+            "rolled fallback seal differs from retained bytes")
+    event_raw = raw["events.jsonl"]
+    identity = _live(root, "events.jsonl", event_raw)
+    rows = _keys._transcript(root, "events.jsonl", frozenset(EVENT_KINDS), event_raw)
+    require(rows and rows[0]["kind"] == "bus_epoch_roll_receipt",
+            "uncertified consumption requires a retained epoch roll")
+    consumed_raw = raw[relative]
+    consumed_identity = _live(root, relative, consumed_raw)
+    controller = MessageConsumption(root)
+    controller._validated_history(node, rows, raw_sources=[(Path(relative), consumed_raw)], sealed=True)
+    require(_live(root, relative, consumed_raw) == consumed_identity
+        and _live(root, "events.jsonl", event_raw) == identity
+        and _base._metadata(root.tenant_home, name) == metadata
+        and (root.tenant_home / seal).read_bytes() == cache[seal],
+        "rolled fallback source or seal changed during proof")

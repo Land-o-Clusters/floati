@@ -13,7 +13,7 @@ import copy
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import fields, is_dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -307,6 +307,15 @@ class NativeFixture:
         self.publish()
         self.roll()
 
+    def _hook_journal_events(self):
+        """Name the exit path of every cursor hook run, so a bare `{}` explains itself."""
+        from floati.cursor_wait import _journal_path
+        try:
+            lines = _journal_path(self.root.path, self.node).read_text(encoding="utf-8").splitlines()
+            return [json.loads(line).get("event") for line in lines if line.strip()]
+        except (OSError, ValueError):
+            return []
+
     def adapter(self, *, on_sleep=None, on_each_sleep=None, output=None):
         from floati import codex_wait, cursor_wait
         clock, sleeps = [0.0], []
@@ -319,6 +328,16 @@ class NativeFixture:
                 on_sleep()
             if on_each_sleep is not None:
                 on_each_sleep(len(sleeps))
+        # The hook's budget and its journal stamps must share the virtual
+        # clock. The waiter charges the wall seconds since the conversation's
+        # last journal row against its chain budget (cursor_wait.py, chain
+        # state), so a real stamp lets a slow machine end this run with `{}`.
+        # One timeline per fixture: run N starts where run N-1 ended.
+        epoch = self.__dict__.setdefault("_hook_epoch",
+            datetime.now(timezone.utc).replace(microsecond=0))
+        carried = self.__dict__.get("_hook_carried", 0.0)
+        def hook_stamp():
+            return (epoch + timedelta(seconds=carried + clock[0])).strftime("%Y-%m-%dT%H:%M:%SZ")
         previous = Path.cwd()
         os.chdir(self.workspace)
         status, failure = None, None
@@ -334,14 +353,16 @@ class NativeFixture:
                     stdout=output, stderr=errors, last_seen_root=self.workspace,
                     clock=lambda: clock[0], sleep=sleep,
                     wait_readable=scripted_readiness(sleep, interval=1.0),
-                    ledger_mtime=lambda: 0)
+                    ledger_mtime=lambda: 0, now_utc=hook_stamp)
         except BaseException as exc:
             failure = {"type": type(exc).__name__, "detail": str(exc)}
             raise
         finally:
             os.chdir(previous)
+            self._hook_carried = carried + clock[0]
             self.last_adapter = {"status": status, **output.evidence(), "stderr": errors.getvalue(),
-                                 "sleeps": sleeps, "exception": failure}
+                                 "sleeps": sleeps, "exception": failure,
+                                 "journal_events": self._hook_journal_events()}
         return self.last_adapter
 
 

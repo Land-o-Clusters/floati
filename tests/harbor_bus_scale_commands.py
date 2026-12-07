@@ -38,6 +38,7 @@ _ADMINISTRATION_PATHS = frozenset({
     "chart remove-root", "survey", "snapshot", "context policy set",
     "context policy clear", "presence set", "role transfer-architect", "role new",
     "role import", "role edit", "cross enable", "cross disable",
+    "cross endpoint", "cross pair relay", "cross pair show", "cross pair join",
 })
 
 
@@ -161,7 +162,7 @@ class BusScaleCommandCoverageTests(unittest.TestCase):
         classified = _commands.classify_contract(self.rows)
         routine = classified["routine"]
         administration = classified["administration"]
-        self.assertEqual(64, len(_ADMINISTRATION_PATHS))
+        self.assertEqual(68, len(_ADMINISTRATION_PATHS))
         self.assertEqual(_ADMINISTRATION_PATHS, set(administration))
         self.assertEqual([], classified["unknown"])
         self.assertEqual(len(routine), len(set(routine)))

@@ -15,6 +15,28 @@ HELP_COPY = {
            'notes': (),
            'examples': 'floati cross enable --root /absolute/fleet --preview',
            'option_docs': {}},
+ 'cross endpoint': {'description': 'receive the SSH protocol stream',
+                    'body': 'SSH starts this command on the receiving machine. The installed endpoint requires a qualified local key store.',
+                    'notes': (), 'examples': 'floati cross endpoint --stdio',
+                    'option_docs': {'--stdio': 'Use standard input and output for the binary protocol.'}},
+ 'cross pair': {'description': 'access the local pairing window',
+                'body': 'The SSH relay connects to the receiving machine’s attended pairing window.',
+                'notes': (), 'examples': 'floati cross pair relay', 'option_docs': {}},
+ 'cross pair show': {'description': 'open one attended pairing window',
+                     'body': 'Choose the local address or SSH relay in your own terminal.',
+                     'notes': ('Pairing requires a complete enable and a qualified terminal and local provider.',),
+                     'examples': 'floati cross pair show --root /absolute/fleet --address 192.0.2.10:47210',
+                     'option_docs': {'--address': 'Exact address to bind on this machine.',
+                                     '--ssh-relay': 'Open a local window for the SSH relay.'}},
+ 'cross pair join': {'description': 'join one attended pairing window',
+                     'body': 'Choose the other machine’s address or your SSH settings in your own terminal.',
+                     'notes': ('Pairing requires a complete enable and a qualified terminal and local provider.',),
+                     'examples': 'floati cross pair join --root /absolute/fleet --address 192.0.2.10:47210',
+                     'option_docs': {'--address': 'Exact address of the other machine.',
+                                     '--ssh-alias': 'Use this exact alias from your SSH configuration.'}},
+ 'cross pair relay': {'description': 'forward an SSH stream to the local pairing window',
+                      'body': 'SSH starts this command during an attended pairing. The installed relay requires a qualified local key store.',
+                      'notes': (), 'examples': 'floati cross pair relay', 'option_docs': {}},
  'cross enable': {'description': 'preview or approve local cross-machine opt-in',
                   'body': 'Preview the inventory or approve the exact plan at a controlling terminal outside a seat workspace.',
                   'notes': ('Enable requires a qualified local key store.',),
@@ -626,9 +648,10 @@ HELP_COPY = {
  'quota collect': {'description': 'collect one local quota receipt',
                    'body': 'Append one citation-bound quota receipt from a ruled local intake.',
                    'notes': ('Claude and Gemini read bounded standard input; Codex requires an explicit '
-                             'local app-server executable; honest UNKNOWN cells read no provider surface.',),
+                             'local app-server executable; honest UNKNOWN cells read no provider surface.',
+                             'Replace OBSERVATION_TIMESTAMP with the time the quota was observed.'),
                    'examples': 'floati quota collect --root ~/fleet --provider openai_codex --observed-at '
-                               '2026-08-29T12:00:00Z --idempotency-key quota-1 --executable '
+                               'OBSERVATION_TIMESTAMP --idempotency-key quota-1 --executable '
                                '/opt/homebrew/bin/codex',
                    'option_docs': {}},
  'quota show': {'description': 'inspect one provider quota receipt',
@@ -784,17 +807,19 @@ HELP_COPY = {
                       'body': "Record one MANAGED-mode session adoption under the consumer's grant and the "
                               "manager's exact active authority lease.",
                       'notes': ('Two trust gates apply and neither substitutes for the other: the read-seam '
-                                'grant and the L1 authority binding.',),
+                                'grant and the L1 authority binding.',
+                                'Replace GRANT_EXPIRES_AT with the exact expires_at value from the selected grant.'),
                       'examples': 'floati confluence adopt --root ~/fleet --consumer puddle --session sess-1 '
                                   '--manager manager-a --authority-subject subj-1 --authority-epoch 1 '
-                                  '--authority-expires-at 2026-08-31T00:00:00.000Z',
+                                  '--authority-expires-at GRANT_EXPIRES_AT',
                       'option_docs': {}},
  'confluence release': {'description': 'release one adopted session',
                         'body': 'Record one release binding the exact active adoption, manager, and lease '
                                 'epoch.',
-                        'notes': ('Both trust gates apply here exactly as on adopt.',),
+                        'notes': ("Requires the consumer's active grant. Use the adoption ID from the receipt "
+                                  "for the session you intend to release.",),
                         'examples': 'floati confluence release --root ~/fleet --consumer puddle --session '
-                                    'sess-1 --manager manager-a --authority-epoch 1',
+                                    'sess-1 --manager manager-a --authority-epoch 1 --adoption-id ADOPTION_ID',
                         'option_docs': {}},
  'confluence status': {'description': 'list recorded read grants',
                        'body': 'List every recorded grant and revocation for one root, in ledger order.',
@@ -1308,7 +1333,8 @@ HELP_COPY = {
                           '--explain': 'Read-only explanation.',
                           '--json': 'Declare machine consumption of the version-zero contract.'}},
  'doctor': {'description': 'diagnose root and bundle integrity',
-            'body': 'Run physically read-only typed checks for root, registry, manifest, currency, symlink '
+            'body': 'Diagnose the installed Python distribution when --source is omitted. '
+                    'With --source, run physically read-only typed checks for root, registry, manifest, currency, symlink '
                     'identity, the sole consumption coordinate, sandbox write coordinates, and an explicitly '
                     'supplied local gateway config. Sandbox checks run by default.',
             'notes': ('The installer-shadow check reads PATH as supplied; a PATH that omits the install '
@@ -1318,14 +1344,15 @@ HELP_COPY = {
             'examples': 'floati doctor --root ~/fleet --source /repo/floati --ref origin/lane/hm0 '
                         '--gateway-config ~/gateway.json',
             'option_docs': {'--root': 'Explicit fleet direct home.',
-                            '--source': 'Explicit Floati source checkout.',
+                            '--source': 'Explicit Floati source checkout for source-install checks.',
                             '--ref': 'Named deployment currency ref.',
+                            '--deep': 'Re-read indexed mail-health records when a source checkout is supplied.',
                             '--gateway-config': 'Local stdio gateway v0 config; no discovery.',
                             '--profile': 'Ruled profile (bus-only, orchestration), never inferred; bus-only '
                                          'expects live directories to be absent.',
                             '--no-sandbox': 'Skip the default sandbox write-set checks. There is no enabling '
                                             'flag because checks are on by default.',
-                            '--probe': 'Send a loopback envelope to every registered node and verify each '
+                            '--probe': 'Requires --source. Send a loopback envelope to every registered node and verify each '
                                        'drains it within the budget (appends probe mail; per-node '
                                        'PASS/DEAF).',
                             '--probe-budget': 'Probe drain budget in seconds per node.',

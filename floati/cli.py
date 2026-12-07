@@ -229,6 +229,7 @@ def _confluence_release(args: argparse.Namespace) -> HandlerResult:
         session=args.session,
         manager=args.manager,
         authority_epoch=args.authority_epoch,
+        adoption_id=args.adoption_id,
     )
     return "ok", {
         "release_id": record["id"],
@@ -239,12 +240,12 @@ def _confluence_release(args: argparse.Namespace) -> HandlerResult:
 
 
 def _confluence_bundle(args: argparse.Namespace) -> HandlerResult:
-    from .confluence import materialize_bundle
+    from .confluence import materialize_bundle_result
 
-    out = materialize_bundle(
-        _root(args.root), consumer=args.consumer, out=Path(args.out),
+    root = _root(args.root)
+    out, document, summary = materialize_bundle_result(
+        root, consumer=args.consumer, out=Path(args.out),
         version=args.schema_version)
-    document = json.loads(out.read_text(encoding="utf-8"))
     evidence = {
         "grant_id": document["grant_id"],
         "consumer": args.consumer,
@@ -252,8 +253,10 @@ def _confluence_bundle(args: argparse.Namespace) -> HandlerResult:
         "entries": len(document["entries"]),
         "snapshot_at": document["snapshot_at"],
     }
+    if summary is not None:
+        evidence["codex_activity"] = summary
     from .inbound_hold import held_item_marks
-    marks = held_item_marks(_root(args.root))
+    marks = held_item_marks(root)
     if marks:
         evidence["inbound_holds"] = marks
     return "ok", evidence, OK
@@ -1167,6 +1170,20 @@ def _plan(args: argparse.Namespace) -> HandlerResult:
 
 
 def _doctor(args: argparse.Namespace) -> HandlerResult:
+    if args.source is None:
+        from .doctor_package import installed_doctor
+
+        if args.probe:
+            raise ProtocolRefusal(
+                "doctor_probe_source_required",
+                "A loopback probe requires a source checkout.",
+                remedy="Pass --source PATH to run doctor --probe.",
+            )
+        artifact, return_code = installed_doctor(
+            args.root, codex_hooks=args.codex_hooks, codex_config=args.codex_config,
+        )
+        return str(artifact["state"]), artifact, return_code
+
     from .doctor import Doctor
 
     doctor = Doctor(
@@ -1179,6 +1196,7 @@ def _doctor(args: argparse.Namespace) -> HandlerResult:
         codex_hooks=args.codex_hooks,
         codex_config=args.codex_config,
         no_sandbox=getattr(args, "no_sandbox", False),
+        deep=getattr(args, "deep", False),
     )
     artifact, return_code = doctor.artifact()
     if getattr(args, "probe", False):
@@ -2382,7 +2400,7 @@ def _wake_callback(args: argparse.Namespace) -> HandlerResult:
 def _describe(args: argparse.Namespace) -> HandlerResult:
     from .command_contract import describe_parser
 
-    return "ok", describe_parser(_parser()), OK
+    return "ok", describe_parser(_runtime_parser()), OK
 
 
 def _overlap_observe(args: argparse.Namespace) -> HandlerResult:
@@ -2482,7 +2500,15 @@ def _checkout_liveness(args: argparse.Namespace) -> HandlerResult:
     return "ok", evidence, OK
 
 
-def _parser() -> _ArtifactParser:
+def _package_install() -> bool:
+    return getattr(sys.modules[__package__], "_PACKAGE_INSTALL", False)
+
+
+def _runtime_parser() -> _ArtifactParser:
+    return _parser(package_install=True) if _package_install() else _parser()
+
+
+def _parser(*, package_install: bool = False) -> _ArtifactParser:
     parser = _ArtifactParser(prog="floati")
     parser.floati_exit_codes = _EXIT_CODE_CONTRACT
     commands = parser.add_subparsers(dest="command", required=True)
@@ -2616,6 +2642,7 @@ def _parser() -> _ArtifactParser:
     confluence_release.add_argument("--session", required=True)
     confluence_release.add_argument("--manager", required=True, metavar='NODE')
     confluence_release.add_argument("--authority-epoch", type=int, required=True, metavar='N')
+    confluence_release.add_argument("--adoption-id", required=True, metavar="ID")
     confluence_release.set_defaults(handler=_confluence_release)
 
     register = commands.add_parser("register")
@@ -2898,8 +2925,9 @@ def _parser() -> _ArtifactParser:
 
     doctor = commands.add_parser("doctor", floati_mcp_exposure="read")
     doctor.add_argument("--root")
-    doctor.add_argument("--source", required=True)
+    doctor.add_argument("--source", required=not package_install)
     doctor.add_argument("--ref", default="origin/main")
+    doctor.add_argument("--deep", action="store_true", help="Re-read the indexed mail-health records.")
     doctor.add_argument("--gateway-config", metavar='PATH')
     doctor.add_argument("--profile", metavar='PROFILE')
     doctor.add_argument(
@@ -3356,7 +3384,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if static_help is not None:
             print(static_help, end="")
             return OK
-    parser = _parser()
+    parser = _runtime_parser()
     from .command_contract import schema_version_for_arguments
 
     artifact_schema_version = schema_version_for_arguments(parser, arguments)

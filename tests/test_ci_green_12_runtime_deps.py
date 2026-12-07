@@ -1,16 +1,7 @@
-"""Fence: selftest runtime deps stay unpinned names installed before the suite.
+"""Pin public selftest dependencies for each Python version.
 
-CI-GREEN-12 reads the orphan ``codex/ci-runtime-dependencies`` ``f57381ee``.
-That branch added pinned ``requirements-selftest.txt`` (jsonschema==4.25.1,
-Pillow==11.3.0) and rewired both public workflows to
-``pip install --requirement requirements-selftest.txt``. Main already
-installs unpinned ``pillow jsonschema`` plus minisign before
-``python3 -m floati.selftest``. A pin file would fight that step.
-
-This module lands the orphan's *property* against main's install step:
-the two public workflow files install unpinned pillow and jsonschema
-before the suite, and the pinned requirements file does not exist.
-``.github/workflows`` is not edited here.
+CI-GREEN-12 also rejects the orphan requirements-selftest.txt and its
+install command. The modern Pillow pin is scoped to the matrix steps.
 """
 
 from __future__ import annotations
@@ -19,16 +10,21 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from floati.workflow_runner_fence import load_workflow
+
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 UNPINNED_INSTALL = (
     "python3 -m pip install --disable-pip-version-check --quiet pillow jsonschema"
 )
-SUITE = "python3 -m floati.selftest"
-PUBLIC_WORKFLOWS = (
-    ".github/workflows/selftest.yml",
-    ".github/workflows/release-gate.yml",
+MODERN_INSTALL = (
+    "python3 -m pip install --disable-pip-version-check --quiet pillow==13.0.0 jsonschema"
 )
+SUITE = "python3 -m floati.selftest"
+PUBLIC_SELFTEST = ".github/workflows/selftest.yml"
+MODERN_SELFTEST = ".github/workflows/selftest-modern.yml"
+RELEASE_GATE = ".github/workflows/release-gate.yml"
+PUBLIC_WORKFLOWS = (PUBLIC_SELFTEST, RELEASE_GATE, MODERN_SELFTEST)
 PINNED_REQUIREMENTS = "requirements-selftest.txt"
 ORPHAN_INSTALL = "python3 -m pip install --requirement requirements-selftest.txt"
 
@@ -58,17 +54,41 @@ class RuntimeDependencyFenceTests(unittest.TestCase):
         self.assertEqual([], pinned_requirements_findings(REPOSITORY_ROOT))
         self.assertFalse((REPOSITORY_ROOT / PINNED_REQUIREMENTS).exists())
 
-    def test_public_workflows_install_unpinned_pillow_jsonschema_before_selftest(
+    def test_public_workflows_install_version_scoped_dependencies_before_selftest(
         self,
     ) -> None:
-        for relative in PUBLIC_WORKFLOWS:
+        expected_by_workflow = {
+            PUBLIC_SELFTEST: [(None, UNPINNED_INSTALL)],
+            MODERN_SELFTEST: [("matrix.python != '3.9'", MODERN_INSTALL)],
+            RELEASE_GATE: [(None, UNPINNED_INSTALL)],
+        }
+        for relative, expected_installs in expected_by_workflow.items():
             with self.subTest(workflow=relative):
                 text = (REPOSITORY_ROOT / relative).read_text(encoding="utf-8")
-                self.assertIn(UNPINNED_INSTALL, text)
-                self.assertIn(SUITE, text)
-                self.assertLess(text.index(UNPINNED_INSTALL), text.index(SUITE))
-                self.assertNotIn("pillow==", text.lower())
+                job = load_workflow(text)["jobs"]["full-selftest"]
+                steps = job["steps"]
+                suite_index, = [i for i, step in enumerate(steps) if step.get("run") == SUITE]
+                installs = [
+                    (i, step.get("if"), line)
+                    for i, step in enumerate(steps)
+                    for line in step.get("run", "").splitlines()
+                    if "pip install" in line
+                ]
+                self.assertEqual(
+                    expected_installs, [(condition, line) for _, condition, line in installs]
+                )
+                self.assertTrue(all(i < suite_index for i, _, _ in installs))
                 self.assertNotIn("jsonschema==", text.lower())
+                if relative == MODERN_SELFTEST:
+                    self.assertEqual(
+                        {"python": ["3.12.13", "3.13.18"]},
+                        job["strategy"]["matrix"],
+                    )
+                    setup, = [
+                        step for step in steps
+                        if step.get("uses", "").startswith("actions/setup-python@")
+                    ]
+                    self.assertEqual("${{ matrix.python }}", setup["with"]["python-version"])
 
     def test_control_orphan_pin_file_and_requirement_install_are_findings(
         self,
@@ -89,6 +109,9 @@ class RuntimeDependencyFenceTests(unittest.TestCase):
                 f"{UNPINNED_INSTALL}\n{SUITE}\n",
                 encoding="utf-8",
             )
+            (workflows / "selftest-modern.yml").write_text(
+                f"{MODERN_INSTALL}\n{SUITE}\n", encoding="utf-8"
+            )
             self.assertEqual(
                 [
                     PINNED_REQUIREMENTS,
@@ -106,6 +129,9 @@ class RuntimeDependencyFenceTests(unittest.TestCase):
             body = f"{UNPINNED_INSTALL}\n{SUITE}\n"
             (workflows / "selftest.yml").write_text(body, encoding="utf-8")
             (workflows / "release-gate.yml").write_text(body, encoding="utf-8")
+            (workflows / "selftest-modern.yml").write_text(
+                f"run: {MODERN_INSTALL}\nrun: {SUITE}\n", encoding="utf-8"
+            )
             self.assertEqual([], pinned_requirements_findings(root))
 
 

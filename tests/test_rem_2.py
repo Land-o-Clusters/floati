@@ -27,19 +27,19 @@ ROLE_VERB_FILES = frozenset(
     }
 )
 
-PINNED_PROTOCOL_COUNT = 1517
+PINNED_PROTOCOL_COUNT = 1535
 
-PINNED_KIND_NONE_COUNT = 1160
+PINNED_KIND_NONE_COUNT = 1176
 
-PINNED_BOUND_COUNT = 357
+PINNED_BOUND_COUNT = 359
 
-PINNED_UNBOUND_COUNT = 1133
+PINNED_UNBOUND_COUNT = 1148
 
-PINNED_MIXED_COUNT = 27
+PINNED_MIXED_COUNT = 28
 
-PINNED_UNRESOLVED_PROTOCOL = 140
+PINNED_UNRESOLVED_PROTOCOL = 142
 
-PINNED_INTEGRITY_COUNT = 168
+PINNED_INTEGRITY_COUNT = 172
 
 PINNED_DURABILITY_COUNT = 26
 
@@ -52,6 +52,7 @@ PINNED_ROOT_SHARED = frozenset({
 
 PINNED_INTEGRITY_DURABILITY = frozenset({
     'adhoc_dispatch_authentication_failed',
+    'cross_journal_corrupt',
     'deployment_manifest_invalid',
     'duplicate_record_id',
     'effect_evidence_invalid',
@@ -77,6 +78,7 @@ PINNED_INTEGRITY_DURABILITY = frozenset({
     'record_too_large',
     'schema_version_invalid',
     't3_child_link_unbound',
+    't3_work_child_unbound',
     'thread_attachment_detached',
     'thread_attachment_missing',
     'tide_reading_invalid',
@@ -99,15 +101,15 @@ PINNED_ROLE_INVALID_OUTSIDE = frozenset({
     'operator_role_invalid',
 })
 
-PINNED_OTHER_COUNT = 1113
+PINNED_OTHER_COUNT = 1127
 
-PINNED_PROTOCOL_DIGEST = '5a05e9968d090fec9ddf0cacfe372e0c3127f01cd97fbddc0d5a92c3540dba7f'
+PINNED_PROTOCOL_DIGEST = 'ed6692aa38920a861e499fc417913acf70a0555496e8ec4d528cfd3021fe409e'
 
-PINNED_KIND_NONE_DIGEST = '4470e371d27cdb0233091d03ccc53d24be64e6b2c02432c334466dfb5caaf3d0'
+PINNED_KIND_NONE_DIGEST = '7c20e47a5516cae6d7f35c1a340e084d0fd3172321bbe5f43db6a2fe436c7bee'
 
-PINNED_OTHER_DIGEST = '9e619129163efd6dbac23cae6475df2216257c50dabcc571680d7a1dd17498de'
+PINNED_OTHER_DIGEST = '34b728a540500e63261b822d24221c7732bcd6143b68faabf35811b1893a9138'
 
-PINNED_INTEGRITY_DIGEST = '2a7a3f183d04a965cdbf833d9e7cd135d9138080232b55cb0dc8f935809cd640'
+PINNED_INTEGRITY_DIGEST = 'f04fa3e9989b8b94abbb2b742e9367bed71d32cf6baf17ea4776f114bf2b1a1c'
 
 PINNED_DURABILITY_DIGEST = 'bdf41d0bc0206ba1e3221dfd7f56ad1410ae25bc6a4d357d55eec4649eafd0f5'
 
@@ -153,6 +155,7 @@ PINNED_BOUND = frozenset({
     'codex_wait_holder_testimony_short',
     'codex_wait_hook_conflict',
     'codex_wait_start_time_unmeasurable',
+    'confluence_activity_opt_in_only',
     'consume_ack_binding_mismatch',
     'consume_idempotency_conflict',
     'consume_item_archived',
@@ -174,6 +177,7 @@ PINNED_BOUND = frozenset({
     'deployment_currency_unavailable',
     'dispatch_brief_invalid',
     'doctor_home_invalid',
+    'doctor_probe_source_required',
     'door_cancelled',
     'door_terminal_io_failed',
     'epoch_history_controller_only',
@@ -475,6 +479,7 @@ PINNED_MIXED = frozenset({
     'adhoc_dispatch_authentication_failed',
     'adhoc_write_confinement_unsupported',
     'capability_selector_unsatisfied',
+    'cross_panel_unavailable',
     'effect_launch_binding_invalid',
     'epoch_selected_member_changed',
     'idempotency_conflict',

@@ -526,7 +526,8 @@ def witness(case, home, before, artifact, context, detail, *, delivery_prefix_in
     rows = []
     if case in _REQUIRED:
         path,kind,count = _REQUIRED[case]
-        rows = [row for row in _appended(root,before,path) if row["kind"]==kind]
+        appended = _appended(root,before,path)
+        rows = [row for row in appended if row["kind"]==kind]
         _require(len(rows)==count,"native selected work did not append its exact positive receipt count")
     if case in {"lane-open","lane-close"}:
         _equal(evidence["record"],rows[0],"complete native lane receipt")
@@ -570,7 +571,7 @@ def witness(case, home, before, artifact, context, detail, *, delivery_prefix_in
         _equal(rows[0]["item_ids"],[context["message"]["id"]],"selected common-prefix envelope")
         _equal(evidence["state"],"fresh_work","positive native wake work")
     elif case == "wake-record":
-        _equal(evidence,rows[0],"complete native wake attempt")
+        _equal(appended,[evidence],"exact native wake attempt append")
         _equal(evidence["outcome"],"queued","native external prompt outcome")
         _equal(evidence["decision_receipt_id"],context["decision"]["receipt"]["id"],"native decision binding")
     elif case == "context-reading-record":
@@ -792,6 +793,17 @@ def normalize(case, delta, artifact, context, **bounds):
         proof = verify_prefix_effect(home,before,after,delta,bounds.get("prefix_input"))
         cache_paths.update(proof["changed_files"])
         semantic[SUMMARY] = proof["semantic"]
+    if case=="wake-record":
+        from _bus_scale_fixture_proofs.bus_scale_prefix_effects import CACHE, SUMMARY, verify_readonly_prefix_rebuild
+        from _bus_scale_fixture_proofs.bus_scale_cursor_prefix_effects import raw_candidate_delta
+        _require(retained is not None,"wake-record cache effect needs immediate before bytes")
+        paths = verify_readonly_prefix_rebuild(home,before,after,bounds.get("wake_prefix_input"))
+        raw_changes = raw_candidate_delta(before,after)
+        _equal({path: change for path, change in delta.items() if path == CACHE or path.startswith(CACHE + "/")},
+               {path: raw_changes[path] for path in paths}, "complete wake-record send cache delta")
+        if paths:
+            cache_paths.update(paths)
+            semantic[SUMMARY] = {"operation": "verified_readonly_prefix_rebuild"}
     if case=="wake-wait" and bounds.get("delivery_prefix_input") is not None:
         from _bus_scale_fixture_proofs.bus_scale_cursor_prefix_effects import SUMMARY_DELIVERY, verify_delivery_prefix_effect
         _require(retained is not None,"native delivery cache effect needs immediate before bytes")

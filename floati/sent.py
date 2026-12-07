@@ -51,7 +51,7 @@ def _sender_frames(root: FloatiRoot, sender: str) -> List[Dict[str, object]]:
         tree = mail_summary.bank_tree(prefix)
         head = prefix.get("mail-sender-v1", sender)
         pending = [] if head is None else [head]
-        selected, seen = [], set()
+        selected, seen, ordinals = [], set(), set()
         while pending:
             digest = pending.pop()
             if digest in seen:
@@ -63,11 +63,17 @@ def _sender_frames(root: FloatiRoot, sender: str) -> List[Dict[str, object]]:
                 continue
             item = node["item"]
             row = prefix.get("id", item["id"])
+            # The sealed sender tree already authenticates the physical order.
+            # The global ordinal lookup would reread a second path to that fact.
+            ordinal = item["ordinal"]
             if (row is None or row.get("kind") != "message_envelope"
+                    or row.get("id") != item["id"]
                     or row.get("sender") != sender or row.get("timestamp") != item["timestamp"]
-                    or prefix.get("mail-ordinal-v1", item["id"]) != item["ordinal"]):
+                    or type(ordinal) is not int or not 0 <= ordinal < prefix.payload["count"]
+                    or ordinal in ordinals):
                 raise send_prefix.CacheMiss()
-            selected.append((item["ordinal"], row))
+            ordinals.add(ordinal)
+            selected.append((ordinal, row))
         if (len(selected) != tree.count(head)
                 or prefix.payload["identity"] != send_prefix._identity(prefix.path)):
             raise send_prefix.CacheMiss()

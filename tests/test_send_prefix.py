@@ -368,6 +368,106 @@ class SendPrefixTests(StableSourceFixture, unittest.TestCase):
                 self.assertIsNone(proof.get("send", "never-sent"))
         self.assertEqual(counts[0], counts[1],
             "tenfold cold history grew the fixture's cache-file cleanup")
+        self.assert_packed_lookup_read_budget()
+
+    def assert_packed_lookup_read_budget(self):
+        import hashlib
+        from floati import send_bank
+        from tests.bus_scale_io import IOProbe
+
+        bank = self.root.tenant_home / "lookup-bank.bin"
+        value = b"selected"
+        selected = hashlib.sha256(value).hexdigest()
+        native, planted = [], []
+        for size in (64, 640):
+            members = {hashlib.sha256(raw).hexdigest(): raw
+                       for raw in (str(index).encode() for index in range(size))}
+            members[selected] = value
+            for legacy, counts in ((False, native), (True, planted)):
+                if legacy:
+                    # Keep every selected value and its independent digest.
+                    # Plant only the formerly global directory lookup.
+                    magic = b"FLOATI-SEND-BANK\x00\x01"
+                    directory = bytearray(magic + len(members).to_bytes(8, "big"))
+                    offset = len(directory) + 44 * len(members)
+                    for digest, raw in sorted(members.items()):
+                        directory.extend(bytes.fromhex(digest) + offset.to_bytes(8, "big")
+                                         + len(raw).to_bytes(4, "big"))
+                        offset += len(raw)
+                    bank.write_bytes(directory + b"".join(raw for _, raw in sorted(members.items())))
+                else:
+                    send_bank.publish(bank, members)
+                with IOProbe(self.root.tenant_home) as probe:
+                    self.assertEqual(value, send_bank.read(bank, selected))
+                probe.assert_complete()
+                counts.append(probe.read_bytes_by_path[bank.name])
+        self.assertGreater(planted[1], 1.5 * planted[0], planted)
+        self.assertLessEqual(native[1], 1.5 * native[0], native)
+
+    def test_authenticated_mail_member_read_is_bounded_by_its_packed_payload(self):
+        from floati import mail_summary, send_bank, send_prefix
+        from floati.events import EVENT_KINDS
+        from tests.bus_scale_io import IOProbe
+
+        self.warm()
+        self.checkpoint.unlink()
+        self.assertIsNotNone(send_prefix.warm(self.root))
+        prefix = send_prefix.Prefix(self.root, EVENT_KINDS, read_only=True)
+        prefix.load()
+        member = prefix.get(mail_summary.NODE_DOMAIN, "recipient")["ordinary"]
+        # A new reader must pay for the actual selected proof, even if the
+        # caller already authenticated the membership root on another reader.
+        selected = send_prefix.Prefix(self.root, EVENT_KINDS, read_only=True)
+        selected.load()
+        with IOProbe(self.root.tenant_home) as direct:
+            expected = json.loads(send_bank.read(selected.bank, member))
+        with IOProbe(self.root.tenant_home) as measured:
+            actual = mail_summary.bank_tree(selected).node(member)
+        direct.assert_complete()
+        measured.assert_complete()
+        self.assertEqual(expected, actual)
+        path = ".send-prefix/bank.bin"
+        selected_bytes = measured.read_bytes_by_path[path]
+        payload_bytes = direct.read_bytes_by_path[path]
+        self.assertLessEqual(selected_bytes, 1.5 * payload_bytes,
+            f"send's authenticated mail member read {selected_bytes} packed bytes for a {payload_bytes}-byte lookup")
+
+    def test_sent_reuses_the_authenticated_sender_order(self):
+        from datetime import datetime, timezone
+
+        from floati import send_prefix
+        from floati.sent import SentProjection
+        from tests.bus_scale_io import IOProbe
+
+        selected = {self.warm()["message"]["id"]}
+        self.send("unrelated", reverse=True)
+        selected.add(self.send("second")["message"]["id"])
+        now = datetime.now(timezone.utc)
+        self.checkpoint.unlink()
+        expected = SentProjection(self.root).items("sender", now=now)
+        self.assertEqual(selected, {row["message_id"] for row in expected})
+        self.assertIsNotNone(send_prefix.warm(self.root))
+
+        def measure():
+            with IOProbe(self.root.tenant_home) as probe:
+                result = SentProjection(self.root).items("sender", now=now)
+            probe.assert_complete()
+            self.assertEqual(expected, result)
+            self.assertEqual(0, probe.read_bytes_by_path.get("events.jsonl", 0))
+            return probe.read_bytes_by_path[".send-prefix/bank.bin"]
+
+        native = measure()
+        get = send_prefix.Prefix.get
+
+        def duplicate_ordinal(prefix, domain, value):
+            result = get(prefix, domain, value)
+            if domain == "id" and value in selected:
+                get(prefix, "mail-ordinal-v1", value)
+            return result
+
+        with patch.object(send_prefix.Prefix, "get", new=duplicate_ordinal):
+            planted = measure()
+        self.assertLess(native, planted, "sent paid for the duplicate packed ordinal proof")
 
     def test_broken_cold_bank_cannot_prove_idempotency_absence(self):
         from floati import jsonl, send_prefix
@@ -379,10 +479,22 @@ class SendPrefixTests(StableSourceFixture, unittest.TestCase):
         foreign = Path(self.temp.name) / "foreign-bank"
         foreign.write_bytes(original)
         foreign.chmod(0o600)
-        header = len(b"FLOATI-SEND-BANK\x00\x01") + 8
+        header = len(b"FLOATI-SEND-BANK\x00\x02") + 8
         count = int.from_bytes(original[header - 8:header], "big")
-        payload_start = header + count * 44
-        for fault in ("missing", "header", "directory", "payload", "permissions", "symlink", "hardlink"):
+        directory = header + 4 * (16384 + 1)
+        payload_start = directory + count * 44
+        trie_root = bytes.fromhex(json.loads(self.checkpoint.read_bytes())["payload"]["trie"])
+        routing_byte = header + 4 * (int.from_bytes(trie_root[:2], "big") >> 2)
+        flipped = (original[:routing_byte] + bytes([original[routing_byte] ^ 0x80])
+                   + original[routing_byte + 1:])
+        corruptions = {
+            "header": b"!" + original[1:],
+            "routing-byte": flipped,
+            "truncated-routing": original[:directory - 1],
+            "directory": original[:directory] + bytes(payload_start - directory) + original[payload_start:],
+            "payload": original[:payload_start] + bytes(byte ^ 1 for byte in original[payload_start:]),
+        }
+        for fault in ("missing", *corruptions, "permissions", "symlink", "hardlink"):
             with self.subTest(fault=fault):
                 bank.unlink(missing_ok=True)
                 if fault == "symlink":
@@ -390,11 +502,7 @@ class SendPrefixTests(StableSourceFixture, unittest.TestCase):
                 elif fault == "hardlink":
                     os.link(foreign, bank)
                 elif fault != "missing":
-                    damaged = (b"!" + original[1:] if fault == "header" else
-                        original[:header] + bytes(len(original) - header) if fault == "directory" else
-                        original[:payload_start] + bytes(byte ^ 1 for byte in original[payload_start:])
-                        if fault == "payload" else original)
-                    bank.write_bytes(damaged)
+                    bank.write_bytes(corruptions.get(fault, original))
                     bank.chmod(0o644 if fault == "permissions" else 0o600)
                 # A failed rebuild must take the native reader, never turn
                 # missing storage into a second append under the same key.

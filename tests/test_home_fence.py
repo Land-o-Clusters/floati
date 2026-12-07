@@ -307,6 +307,31 @@ unittest.main()
             "a child process resolved the operator's real home",
         )
 
+    def test_child_bootstrap_discards_inherited_codex_session(self) -> None:
+        session = "019f7000-0000-7000-8000-000000000001"
+        code = """
+import json
+import os
+import sys
+
+import tests
+from floati.native_dispatch_launcher import native_launcher_runtime_session
+
+inherited = native_launcher_runtime_session()
+os.environ["CODEX_THREAD_ID"] = sys.argv[1]
+print(json.dumps([inherited, native_launcher_runtime_session()]))
+"""
+        child = subprocess.run(
+            [sys.executable, "-B", "-c", code, session],
+            cwd=REPOSITORY_ROOT,
+            env={**os.environ, "CODEX_THREAD_ID": session},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=20,
+        )
+        self.assertEqual([None, session], json.loads(child.stdout))
+
     def test_a_planted_home_touching_module_is_derived_and_refused(self) -> None:
         import tempfile
 

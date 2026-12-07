@@ -178,6 +178,9 @@ class BusScaleCacheAuditIntegrationTests(unittest.TestCase):
         self.end = datetime.now(timezone.utc)
         self.assertEqual(("ok", 0), (state, code))
         self.artifact = dict(artifact_version=0, command="status", status=state, evidence=evidence)
+        self.assertEqual("status_returned", subject().effect_witness(
+            "status", self.home, {}, json.dumps(self.artifact), "", {},
+            workspace=self.workspace)["effect"]["kind"])
         self.path = FleetProjection(root)._status_snapshot_store().path
         self.cache = json.loads(self.path.read_bytes())
         validate_status_cache(self.home, self.artifact)

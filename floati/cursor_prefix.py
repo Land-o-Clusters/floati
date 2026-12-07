@@ -45,6 +45,15 @@ class _CursorPrefix(KeyPrefix):
             raise IntegrityFailure("ledger_identity_changed_during_read", "cursor ledger changed during validation")
         self.check_sources()
         self.rebuild_entries(rows, entries, before, data)
+        from .doctor_mail_cache import refresh
+        refresh(self, rows)
+
+    def appended(self, batch, encoded, identity):
+        from .doctor_mail_cache import refresh
+
+        previous = self.payload.copy()
+        super().appended(batch, encoded, identity)
+        refresh(self, batch, previous=previous)
 
     def check_sources(self):
         pass

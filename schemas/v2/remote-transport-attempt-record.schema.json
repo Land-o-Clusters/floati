@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://landoclusters.com/floati/schemas/v2/remote-transport-attempt-record.schema.json",
+  "title": "Local transport refusal or uncertain attempt (semantic body)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_version",
+    "id",
+    "enable_id",
+    "enable_generation",
+    "pair_id",
+    "direction",
+    "outbound_id",
+    "envelope_id",
+    "envelope_digest",
+    "delivery_seq",
+    "outcome",
+    "code"
+  ],
+  "properties": {
+    "kind": {
+      "const": "remote_transport_attempt"
+    },
+    "schema_version": {
+      "const": 2
+    },
+    "id": {
+      "type": "string"
+    },
+    "enable_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "enable_generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "pair_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "direction": {
+      "enum": [
+        "S-to-T",
+        "T-to-S"
+      ]
+    },
+    "outbound_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "envelope_id": {
+      "type": "string",
+      "pattern": "^renv-[0-9a-f]{32}$"
+    },
+    "envelope_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "delivery_seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "outcome": {
+      "enum": [
+        "UNKNOWN",
+        "refused_before_dial"
+      ]
+    },
+    "code": {
+      "enum": [
+        "cross_gate_exhausted",
+        "cross_gate_ownership_unproved",
+        "cross_lan_address_invalid",
+        "cross_lan_session_limit",
+        "cross_peer_silent_close",
+        "cross_pin_mismatch",
+        "cross_runtime_unsupported",
+        "cross_tls_handshake_failed",
+        "cross_transport_grant_unproved",
+        "cross_transport_ssh_failed",
+        "cross_transport_unreachable"
+      ]
+    },
+    "attempt_id": {
+      "type": "string",
+      "pattern": "^cross-local-dial-[0-9a-f]{32}$"
+    },
+    "diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "class",
+        "exit_status",
+        "signal"
+      ],
+      "properties": {
+        "class": {
+          "enum": [
+            "host_key_verification_failed",
+            "permission_denied",
+            "connection_refused",
+            "connection_timed_out",
+            "could_not_resolve",
+            "other"
+          ]
+        },
+        "exit_status": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signal": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 255
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "anyOf": [
+        {
+          "properties": {
+            "signal": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "properties": {
+            "exit_status": {
+              "type": "null"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "UNKNOWN"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "attempt_id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^cross-local-dial-[0-9a-f]{32}-outcome$"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "attempt_id": false,
+          "diagnostic": false,
+          "id": {
+            "type": "string",
+            "pattern": "^cross-dial-refused-[0-9a-f]{32}$"
+          },
+          "code": {
+            "const": "cross_transport_grant_unproved"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "diagnostic"
+        ]
+      },
+      "then": {
+        "properties": {
+          "code": {
+            "const": "cross_transport_ssh_failed"
+          }
+        }
+      }
+    }
+  ]
+}

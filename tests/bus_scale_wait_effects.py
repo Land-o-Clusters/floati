@@ -389,7 +389,7 @@ def _adapter(result, root, workspace, begin, end, role):
     coordinate = DaemonCoordinate(root, NODE, "codex")
     _equal(AdapterBindingStore(root).read(coordinate), row, "current native adapter binding")
     for key, value in dict(session_id=SESSION, session_digest=DIGEST, workspace=str(workspace),
-                           executable=str(CODEX_EXECUTABLE),
+                           executable=str(CODEX_EXECUTABLE.resolve(strict=True)),
                            adapter_version=_ADAPTER_VERSIONS["codex"],
                            adapter_digest=adapter_contract_digest("codex")).items():
         _equal(row[key], value, "Codex adapter " + key)

@@ -5,6 +5,9 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
+
+from floati import managed
 
 from floati.errors import IntegrityFailure, ProtocolRefusal
 from floati.planes import AuthorityGrantStore
@@ -62,6 +65,7 @@ class ManagedSessionContractTests(unittest.TestCase):
             "hm-session-1",
             "observer-manager",
             int(self.lease["epoch"]),
+            adoption_id=adoption["id"],
             now=LATER,
         )
 
@@ -87,6 +91,27 @@ class ManagedSessionContractTests(unittest.TestCase):
                 now=datetime(2026, 8, 1, 12, 6, 0, tzinfo=timezone.utc),
             )
         self.assertEqual("managed_lease_expired", expired.exception.code)
+        self.assertEqual({}, sessions.project())
+
+    def test_adoption_refuses_authority_released_after_read(self) -> None:
+        sessions = self.manager()
+        grants = AuthorityGrantStore(self.root)
+        original_read = managed.read_records
+
+        def release_after_read(root, relative, **kwargs):
+            records = original_read(root, relative, **kwargs)
+            if Path(relative).parent == Path("authority-grants") and records[-1]["state"] == "active":
+                grants.release("managed-mode", "observer-manager", self.lease["epoch"], LATER)
+            return records
+
+        with mock.patch.object(managed, "read_records", release_after_read):
+            with self.assertRaises(ProtocolRefusal) as caught:
+                sessions.adopt(
+                    "hm-session-1", "observer-manager", "managed-mode",
+                    self.lease["epoch"], self.lease["expires_at"], now=NOW,
+                )
+        self.assertEqual("managed_lease_mismatch", caught.exception.code)
+        self.assertEqual("released", grants.exact_tail("managed-mode")["state"])
         self.assertEqual({}, sessions.project())
 
     def test_duplicate_adoption_and_stale_release_refuse(self) -> None:

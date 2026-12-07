@@ -109,6 +109,20 @@ _CASES = {
     "intake-show": {"command":"intake show","history_output":True,"family":"events"},
     "intake-preview": {"command":"intake preview","history_output":False,"family":"events"},
     "wake-daemon-serve": {"command":"seam:floati.wake_daemon.WakeDaemon.serve:one_iteration","history_output":False,"family":"events"},
+    "who": {"command":"who","history_output":False,"family":"events"},
+    "needs-show": {"command":"needs show","history_output":False,"family":"events"},
+    "needs-file": {"command":"needs file","history_output":False,"family":"events"},
+    "needs-close": {"command":"needs close","history_output":False,"family":"events"},
+    "needs-admission": {"command":"needs admission","history_output":False,"family":"events"},
+    "quiet-show": {"command":"quiet show","history_output":False,"family":"events"},
+    "quiet-status": {"command":"quiet status","history_output":False,"family":"events"},
+    "checkout-liveness": {"command":"checkout-liveness","history_output":False,"family":"events"},
+    "dispatch-show": {"command":"dispatch show","history_output":False,"family":"events"},
+    "work-handoff-show": {"command":"work handoff show","history_output":False,"family":"events"},
+    "ask": {"command":"ask","history_output":False,"family":"events"},
+    "dispatch-brief": {"command":"dispatch brief","history_output":False,"family":"events"},
+    "hold-inbound-show": {"command":"hold inbound show","history_output":False,"family":"events"},
+    "replay": {"command":"replay","history_output":False,"family":"events"},
 }
 _NATIVE = {
     "describe": (0, "ok", "command_contract_returned"),
@@ -182,6 +196,20 @@ _NATIVE = {
     "intake-show": (0, "ok", "intake_snapshots_returned"),
     "intake-preview": (0, "ok", "intake_preview_returned"),
     "wake-daemon-serve": (0, "ok", "daemon_poll_completed"),
+    "who": (0, "ok", "roster_returned"),
+    "needs-show": (0, "ok", "attention_items_returned"),
+    "needs-file": (0, "ok", "attention_item_appended"),
+    "needs-close": (0, "ok", "attention_close_appended"),
+    "needs-admission": (0, "ok", "attention_admission_returned"),
+    "quiet-show": (0, "ok", "quiet_exposures_returned"),
+    "quiet-status": (0, "ok", "quiet_command_hold_returned"),
+    "checkout-liveness": (0, "ok", "checkout_liveness_returned"),
+    "dispatch-show": (0, "ok", "dispatch_history_returned"),
+    "work-handoff-show": (0, "ok", "work_handoff_returned"),
+    "ask": (0, "ok", "ask_exchange_returned"),
+    "dispatch-brief": (0, "ok", "dispatch_brief_returned"),
+    "hold-inbound-show": (0, "ok", "inbound_hold_returned"),
+    "replay": (0, "ok", "replay_histories_returned"),
 }
 
 # Exact per-path dispositions accepted under Am7; no prefix exemption.
@@ -212,40 +240,31 @@ _NONROUTINE = {
     "quota collect": "Provider credential/quota collection performs an explicit external provider observation; ordinary bus seats consume quota show testimony.",
 }
 
-# These reviewed parser paths still need native workloads. Each disposition
-# names the fixture or operation that a new workload would have to exercise.
-_PENDING_WORKLOADS = {
-    "ask": "Needs a correlated peer question with a presentation receipt and an answer, decline or timeout, plus a role ask preview and confirmation using a local quota snapshot.",
-    "checkout-liveness": "Needs a checkout with a known host process or worktree liveness witness.",
-    "dispatch brief": "Needs an authenticated dispatch with a specific recorded brief revision.",
-    "dispatch close": "Needs an open dispatch and authority to close it.",
-    "dispatch record": "Needs a brief, sender authority and a bound dispatch carrier.",
-    "dispatch return": "Needs a dispatch and a Git artifact for the selected revision.",
-    "dispatch show": "Needs dispatch history with revisions, returns and outstanding work.",
-    "hold inbound show": "Needs a node inbox hold with recorded delivery decisions.",
-    "hold inbound start": "Needs a node-scoped inbound hold fixture separate from the project hold.",
-    "needs admission": "Needs an attention budget and inbox state to evaluate dispatch admission.",
-    "needs budget": "Needs an attention policy that can be set or cleared with a receipt.",
-    "needs close": "Needs an open attention item owned by the acting node.",
-    "needs file": "Needs a governed attention item filing with actor and idempotency bindings.",
-    "needs observe": "Needs an explicit fixture orchestrator that supplies thread observations.",
-    "needs read": "Needs an attention item and a human read-receipt fixture.",
-    "needs release": "Needs a dispatch hold created by the attention budget.",
-    "needs show": "Needs an attention inbox that exercises item freshness and read state.",
-    "overlap observe": "Needs a repository with worktree pairs that changed the same path.",
-    "quiet release": "Needs a quiet window whose driver is gone, or one stopped intent an operator resolves with the target pid and start token.",
-    "quiet run": "Needs a controlled host load or pressure fixture and enrolled seats.",
-    "quiet show": "Needs quiet-window history with seat exposure receipts.",
-    "quiet status": "Needs an active quiet window and an enrolled command to evaluate.",
-    "replay": "Needs question and work histories across retained epochs, including a question replay that compares the cited Git objects in an explicit repository.",
-    "territory declare": "Needs a scoped workspace and actor that can lease paths.",
-    "territory preview": "Needs active territory leases and a prospective dispatch edit set.",
-    "territory release": "Needs an active territory lease with a selected owner and ID.",
-    "territory show": "Needs a mix of active and expired territory claims.",
-    "who": "Needs a roster with measured and unknown evidence cells.",
-    "work handoff record": "Needs exact Git source evidence and a work item to bind it to.",
-    "work handoff show": "Needs a recorded work handoff whose source evidence can be revalidated.",
+_PENDING_WORKLOADS = {}
+
+_OUT_OF_SCOPE = {
+    "dispatch close": "Operator closes the dispatch journal, outside seat teardown.",
+    "dispatch record": "Explicit dispatch recording is distinct from routine send.",
+    "dispatch return": "Explicit artifact admission follows the core mail loop.",
+    "hold inbound start": "User configures delivery policy infrequently. Inbox/wait read-side behavior stays in scope.",
+    "needs budget": "Policy changes are infrequent, with routine admission read covered separately.",
+    "needs observe": "Provider process launch belongs to orchestration scope.",
+    "needs read": "Human acknowledgment path outside the routine seat loop.",
+    "needs release": "Explicit human release belongs to the attention governor.",
+    "overlap observe": "Repository-wide discovery has its own worktree enumeration and fan-out. overlap-report covers the shared Git pair projection only.",
+    "quiet release": "Recovery with process identity and signaling belongs to a host-specific control.",
+    "quiet run": "Intentional timed host control can signal processes and is outside routine seat operation.",
+    "territory declare": "Explicit lease management sits outside steady seat traffic.",
+    "territory preview": "Planning admission is outside routine bus send/wait. Overlap-report uses a different projection.",
+    "territory release": "Separately requested lease release is outside standard seat teardown.",
+    "territory show": "Coordinator lease inventory has independent state from the routine roster.",
+    "work handoff record": "Can execute separately declared commands as part of a governed handoff.",
 }
+
+_REVIEWED_OUT_COUNT = 16
+_REVIEWED_PENDING_COUNT = 0
+_REVIEWED_WORKLOAD_COUNT = 85
+_REVIEWED_MEASURED_PATH_COUNT = 82
 
 _SEAM_NATIVE_COMMANDS = {"wake-daemon-serve": "wake daemon serve"}
 
@@ -259,8 +278,8 @@ def _fields(value: object, expected: set[str], label: str) -> dict:
 def _native_closure(rows: object) -> dict:
     """Reuse the full frozen grammar validator, never an exclusion prefix."""
     classified = bus_scale_commands._require_closed_contract(rows)
-    if len(rows) != 186:
-        raise ValueError("workload scope requires the reviewed 186 executable rows")
+    if len(rows) != 190:
+        raise ValueError("workload scope requires the reviewed 190 executable rows")
     return classified
 
 
@@ -270,19 +289,23 @@ def _exclusions(rows: dict, classified: dict) -> dict[str, str]:
         if not case["command"].startswith("seam:")
     }
     measured.update(_SEAM_NATIVE_COMMANDS.values())
-    if len(measured) != 68 or not measured <= set(rows):
+    if (len(_CASES) != _REVIEWED_WORKLOAD_COUNT or len(measured) != _REVIEWED_MEASURED_PATH_COUNT
+            or not measured <= set(rows)):
         raise ValueError("workload native bindings do not match the frozen inventory")
     administration = classified["administration"]
     remaining = set(rows) - measured
     nonroutine, pending, admin = set(_NONROUTINE), set(_PENDING_WORKLOADS), set(administration)
-    if (nonroutine & pending or (nonroutine | pending) & (measured | admin)
-            or remaining != nonroutine | pending | admin
-            or set(classified["routine"]) != measured | nonroutine | pending):
+    out = set(_OUT_OF_SCOPE)
+    unmeasured = nonroutine | pending | out
+    if (len(pending) != _REVIEWED_PENDING_COUNT or len(out) != _REVIEWED_OUT_COUNT
+            or len(unmeasured) != len(nonroutine) + len(pending) + len(out)
+            or unmeasured & (measured | admin) or remaining != unmeasured | admin
+            or set(classified["routine"]) != measured | unmeasured):
         raise ValueError("every native path needs an exact workload disposition")
     reasons = {
         **administration,
         **_NONROUTINE,
-        **{path: "Native workload pending. " + reason for path, reason in _PENDING_WORKLOADS.items()},
+        **{path: "Out of bus-scale scope: " + reason for path, reason in _OUT_OF_SCOPE.items()},
     }
     return {path: reasons[path] for path in sorted(remaining)}
 
@@ -313,6 +336,8 @@ def mcp_tool_bindings(parser: argparse.ArgumentParser) -> dict:
     for tool in project_mcp_surface(parser)["tools"]:
         path = tool["_meta"]["floati"]["commandPath"]
         command = " ".join(path)
+        if command in _OUT_OF_SCOPE:
+            raise ValueError("OUT path is served through MCP: " + command)
         if command not in by_command:
             raise ValueError("served MCP tool has no measured native implementation: " + command)
         leaf = parser
@@ -353,6 +378,7 @@ def _require_scope(scope: object) -> dict:
     disposition = bus_scale_commands._signature({
         "administration": bus_scale_commands._ADMINISTRATION,
         "cases": _CASES, "nonroutine": _NONROUTINE, "pending": _PENDING_WORKLOADS,
+        "out": _OUT_OF_SCOPE,
         "seams": _SEAM_NATIVE_COMMANDS, "families": sorted(FAMILIES),
     })
     _validate_scope_content(bus_scale_commands._signature(scope),

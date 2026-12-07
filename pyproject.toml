@@ -1,6 +1,6 @@
 [project]
 name = "floati"
-version = "0.2.2"
+version = "0.2.3"
 requires-python = ">=3.9"
 dependencies = []
 description = "Local handoffs with receipts for coding agents"
@@ -13,7 +13,7 @@ requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project.scripts]
-floati = "floati.cli:main"
+floati = "floati:main"
 
 [project.urls]
 Documentation = "https://github.com/Land-o-Clusters/floati#start-here"

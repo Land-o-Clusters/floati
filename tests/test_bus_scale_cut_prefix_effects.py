@@ -22,6 +22,7 @@ from floati.ids import uuid7_hex
 from floati.registry import Registry
 from floati.root import FloatiRoot
 from floati.wake_hold import WakeHoldController
+from tests.bus_scale_observation_fixture import ADAPTER, load as load_expanded_fixture
 from tests.bus_scale_test_profile import StableSourceFixture
 from tests.temp_roots import REAL_TEMP_ROOT
 
@@ -58,8 +59,7 @@ class CutPrefixEffectTests(StableSourceFixture, unittest.TestCase):
                             extra.unlink()
 
     def test_expanded_transport_requires_exact_cut_proof_before_admitting_native_tail(self):
-        from tests.bus_scale_observation_fixture import ADAPTER, load
-        adapter = load(ADAPTER, "cut_prefix_expanded_transport_control")
+        adapter = load_expanded_fixture(ADAPTER, "cut_prefix_expanded_transport_control")
         name = self.warm()
         before = self.inventory()
         captured = self.subject().capture_cut_prefix_input(self.home, before)

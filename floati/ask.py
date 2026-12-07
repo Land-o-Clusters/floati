@@ -19,7 +19,7 @@ from .errors import IntegrityFailure, ProtocolRefusal
 from .events import EVENT_KINDS, validate_event_records
 from .framing import FrameError, decode_frames, encode_frame
 from .ids import uuid7_hex
-from .jsonl import transact, transact_records
+from .jsonl import _transact_ask_records, transact, transact_records
 from .records import ASK_RECORD_KINDS, _UUID7, validate_record
 from .registry import Registry, utc_now
 
@@ -28,6 +28,29 @@ _TERMINALS = frozenset({"ask_answer", "ask_decline"})
 _ANSWER_ID = re.compile("ask-answer-" + _UUID7)
 _DECLINE_ID = re.compile("ask-decline-" + _UUID7)
 _POLL_SECONDS = 0.05
+
+
+def _transact(root, decide, *, question_id=None, keys=(), digest_required=False,
+              before_append=None, group=False):
+    def batch_decision(prior, digest):
+        result, candidates = decide(prior, digest) if digest_required else decide(prior)
+        if not group:
+            candidates = [] if candidates is None else [candidates]
+        return result, candidates
+
+    selected = _transact_ask_records(root, batch_decision, question_id=question_id, keys=keys,
+                                     digest_required=digest_required, before_append=before_append)
+    if selected is not None:
+        return selected[0]
+
+    def checked_decision(prior):
+        result, batch = batch_decision(prior, None)
+        if batch and before_append is not None:
+            before_append(batch[0])
+        return result, batch if group else (batch[0] if batch else None)
+
+    writer = transact_records if group else transact
+    return writer(root, _EVENTS, checked_decision, allowed_kinds=set(EVENT_KINDS))
 
 
 def project_terminal(terminal: object) -> Dict[str, object]:
@@ -173,7 +196,8 @@ def perform_group_ask(root, args):
             validate_event_records([*records, *tail])
             return (questions, None), tail
 
-        questions, unknown = transact_records(root, _EVENTS, decide, allowed_kinds=set(EVENT_KINDS))
+        keys = [("ask_question", candidate["idempotency_key"], None) for candidate in candidates]
+        questions, unknown = _transact(root, decide, keys=keys, group=True)
     if unknown is not None:
         return "degraded", unknown, 35
     deadline = time.monotonic() + args.wait_seconds
@@ -263,7 +287,8 @@ def present_question(root, *, sender, recipient, question_id, session, idempoten
         validate_event_records([*records, candidate])
         return (question, candidate), candidate
 
-    question, receipt = transact(root, _EVENTS, decide, allowed_kinds=set(EVENT_KINDS))
+    question, receipt = _transact(root, decide, question_id=question_id,
+                                  keys=[("ask_presentation", idempotency_key, sender)])
     return {
         "outcome": "presented", "question_id": question_id, "presentation_id": receipt["id"],
         "question": {key: question[key] for key in ("sender", "recipient", "repo", "sha", "doc", "note")},
@@ -347,7 +372,7 @@ def _publish_question(root, **fields) -> Dict[str, object]:
         validate_event_records([*records, candidate])
         return candidate, candidate
 
-    return transact(root, _EVENTS, decide, allowed_kinds=set(EVENT_KINDS))
+    return _transact(root, decide, keys=[("ask_question", fields["idempotency_key"], None)])
 
 
 def _question_for_reply(records, question_id, sender, recipient):
@@ -418,14 +443,18 @@ def _publish_reply(root, *, prepare=None, **fields):
             )
         validate_record(record, root.tenant_id, frozenset({kind}), integrity=False)
         validate_event_records([*records, record])
-        if prepare is not None:
-            prepare(record)
         return (question, record), record
 
-    return transact(root, _EVENTS, decide, allowed_kinds=set(EVENT_KINDS))
+    return _transact(root, decide, question_id=fields["question_id"],
+                     keys=[(kind, fields["idempotency_key"], None)], before_append=prepare)
 
 
 def _observe(root, question_id: str) -> Dict[str, object]:
+    from .inbox_prefix import observe_ask
+
+    selected = observe_ask(root, question_id)
+    if selected is not None:
+        return _classify(selected, question_id, root.tenant_id)
     path = root.resolve_relative(_EVENTS)
     try:
         raw = path.read_bytes() if path.is_file() else b""
@@ -533,7 +562,7 @@ def _from_terminal(question: Mapping[str, object], terminal: Mapping[str, object
 def _publish_timeout(root, question: Mapping[str, object], started: float) -> Dict[str, object]:
     question_id = str(question["id"])
 
-    def decide(records):
+    def decide(records, prefix):
         validate_event_records(records)
         classified = _classify(records, question_id, root.tenant_id)
         if classified["state"] == "terminal":
@@ -543,7 +572,8 @@ def _publish_timeout(root, question: Mapping[str, object], started: float) -> Di
         if classified["state"] == "absent":
             return classified, None
         elapsed_ms = int(max(0.0, (time.monotonic() - started) * 1000))
-        prefix = hashlib.sha256(b"".join(encode_frame(row) for row in records)).hexdigest()
+        if prefix is None:
+            prefix = hashlib.sha256(b"".join(encode_frame(row) for row in records)).hexdigest()
         timeout = {
             "schema_version": 1,
             "id": "ask-timeout-" + uuid7_hex(),
@@ -560,7 +590,7 @@ def _publish_timeout(root, question: Mapping[str, object], started: float) -> Di
         validate_event_records([*records, timeout])
         return {"state": "timeout", "timeout": timeout, "question": question}, timeout
 
-    result = transact(root, _EVENTS, decide, allowed_kinds=set(EVENT_KINDS))
+    result = _transact(root, decide, question_id=question_id, digest_required=True)
     if result["state"] == "terminal":
         return _from_terminal(result["question"], result["terminal"])
     if result["state"] == "unreadable":

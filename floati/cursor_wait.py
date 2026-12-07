@@ -212,18 +212,26 @@ def _stamp_gap_seconds(stamp_text: Optional[str], now_text: str) -> float:
 
 
 def _chain_wait_state(
-    journal: Path, node: str, conversation_id: object
+    journal: Path, node: str, conversation_id: object, loop_count: object = None
 ) -> Tuple[float, Optional[str]]:
-    """Chain seconds already spent by earlier waits of this conversation.
+    """Chain seconds already spent by the harness chain this stop continues.
 
     Each re-arm hands control back to Cursor, whose hook timeout keeps
     running from the turn-end invocation's start — both measured grok
     deaths (seat-13 gate §14) ended in a closed pipe just past that budget.
-    A re-arm row therefore records the cumulative ``chain_wait_seconds``;
-    the next invocation reads the last such row for the conversation so its
-    wait can only end inside the budget that remains.
+    A chain is the user-initiated stop plus the re-arm continuations it
+    spawned, never the conversation: Cursor's ``loop_count`` is 0 on the
+    user's stop and counts the auto follow-ups since. This stop continues a
+    chain only when ``loop_count`` is a positive int (a missing or non-int
+    value cannot prove a continuation) AND the conversation's last journal
+    row is a ``followup_rearm``; the budget it spent is that row's
+    cumulative ``chain_wait_seconds``. Any other last row (mail delivered,
+    an empty exit, an old turn) ends its chain and this one starts at zero.
     """
 
+    if (not isinstance(loop_count, int) or isinstance(loop_count, bool)
+            or loop_count < 1):
+        return 0.0, None
     if not journal.is_file():
         return 0.0, None
     try:
@@ -246,6 +254,8 @@ def _chain_wait_state(
         chain = record.get("chain_wait_seconds")
         if not isinstance(chain, (int, float)) or isinstance(chain, bool):
             continue
+        if record.get("event") != "followup_rearm":
+            return 0.0, None
         stamp_text = record.get("ts")
         return float(chain), stamp_text if isinstance(stamp_text, str) else None
     return 0.0, None
@@ -505,6 +515,14 @@ def _run_cursor_stop_wait(
 
     def emit(event: str, body: Optional[dict], *, confirm_wake=None, **extra: object) -> int:
         nonlocal pending_publication
+        if chain_state.get("exhausted") and event == "followup_rearm" and "held" not in extra:
+            # No budget left: end the chain quietly rather than hand the
+            # harness a re-arm it has no time to wait out.
+            event, body = "exit_empty_chain_budget", None
+            extra = {"reason_code": "cursor_wait_chain_budget_exhausted",
+                "chain_wait_seconds": round(chain_state["elapsed"], 1),
+                "hook_timeout_seconds": float(hook_timeout_seconds),
+                **(_noncompleted_extra() if status != "completed" else {})}
         retry_window.finish()
         record = {
             "ts": stamp(),
@@ -738,7 +756,8 @@ def _run_cursor_stop_wait(
     # still running. Cap this wait to what the chain has left, and end the
     # chain quietly when nothing is left - never a second full wait that
     # can only meet a closed pipe.
-    chain_waited, chain_row_stamp = _chain_wait_state(journal, node, conversation_id)
+    chain_waited, chain_row_stamp = _chain_wait_state(
+        journal, node, conversation_id, loop_count)
     chain_state["elapsed"] = chain_waited + (
         _stamp_gap_seconds(chain_row_stamp, stamp())
         if chain_row_stamp is not None else 0.0
@@ -748,12 +767,17 @@ def _run_cursor_stop_wait(
         - DEADLINE_MARGIN_SECONDS - chain_state["elapsed"]
     )
     if chain_budget <= 0:
-        return emit("exit_empty_chain_budget", None,
-            reason_code="cursor_wait_chain_budget_exhausted",
-            chain_wait_seconds=round(chain_state["elapsed"], 1),
-            hook_timeout_seconds=float(hook_timeout_seconds),
-            **(_noncompleted_extra() if status != "completed" else {}))
-    if chain_budget < deadline_seconds:
+        # Presenting mail waits for nothing, so an exhausted budget still
+        # reads the inbox once: the first poll delivers pending mail and the
+        # loop never holds (see the exhausted check at its remaining-time
+        # test); any re-arm it would end on becomes the empty budget exit in
+        # emit(). The window is one poll interval, so lock contention retries
+        # for at most that, inside DEADLINE_MARGIN_SECONDS.
+        chain_state["exhausted"] = True
+        deadline_seconds = min(float(deadline_seconds), float(poll_seconds))
+        if retry_window.deadline is not None:
+            retry_window.update(deadline_seconds)
+    elif chain_budget < deadline_seconds:
         deadline_seconds = float(chain_budget)
         if retry_window.deadline is not None:
             retry_window.update(deadline_seconds)
@@ -1118,7 +1142,7 @@ def _run_cursor_stop_wait(
                 if published is not None:
                     return published
             remaining = float(deadline_seconds) - (clock() - started)
-            if remaining <= 0:
+            if remaining <= 0 or chain_state.get("exhausted"):
                 if selection is not None and selection["held_total"]:
                     body, evidence, state = held_followup(plane, selection)
                     return emit("followup_rearm", body, reason_code=state, held=evidence,
@@ -1161,7 +1185,8 @@ def _run_cursor_stop_wait(
             remaining_now = float(deadline_seconds) - (clock() - started)
             condition = needs_you["condition"]
             if (condition is not None and initial_binding is not None and status == "completed"
-                    and not needs_you["pending"] and remaining_now > 0):
+                    and not needs_you["pending"] and remaining_now > 0
+                    and not chain_state.get("exhausted")):
                 needs_you["pending"] = condition.tick(_needs_you_wall(), authorize=authorize_observer)
                 if needs_you["pending"]:
                     dirty = True

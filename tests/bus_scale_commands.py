@@ -51,6 +51,13 @@ _FLEET_DESIGN_AMENDMENT = _FIXTURE_PATH.with_name("native-command-amendment-4aa5
 _FLEET_DESIGN_SOURCE_SHA = "4aa55427cdd679bf042840bc5773a35b54a7ef9e"
 _CROSS_OPTIN_AMENDMENT = _FIXTURE_PATH.with_name("native-command-amendment-0aeb5d0a.json")
 _CROSS_OPTIN_SOURCE_SHA = "0aeb5d0a661704690462b77387d3a60417cedc47"
+_CROSS_TRANSPORT_AMENDMENT = _FIXTURE_PATH.with_name("native-command-amendment-422e614b.json")
+_CROSS_TRANSPORT_SOURCE_SHA = "422e614b93659fbccf1f1c57767b592c52636ee0"
+_PAIR_CONTRACT = _FIXTURE_PATH.with_name("attended-pairing-contract.v0.json")
+_PAIR_PATHS = {"cross pair show", "cross pair join"}
+_CROSS_TRANSPORT_PATHS = {"cross endpoint", "cross pair relay"}
+_MANAGED_RELEASE_AMENDMENT = _FIXTURE_PATH.with_name("native-command-amendment-993dc54d.json")
+_MANAGED_RELEASE_SOURCE_SHA = "993dc54d5411ac45ec4198e306424631750ea7b9"
 _ROW_FIELDS = frozenset({
     "path", "program", "executable", "public", "mcp_exposure", "mcp_required",
     "mcp_omit", "artifact_schema_version", "arguments",
@@ -64,6 +71,10 @@ _ADMINISTRATION = {
     "setup": "Operator provisioning and file restoration for one local seat.",
     "cross enable": "Attended cross-machine opt-in administration.",
     "cross disable": "Explicit cross-machine teardown administration.",
+    "cross endpoint": "Peer protocol stdio entry, outside routine seat operation.",
+    "cross pair show": "Local attended pairing window opening.",
+    "cross pair join": "Local attended pairing window selection.",
+    "cross pair relay": "Attended pairing window relay, outside routine seat operation.",
     "register": "Registry membership administration.",
     "retire": "Registry membership administration.",
     "node add": "Node provisioning and initial assignment.",
@@ -225,11 +236,20 @@ def _baseline_state() -> tuple[dict[str, dict], dict[str, str]]:
     cross_optin = _CROSS_OPTIN_AMENDMENT.read_bytes()
     if hashlib.sha256(cross_optin).hexdigest() != expected_fixture_sha256(_CROSS_OPTIN_AMENDMENT):
         raise ValueError("cross opt-in command amendment digest changed")
+    cross_transport = _CROSS_TRANSPORT_AMENDMENT.read_bytes()
+    if hashlib.sha256(cross_transport).hexdigest() != expected_fixture_sha256(_CROSS_TRANSPORT_AMENDMENT):
+        raise ValueError("cross transport command amendment digest changed")
+    pairing = _PAIR_CONTRACT.read_bytes()
+    if hashlib.sha256(pairing).hexdigest() != expected_fixture_sha256(_PAIR_CONTRACT):
+        raise ValueError("attended pairing command contract digest changed")
+    managed_release = _MANAGED_RELEASE_AMENDMENT.read_bytes()
+    if hashlib.sha256(managed_release).hexdigest() != expected_fixture_sha256(_MANAGED_RELEASE_AMENDMENT):
+        raise ValueError("managed release command amendment digest changed")
     rows, signatures = _baseline_template(
-        data, amendment, prepare, train, quiet, ask_replay, fleet_design, cross_optin,
+        data, amendment, prepare, train, quiet, ask_replay, fleet_design, cross_optin, cross_transport, pairing, managed_release,
         str(worker_workspace_root().parent),
     )
-    if len(_ADMINISTRATION) != 64 or not set(_ADMINISTRATION) <= set(rows):
+    if len(_ADMINISTRATION) != 68 or not set(_ADMINISTRATION) <= set(rows):
         raise ValueError("reviewed administration exceptions do not bind the fixture")
     return rows, signatures
 
@@ -237,7 +257,7 @@ def _baseline_state() -> tuple[dict[str, dict], dict[str, str]]:
 @lru_cache(maxsize=4)
 def _baseline_template(
     data: bytes, amendment: bytes, prepare: bytes, train: bytes, quiet: bytes, ask_replay: bytes,
-    fleet_design: bytes, cross_optin: bytes, temporary_parent: str,
+    fleet_design: bytes, cross_optin: bytes, cross_transport: bytes, pairing: bytes, managed_release: bytes, temporary_parent: str,
 ) -> tuple[dict, dict]:
     """Private templates are never returned through the mutable public API."""
     fixture = json.loads(data)
@@ -354,6 +374,47 @@ def _baseline_template(
             or cross_document.get("predecessors") != {hook_path: _signature(rows[hook_path])}):
         raise ValueError("cross opt-in command amendment scope changed")
     rows.update(cross_rows)
+
+    transport_document = json.loads(cross_transport)
+    transport_rows = _from_commands(transport_document["commands"])
+    if (transport_document.get("schema_version") != 0
+            or transport_document.get("source_commit") != _CROSS_TRANSPORT_SOURCE_SHA
+            or transport_document.get("predecessors") != {}
+            or set(transport_rows) != _CROSS_TRANSPORT_PATHS
+            or set(transport_rows) & set(rows)):
+        raise ValueError("cross transport command amendment scope changed")
+    rows.update(transport_rows)
+
+    pair_document = json.loads(pairing)
+    pair_rows = _from_commands(pair_document["commands"])
+    if (pair_document.get("schema_version") != 0 or set(pair_rows) != _PAIR_PATHS
+            or set(pair_rows) & set(rows)):
+        raise ValueError("attended pairing command contract scope changed")
+    rows.update(pair_rows)
+
+    release_document = json.loads(managed_release)
+    release_rows = _from_commands(release_document["commands"])
+    release_path = "confluence release"
+    if (release_document.get("schema_version") != 0
+            or release_document.get("source_commit") != _MANAGED_RELEASE_SOURCE_SHA
+            or set(release_rows) != {release_path}
+            or release_document.get("predecessors") != {release_path: _signature(rows[release_path])}):
+        raise ValueError("managed release command amendment scope changed")
+    rows.update(release_rows)
+
+    # Reviewed from 7310c98a435426e6ac7895aff549b6f31ef778d2.
+    # Doctor retains the whole frozen row and gains one false-by-default switch.
+    doctor = rows["doctor"]
+    if hashlib.sha256(_signature(doctor).encode()).hexdigest() != (
+        "9b1cb0b68758b7b1099e8025892d5c678ebcc16330baaa4db1a3c42ddf0b4918"
+    ):
+        raise ValueError("Doctor command amendment predecessor changed")
+    switch = next(argument for argument in doctor["arguments"] if argument["name"] == "no_sandbox")
+    doctor["arguments"].insert(3, dict(switch, name="deep", option_strings=["--deep"]))
+    if hashlib.sha256(_signature(doctor).encode()).hexdigest() != (
+        "067fedb7562f740cfa59d61195ea5175bc162cab71e93fd644486eb12fdaa86a"
+    ):
+        raise ValueError("Doctor command amendment changed")
 
     # Compare predecessors in the captured grammar, then substitute the two
     # exact example tokens for the native platform. All other fields stay exact.

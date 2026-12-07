@@ -27,12 +27,18 @@ class FixtureChannel:
         self.incoming, self.outgoing = incoming, outgoing
         self.peer_leaf, self.case = peer_leaf, case
         self.sent = []
+        self.transport_frames = []
         self.final_deadline = None
 
     def authenticate(self, *, role, local_der, peer_der, deadline):
         return b"another leaf" if self.case == "wrong_leaf" else self.peer_leaf
 
+    def accepted_local_address(self):
+        return {"host": "127.0.0.1", "port": 4321}
+
     def send(self, payload, deadline):
+        if self.case in {"transport", "direct_transport"}:
+            self.transport_frames.append(payload)
         kind = json.loads(payload)["t"]
         self.sent.append(kind)
         if (self.case, kind) in {("lost_s", "final_S"), ("lost_t", "final_T")}:
@@ -66,6 +72,15 @@ class FixtureSurface:
         self.incoming, self.outgoing = incoming, outgoing
         self.case, self.role = case, role
         self.reads = 0
+
+    def confirm_transport(self, role, selection, deadline):
+        self.transport = selection
+        return self.role == role
+
+    def draw_transport_comparison(self, role, tag, code, label, selection, allow, wake, *, accepted_address):
+        assert self.transport == selection
+        self.accepted_address = accepted_address
+        self.draw("Compare code " + code if role == "S" else "Enter comparison")
 
     def clear(self):
         self.visible = None
@@ -122,7 +137,8 @@ class FixturePairBackend:
         self.anchor = FixtureAnchor()
         self.start = approved_start(
             "a3" * 16 if role == "S" else "b3" * 16, 7, "c3" * 16,
-            {"listen": [], "root": "/fixture/cross", "store": "keychain", "unit": "none"}, schema_version=2,
+            {"listen": [], "root": "/fixture/cross", "store": "keychain", "unit": "none"},
+            schema_version=2,
         )
         self.inventory = _OwnedEnableInventory()
         self.owner = self.binding = self.final = self.effects = None
@@ -172,19 +188,18 @@ class FixturePairBackend:
 
         self.owner = GateOwner(f"cross-{opening.enable_id}-g1", opening.enable_id,
                                opening.enable_generation, opening.token, activation.pair_id)
-        self.storage.create("gate-state", GateImage.empty(self.owner.journal_id).encoded())
+        if self.storage.read("gate-state") is None:
+            self.storage.create("gate-state", GateImage.empty(self.owner.journal_id).encoded())
         self.effects = PairEffects(PairGate(self.storage), self.material)
-        record = dict(opening.scope(), kind="cross_pair_active", schema_version=1,
-                      id="cross-pair-active-" + activation.pair_id, pair_id=activation.pair_id,
-                      opening_id=activation.opening_id, ceremony_id=activation.wire_id,
-                      local_der_sha256=activation.local_der_sha256, peer_der=activation.peer_der.hex(),
-                      peer_sha256=activation.peer_sha256, peer_descriptor=json.loads(activation.peer_descriptor),
-                      role=activation.role, label=activation.label, allowlist=list(activation.allowlist),
-                      wake_list=list(activation.wake_list), policy=activation.policy,
-                      transcript_receipt_digest=activation.transcript_receipt_digest,
-                      human_act={"channel": "controlling_terminal", "rendered_digest": activation.rendered_digest})
+        record = activation.transport_record(opening)
         if self.role == "S" and self.case == "changed_transcript":
+            from floati.cross_pair_codes import grant_panel_digest
+
             record["transcript_receipt_digest"] = "0" * 64
+            record["human_act"]["rendered_digest"] = grant_panel_digest(
+                activation.role, record["transcript_receipt_digest"],
+                record["allowlist"], record["wake_list"],
+            )
         self.binding = PairBinding.from_record(self.owner, record)
         self.final = JournalFinal(self.journal, opening, activation, stream, self.effects, self.binding)
 
@@ -337,22 +352,37 @@ def run_pair(case, cut=None, policies=((), ())):
         return _run_pair(Path(directory), case, cut, policies)
 
 
-def _run_pair(directory, case, cut, policies):
+def _run_pair(directory, case, cut, policies, leaves=None, *, backend_type=FixturePairBackend, channel_factory=None):
     from floati.cross_pair import Pairing
 
     channels, terminals = (Queue(), Queue()), (Queue(), Queue())
     endpoints = []
     now = monotonic()
     for index, role in enumerate(("S", "T")):
-        backend = FixturePairBackend(role, cut, directory / role, case)
+        backend = backend_type(role, cut, directory / role, case)
         surface = FixtureSurface(terminals[index], terminals[1 - index], case, role)
-        channel = FixtureChannel(channels[index], channels[1 - index],
-                                 b"fixture-" + (b"T" if role == "S" else b"S"), case)
+        other = "T" if role == "S" else "S"
+        if leaves is not None:
+            backend.leaf = leaves[role][2]
+        peer_leaf = leaves[other][2] if leaves is not None else b"fixture-" + other.encode()
+        channel = (FixtureChannel(channels[index], channels[1 - index], peer_leaf, case)
+                   if channel_factory is None else channel_factory(role))
         endpoints.append(SimpleNamespace(role=role, backend=backend, surface=surface, channel=channel))
     def operate(end):
         try:
+            selection = {"name": "direct", "address": "127.0.0.1:0" if end.role == "S" else "Fixture.Example:04321"}
+            extra = {}
+            if case == "transport":
+                extra["ssh_launcher"] = "/opt/bin/floati"
+                selection = ({"name": "ssh", "mode": "relay"} if end.role == "S" else
+                             {"name": "ssh", "mode": "delegated", "user": "builder", "host": "desk.example",
+                              "port": 2202, "launcher": "/opt/bin/floati", "alias": "private-studio"})
+            extra["transport"] = selection
+            def connect(selected, deadline):
+                assert end.surface.transport == selection
+                return end.channel
             end.result = Pairing(end.backend, clock=lambda: now).run(
-                end.role, end.surface, lambda deadline: end.channel, label="peer",
+                end.role, end.surface, connect, label="peer", **extra,
                 address="fixture", label_hint="fixture\x1b[2J\u202e", allowlist=policies[0], wake_list=policies[1],
             )
         except BaseException as exc:
@@ -369,7 +399,8 @@ def _run_pair(directory, case, cut, policies):
             raise end.error
         end.recovered = (end.backend.recover(), end.backend.recover())
         end.order = tuple(end.backend.order)
-        end.final_wait = None if end.channel.final_deadline is None else end.channel.final_deadline - now
+        final_deadline = getattr(end.channel, "final_deadline", None)
+        end.final_wait = None if final_deadline is None else final_deadline - now
         end.restart_record = end.backend.active
         end.opened_record = next(row for row in end.backend.fresh_journal().read_committed().records
                                  if row["kind"] == "cross_ceremony_opened")
@@ -377,7 +408,8 @@ def _run_pair(directory, case, cut, policies):
     return tuple(endpoints)
 
 
-def seed_activation(journal, opening, pair_id, label, *, local_der=b"local leaf", peer_der=b"peer leaf"):
+def seed_activation(journal, opening, pair_id, label, *, local_der=b"local leaf", peer_der=b"peer leaf",
+                    transport=None):
     """Publish an attended pair whose local material adapter is supplied by the test."""
     from secrets import token_hex
 
@@ -390,8 +422,16 @@ def seed_activation(journal, opening, pair_id, label, *, local_der=b"local leaf"
         policy=19, allowlist=[], wake_list=[], transcript_receipt_digest="b" * 64,
         human_act=dict(channel="controlling_terminal", rendered_digest="c" * 64),
     )
+    if transport is not None:
+        from floati.cross_pair_codes import grant_panel_digest
+
+        record.update(schema_version=2, transport=transport)
+        record["human_act"]["rendered_digest"] = grant_panel_digest(
+            opening.role, record["transcript_receipt_digest"], [], [],
+        )
     result = journal.activate_pair(opening.capability(), record, prepare=lambda _: None)
     assert result.status == "committed", result
+    return record
 
 
 class JournalFixture:

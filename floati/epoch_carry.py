@@ -318,10 +318,14 @@ class ArchiveProofResolver:
             return tuple(path for path, _snapshot in self._paths)
         from . import bus_epoch, jsonl
         if self.head is None:
-            raw = self.frozen.get("events.jsonl", b"") if self.frozen is not None else (
-                self.root.tenant_home / "events.jsonl").read_bytes()
-            first, newline, _tail = raw[:65537].partition(b"\n")
-            head = bus_epoch._parse_physical_first_roll_receipt(first + newline, self.root.tenant_id)
+            if self.frozen is None:
+                with (self.root.tenant_home / "events.jsonl").open("rb") as stream:
+                    frame = stream.readline(65537)
+            else:
+                raw = self.frozen.get("events.jsonl", b"")
+                first, newline, _tail = raw[:65537].partition(b"\n")
+                frame = first + newline
+            head = bus_epoch._parse_physical_first_roll_receipt(frame, self.root.tenant_id)
         else:
             head = self.head
         paths, heads, seen = [], [], set()

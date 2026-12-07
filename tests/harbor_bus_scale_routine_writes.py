@@ -35,6 +35,8 @@ CASES = frozenset({
     "confluence-grant", "confluence-revoke", "confluence-status",
     "confluence-bundle", "intake-scan", "intake-show", "intake-preview",
 })
+# ExpandedObservationTests owns the paired-entry proof for these writers.
+EXPANDED_WRITE_CASES = frozenset({"ask", "needs-file", "needs-close"})
 HELPER = ROOT / "tests/fixtures/bus_scale_census/bus-scale-routine-writes-2026-10-15.py"
 
 
@@ -268,7 +270,7 @@ class RoutineWriteTests(StableSourceFixture, unittest.TestCase):
 
     def test_native_preconditions_preserve_scaled_events_and_complete_effects(self):
         helper = self.helper()
-        self.assertEqual(CASES, helper.CASES)
+        self.assertEqual(CASES | EXPANDED_WRITE_CASES, helper.CASES)
         if not full_scale_enabled():
             for case in sorted(_DEFAULT_CASES):
                 with self.subTest(case=case), self.completed_control(case) as record:

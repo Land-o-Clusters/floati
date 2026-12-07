@@ -18,6 +18,8 @@ _fixture_proof_bootstrap.bind()
 
 import base64
 import copy
+from contextlib import redirect_stdout
+import io
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -26,12 +28,16 @@ import os
 from pathlib import Path
 import re
 import stat
+from types import SimpleNamespace
+from unittest.mock import patch
 import uuid
 from urllib.parse import urlsplit
 
 from floati.errors import FloatiError
+from floati.events import EVENT_KINDS
 from floati.framing import decode_frames, encode_frame
 from floati.jsonl import MAX_LEDGER_BYTES
+from floati.needs_inbox import LEDGER as NEEDS_LEDGER
 from floati.public_export_policy import POLICY_RELATIVE
 from floati.records import validate_record
 from floati.root import FloatiRoot
@@ -39,7 +45,7 @@ from floati.root import FloatiRoot
 CASES = frozenset({"consume", "hold-start", "hold-release", "presence-report",
     "work-add", "work-claim", "work-complete", "inbox", "ack", "node-drain",
     "confluence-grant", "confluence-revoke", "confluence-status", "confluence-bundle",
-    "intake-scan", "intake-show", "intake-preview"})
+    "intake-scan", "intake-show", "intake-preview", "needs-file", "needs-close", "ask"})
 EFFECTS = {"consume": "consumption_receipt_appended", "hold-start": "hold_started",
     "hold-release": "hold_released", "presence-report": "presence_report_appended",
     "work-add": "work_item_added", "work-claim": "work_item_claimed",
@@ -48,7 +54,8 @@ EFFECTS = {"consume": "consumption_receipt_appended", "hold-start": "hold_starte
     "confluence-grant": "confluence_grant_appended", "confluence-revoke": "confluence_revocation_appended",
     "confluence-status": "confluence_grants_returned", "confluence-bundle": "confluence_bundle_written",
     "intake-scan": "intake_scan_returned", "intake-show": "intake_snapshots_returned",
-    "intake-preview": "intake_preview_returned"}
+    "intake-preview": "intake_preview_returned", "needs-file": "attention_item_appended",
+    "needs-close": "attention_close_appended", "ask": "ask_exchange_returned"}
 SESSION = "bus-scale-routine-write"
 ACTOR = "architect"
 CONSUMER = "census-routine-reader"
@@ -63,17 +70,24 @@ CONSUMED = "receipts/consumed/architect.jsonl"
 HOLD = "receipts/holds/architect.jsonl"
 GRANTS = "confluence/grants.jsonl"
 PRESENCE = "liveness-presence/architect.jsonl"
+NEEDS = NEEDS_LEDGER.as_posix()
+EVENTS = "events.jsonl"
+ASK_PEER = "scale-worker"
+ASK_ROLE_WINNER = "scale-reviewer"
+ASK_ANSWER = "The receipt bounds this native census answer."
 TIMINGS = {"inbox": "receipts/timings/inbox.jsonl", "ack": "receipts/timings/ack.jsonl"}
 KINDS = {WORK: {"work_item", "work_transition"}, DELIVERY: {"delivery_receipt", "delivered_unpresented"},
     ACK: {"ack_receipt"}, CONSUMED: {"consumption_receipt"}, HOLD: {"hold_receipt"},
-    GRANTS: {"confluence_grant"}, PRESENCE: {"liveness_presence"}}
+    GRANTS: {"confluence_grant"}, PRESENCE: {"liveness_presence"}, NEEDS: {"needs_item", "needs_close"},
+    EVENTS: EVENT_KINDS}
 APPENDS = {"consume": {CONSUMED}, "hold-start": {HOLD}, "hold-release": {HOLD},
     "presence-report": {PRESENCE}, "work-add": {WORK}, "work-claim": {WORK},
     "work-complete": {WORK, CONSUMED}, "inbox": {DELIVERY, ACK, TIMINGS["inbox"]},
     "ack": {ACK, TIMINGS["ack"]}, "node-drain": {DELIVERY, ACK},
     "confluence-grant": {GRANTS}, "confluence-revoke": {GRANTS},
     "confluence-status": set(), "confluence-bundle": set(), "intake-scan": set(),
-    "intake-show": set(), "intake-preview": set()}
+    "intake-show": set(), "intake-preview": set(), "needs-file": {NEEDS}, "needs-close": {NEEDS},
+    "ask": {EVENTS}}
 for path in TIMINGS.values():
     KINDS[path] = {"timing_receipt"}
 
@@ -138,6 +152,97 @@ def _context(case, home, context):
     return FloatiRoot.open_direct_home(_private(home), create=False)
 
 
+def _ask_cli(argv):
+    from floati.cli import main
+
+    output = io.StringIO()
+    with redirect_stdout(output):
+        code = main(argv)
+    return {"exit_code": code, "artifact": json.loads(output.getvalue())}
+
+
+def _prepare_ask(root, workspace, bank):
+    from floati.admin_registry import RegistryAdminBackend
+    from floati.ids import uuid7_hex
+    from floati.registry import Registry
+    from floati.role_assignment import RoleStepWizard
+    from floati.role_library import RoleTemplateLibrary
+
+    Registry(root).register(ASK_ROLE_WINNER, "Claude")
+    wizard = RoleStepWizard(root, RegistryAdminBackend(root), RoleTemplateLibrary(root).templates(),
+                            id_factory=uuid7_hex)
+    for node in (ASK_PEER, ASK_ROLE_WINNER):
+        wizard.assign_from_keys([node, "reviewer", "floati", "foreign", ACTOR], io.StringIO())
+    now = datetime.now(timezone.utc)
+    snapshot = bank / "puddle-quota-v1.json"
+    readings = {
+        harness: {"status": "MEASURED", "remaining_bps": remaining, "reading_id": "census-" + harness,
+                  "measured_at": (now - timedelta(seconds=1)).isoformat(),
+                  "expires_at": (now + timedelta(hours=2)).isoformat()}
+        for harness, remaining in (("codex", 2200), ("claude", 7900))
+    }
+    snapshot.write_text(_json({"schema_version": 1, "readings": readings}), encoding="utf-8")
+    saved = bank / "preview.json"
+    preview = _ask_cli(["ask", "--root", str(root.path), "--from", ACTOR, "--to", "role:reviewer",
+                        "--puddle-quota-snapshot", str(snapshot), "--preview"])
+    if preview["exit_code"] != 0 or preview["artifact"]["evidence"].get("recipients") != [ASK_ROLE_WINNER]:
+        raise ValueError("native ask preface did not establish the selected quota winner")
+    saved.write_text(_json(preview["artifact"]), encoding="utf-8")
+    return {"ask_sha": (workspace / ".git/refs/remotes/origin/main").read_text().strip(),
+            "ask_snapshot": str(snapshot), "ask_preview": str(saved),
+            "ask_preview_evidence": preview["artifact"]["evidence"]}
+
+
+def _ask_question(home, workspace, context, recipient, key, wait):
+    return ["ask", "--root", str(home), "--from", ACTOR, "--to", recipient,
+            "--repo", "floati", "--sha", context["ask_sha"], "--repository", str(workspace),
+            "--doc", "note.md", "--note", TITLE, "--session", SESSION,
+            "--idempotency-key", key, "--wait-seconds", str(wait)]
+
+
+def execute_ask(home, workspace, context, argv):
+    """Drive the real parser with a one-tick question clock on the owned root."""
+    from floati import ask
+
+    _context("ask", home, context)
+    if argv != arguments("ask", home, workspace, context):
+        raise ValueError("ask timeout argv differs from the prepared diagnostic entry")
+    published = None
+    replies = {}
+    elapsed = 0.0
+    real_publish = ask._publish_question
+
+    def publish(root, **fields):
+        nonlocal published
+        published = real_publish(root, **fields)
+        return published
+
+    def advance(seconds):
+        nonlocal elapsed
+        if replies or not 0 < seconds <= 1 or published["idempotency_key"] != "census-ask-answered":
+            raise ValueError("native ask attempted another or unbounded poll")
+        elapsed += seconds
+        reply = ["ask", "--root", str(home), "--from", ASK_PEER, "--to", ACTOR,
+                 "--session", SESSION, "--reply-to", published["id"]]
+        replies["presentation"] = _ask_cli([*reply, "--disposition", "present",
+                                              "--idempotency-key", "census-ask-present"])
+        replies["answer"] = _ask_cli([*reply, "--disposition", "answer", "--idempotency-key", "census-ask-answer",
+                                      "--repo", "floati", "--sha", context["ask_sha"], "--repository", str(workspace),
+                                      "--doc", "note.md", "--note", ASK_ANSWER])
+
+    clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+    with patch.object(ask, "time", clock), patch.object(ask, "_publish_question", side_effect=publish):
+        timeout = _ask_cli(argv)
+        answered = _ask_cli(_ask_question(home, workspace, context, ASK_PEER, "census-ask-answered", 1))
+        role = _ask_question(home, workspace, context, "role:reviewer", "census-ask-role", 0)
+        role.extend(["--puddle-quota-snapshot", context["ask_snapshot"]])
+        preview = _ask_cli([*role, "--preview"])
+        confirmed = _ask_cli([*role, "--recipient-preview", context["ask_preview"]])
+    return 0, {"artifact_version": 0, "command": "ask", "status": "ok",
+               "evidence": {"timeout": timeout, "answered": answered, "preview": preview,
+                            "confirmed": confirmed, **replies}}
+
+
 def prepare(case, home, workspace, bank):
     """Native case-local prerequisites; caller copies sidecars identically.
 
@@ -160,8 +265,10 @@ def prepare(case, home, workspace, bank):
         # Existing old-case seed bytes are never rewritten or extended here.
         EventLog(root).send("scale-worker", ACTOR, "floati", reference.read_text().strip(),
             "note.md", "bounded selected native routine work", idempotency_key="routine-selected-preface")
+    ask_input = _prepare_ask(root, workspace, bank) if case == "ask" else {}
     protected = {path: (home / path).read_bytes() for path in ("events.jsonl", "registry/entries.jsonl")}
     context = {"case": case, "bank": str(bank), "session": SESSION, "actor": ACTOR}
+    context.update(ask_input)
     events = EventLog(root).records()
     selected = [row for row in events if row["recipient"] == ACTOR and row.get("worker_session_id") is None]
     if case in {"consume", "work-complete", "ack", "inbox", "node-drain"}:
@@ -191,6 +298,9 @@ def prepare(case, home, workspace, bank):
     if case == "hold-release":
         from floati.holds import HoldLedger
         context["hold"] = HoldLedger(root).start(ACTOR, REASON, "census-prepared-hold")
+    if case == "needs-close":
+        from floati.needs_inbox import file_item
+        context["attention_item"] = file_item(root, ACTOR, "review", TITLE, "census-close-preface")
     if case in {"confluence-revoke", "confluence-status", "confluence-bundle"}:
         from floati.confluence import ConfluenceGrantLedger
         context["grant"] = ConfluenceGrantLedger(root).grant(CONSUMER, "census-prepared-grant")
@@ -253,6 +363,14 @@ def arguments(case, home, workspace, context):
     _context(case, home, context)
     common = ["--root", str(home)]
     key = "census-" + case
+    if case == "ask":
+        return _ask_question(home, workspace, context, ASK_PEER, key + "-timeout", 0)
+    if case == "needs-file":
+        return ["needs", "file", *common, "--as", ACTOR, "--kind", "review",
+                "--title", TITLE, "--idempotency-key", key]
+    if case == "needs-close":
+        return ["needs", "close", *common, "--as", ACTOR, "--item", context["attention_item"]["id"],
+                "--reason", REASON, "--idempotency-key", key]
     if case == "consume":
         return ["consume", context["message"]["id"], *common, "--as", ACTOR, "--session", SESSION, "--idempotency-key", key]
     if case.startswith("hold-"):
@@ -342,13 +460,18 @@ def _native_inbox_payload(root, before):
 
 
 def _keyprefix_effects(home, before, after, delta, *, inbox_prefix_input=None,
-                       consumed_prefix_input=None):
+                       consumed_prefix_input=None, inbox_append_input=None):
     """Prove only the exact changed artifact named by each closed contract."""
     from _bus_scale_fixture_proofs import bus_scale_inbox_prefix_effects as inbox
     from _bus_scale_fixture_proofs import bus_scale_consumed_prefix_effects as consumed
+    if inbox_prefix_input is not None and inbox_append_input is not None:
+        raise ValueError("routine inbox effect requires one source contract")
+    inbox_input = inbox_prefix_input if inbox_append_input is None else inbox_append_input
+    inbox_verifier = (inbox.verify_inbox_prefix_effect if inbox_append_input is None
+                      else inbox.verify_inbox_prefix_append_effect)
     results = []
     for name, captured, verify, summary, tag, options in (
-        (inbox.CACHE, inbox_prefix_input, inbox.verify_inbox_prefix_effect,
+        (inbox.CACHE, inbox_input, inbox_verifier,
             inbox.SUMMARY, inbox.TAG, {}),
         (consumed.cache_name(CONSUMED), consumed_prefix_input,
             consumed.verify_consumed_prefix_effect, consumed.SUMMARY, consumed.TAG,
@@ -359,7 +482,7 @@ def _keyprefix_effects(home, before, after, delta, *, inbox_prefix_input=None,
             if before is None:
                 raise ValueError("native prefix equivalence requires exact pre-child raw bytes")
             proof = verify(home, before, after, delta, captured, **options)
-            results.append((summary, tag, proof))
+            results.append((summary, proof.get("semantic", tag), proof))
     return results
 
 
@@ -370,7 +493,8 @@ def _hint_effects(case, root, before, after, delta):
 
 
 def _effects(case, root, before, *, cursor_prefix_input=None, delivery_prefix_input=None,
-             registry_prefix_input=None, inbox_prefix_input=None, consumed_prefix_input=None):
+             registry_prefix_input=None, inbox_prefix_input=None, consumed_prefix_input=None,
+             inbox_append_input=None):
     after = _files(root.path)
     expected = APPENDS[case]
     changed = {p for p in set(before) | set(after) if before.get(p) != after.get(p)}
@@ -379,7 +503,7 @@ def _effects(case, root, before, *, cursor_prefix_input=None, delivery_prefix_in
     proved.update(_hint_effects(case, root, before, after, raw_candidate_delta(before, after)))
     for _summary, _tag, proof in _keyprefix_effects(root.path, before, after,
             raw_candidate_delta(before, after), inbox_prefix_input=inbox_prefix_input,
-            consumed_prefix_input=consumed_prefix_input):
+            consumed_prefix_input=consumed_prefix_input, inbox_append_input=inbox_append_input):
         proved.update(proof["changed_files"])
     if any((path==".registry-prefix" or path.startswith(".registry-prefix/")) for path in changed):
         from _bus_scale_fixture_proofs.bus_scale_registry_prefix_effects import verify_registry_prefix_effect
@@ -430,8 +554,69 @@ def _expected(row, **fields):
         _equal(row.get(field), value, "native " + field)
 
 
+def _ask_witness(evidence, rows, prefix, context):
+    from floati.ask_cost import project_ask_cost
+    from floati.role_addressing import validate_role_preview
+
+    expected_kinds = ["ask_question", "ask_timeout", "ask_question", "ask_presentation",
+                      "ask_answer", "ask_question", "ask_timeout"]
+    _equal([row["kind"] for row in rows], expected_kinds, "complete ask receipt chain")
+    question, timeout, asked, presented, answer, role, expired = rows
+    for selected, key, recipient in ((question, "timeout", ASK_PEER), (asked, "answered", ASK_PEER),
+                                     (role, "role", ASK_ROLE_WINNER)):
+        _expected(selected, sender=ACTOR, recipient=recipient, repo="floati", sha=context["ask_sha"],
+                  doc="note.md", note=TITLE, idempotency_key="census-ask-" + key, acting_session_id=SESSION)
+    _expected(presented, reply_to=asked["id"], sender=ASK_PEER, recipient=ACTOR,
+              idempotency_key="census-ask-present", acting_session_id=SESSION)
+    _expected(answer, reply_to=asked["id"], sender=ASK_PEER, recipient=ACTOR, note=ASK_ANSWER,
+              repo="floati", sha=context["ask_sha"], doc="note.md",
+              idempotency_key="census-ask-answer", acting_session_id=SESSION)
+    for ordinal, source in ((1, question), (6, role)):
+        row = rows[ordinal]
+        _expected(row, reply_to=source["id"], observer=ACTOR, elapsed_ms=0,
+                  prefix_sha256=hashlib.sha256(prefix + b"".join(map(encode_frame, rows[:ordinal]))).hexdigest())
+        if re.fullmatch(r"wait-[a-f0-9]{12}7[a-f0-9]{19}", row["idempotency_key"]) is None:
+            raise ValueError("ask timeout idempotency key is not the native generated UUIDv7")
+
+    def expected(arm, code, status, body):
+        _equal(evidence[arm], {"exit_code": code, "artifact": {"artifact_version": 0, "command": "ask",
+               "status": status, "evidence": body}}, "ask " + arm)
+
+    def timed_out(source, terminal):
+        return dict(outcome="UNKNOWN", code="ask_timeout", question_id=source["id"], timeout_id=terminal["id"])
+
+    expected("timeout", 34, "orchestration_deadline", timed_out(question, timeout))
+    expected("presentation", 0, "ok", {
+        "outcome": "presented", "question_id": asked["id"], "presentation_id": presented["id"],
+        "question": {key: asked[key] for key in ("sender", "recipient", "repo", "sha", "doc", "note")},
+    })
+    answered = dict(outcome="answered", question_id=asked["id"], answer_id=answer["id"],
+                    answer_note=ASK_ANSWER, cost=project_ask_cost(asked, answer))
+    expected("answer", 0, "ok", answered)
+    expected("answered", 0, "ok", answered)
+    saved = context["ask_preview_evidence"]
+    _equal(role["address_preview"], saved, "confirmed exact role preview")
+    preview = evidence["preview"]["artifact"]["evidence"]
+
+    def refuse(code, detail, *_):
+        raise ValueError(code + ": " + detail)
+
+    validate_role_preview(preview, refuse)
+    expected("preview", 0, "ok", preview)
+    saved_route, live_route = saved["route"], preview["route"]
+    _equal(preview, dict(saved, digest=preview["digest"],
+                         route=dict(saved_route, evaluated_at=live_route["evaluated_at"],
+                                    age_seconds=live_route["age_seconds"])),
+           "role preview preserves exact candidate and quota inputs")
+    expected("confirmed", 34, "orchestration_deadline", dict(saved, outcome="UNKNOWN", code="ask_timeout",
+        results=[dict(recipient=ASK_ROLE_WINNER, state="timeout", **timed_out(role, expired))]))
+    if set(evidence) != {"timeout", "presentation", "answer", "answered", "preview", "confirmed"}:
+        raise ValueError("complete native ask outcome population differs")
+
+
 def witness(case, home, before, artifact, context, detail, *, cursor_prefix_input=None, delivery_prefix_input=None,
-            registry_prefix_input=None, inbox_prefix_input=None, consumed_prefix_input=None):
+            registry_prefix_input=None, inbox_prefix_input=None, consumed_prefix_input=None,
+            inbox_append_input=None):
     """Require actual complete native effects; a refusal is never work."""
     try:
         root = _context(case, home, context)
@@ -443,8 +628,25 @@ def witness(case, home, before, artifact, context, detail, *, cursor_prefix_inpu
         _json(artifact)
         appended, after = _effects(case, root, before, cursor_prefix_input=cursor_prefix_input,
             delivery_prefix_input=delivery_prefix_input, registry_prefix_input=registry_prefix_input,
-            inbox_prefix_input=inbox_prefix_input, consumed_prefix_input=consumed_prefix_input)
+            inbox_prefix_input=inbox_prefix_input, consumed_prefix_input=consumed_prefix_input,
+            inbox_append_input=inbox_append_input)
         evidence = artifact["evidence"]
+        if case == "ask":
+            _ask_witness(evidence, appended[EVENTS], before[EVENTS], context)
+        if case == "needs-file":
+            row = _one(appended, NEEDS)
+            _expected(row, kind="needs_item", actor=ACTOR, item_kind="review",
+                      statement={"title": TITLE, "detail": None, "provenance": "claimed"},
+                      coordinates=[], supersedes=None, idempotency_key="census-needs-file")
+            _equal(evidence, row, "attention filing stdout")
+        if case == "needs-close":
+            row = _one(appended, NEEDS)
+            item = context["attention_item"]
+            if item not in _rows(root, NEEDS, before.get(NEEDS, b"")):
+                raise ValueError("attention close lacks its retained filing")
+            _expected(row, kind="needs_close", actor=ACTOR, item_id=item["id"],
+                      reason=REASON, idempotency_key="census-needs-close")
+            _equal(evidence, row, "attention close stdout")
         if case in {"consume", "work-complete"}:
             consumed = _one(appended, CONSUMED)
             _expected(consumed, recipient=ACTOR, message_id=context["message"]["id"], worker_session_id=None,
@@ -617,12 +819,12 @@ def _bundle(root, context, *, wall_begin=None, wall_end=None):
     fleet_state = document.get("fleet_state")
     if type(fleet_state) is not dict or type(fleet_state.get("waiters")) is not list:
         raise ValueError("bundle fleet state is absent or malformed")
-    published = _time(fleet_state.get("observed_at"))
+    published = _time(fleet_state.get("observed_at"), digits=6)
     lower = max(lower, published)
     roster = document.get("roster")
     if type(roster) is not list:
         raise ValueError("bundle roster is absent or malformed")
-    ceilings = [published + timedelta(milliseconds=1)]
+    ceilings = [published + timedelta(microseconds=1)]
     for row in roster + fleet_state["waiters"]:
         if type(row) is not dict:
             raise ValueError("bundle roster row is malformed")
@@ -664,7 +866,10 @@ def bundle_clock_leaves(document):
     yield ["fleet_state", "observed_at"], fleet_state["observed_at"], "<native-fleet-observation-time>"
     if "load_hold" in fleet_state:
         hold = fleet_state["load_hold"]
-        uses_freshness_deadline = _time(hold["valid_until"]) - _time(hold["observed_at"]) == timedelta(seconds=120)
+        uses_freshness_deadline = (
+            _time(hold["valid_until"], digits=6) - _time(hold["observed_at"], digits=6)
+            == timedelta(seconds=120)
+        )
         if document["snapshot_at"] == hold["observed_at"]:
             yield ["snapshot_at"], document["snapshot_at"], "<native-hold-snapshot-time>"
         yield ["fleet_state", "load_hold", "observed_at"], hold["observed_at"], "<native-hold-observation-time>"
@@ -677,15 +882,17 @@ def bundle_clock_leaves(document):
                 yield ["fleet_state", "waiters", ordinal, name, "age_seconds"], cell["age_seconds"], "<native-waiter-age>"
 
 
-def _time(value):
-    if type(value) is not str or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", value):
-        raise ValueError("native routine clock is not UTC milliseconds")
+def _time(value, *, digits=3):
+    pattern = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{%d}Z" % digits
+    if type(value) is not str or not re.fullmatch(pattern, value):
+        raise ValueError(f"native routine clock is not UTC with {digits} fractional digits")
     return datetime.fromisoformat(value[:-1] + "+00:00")
 
 
 def normalize(case, delta, artifact, context, *, wall_begin, wall_end, child_pid, home, workspace,
               child_cpu_seconds=None, cursor_prefix_input=None, delivery_prefix_input=None, before_raw_files=None,
-              registry_prefix_input=None, inbox_prefix_input=None, consumed_prefix_input=None):
+              registry_prefix_input=None, inbox_prefix_input=None, consumed_prefix_input=None,
+              inbox_append_input=None):
     """Validate raw/current bytes before changing explicit generated leaves."""
     try:
         root = _context(case, home, context)
@@ -694,7 +901,8 @@ def normalize(case, delta, artifact, context, *, wall_begin, wall_end, child_pid
         hint_semantic = _hint_effects(case, root, before_raw_files, _files(root.path), delta)
         delta = {path: row for path, row in delta.items() if path not in hint_semantic}
         keyprefix_proofs = _keyprefix_effects(home, before_raw_files, _files(root.path), delta,
-            inbox_prefix_input=inbox_prefix_input, consumed_prefix_input=consumed_prefix_input)
+            inbox_prefix_input=inbox_prefix_input, consumed_prefix_input=consumed_prefix_input,
+            inbox_append_input=inbox_append_input)
         keyprefix_changed = {path for _summary, _tag, proof in keyprefix_proofs
             for path in proof["changed_files"]}
         delta = {path: row for path, row in delta.items() if path not in keyprefix_changed}
@@ -761,7 +969,8 @@ def normalize(case, delta, artifact, context, *, wall_begin, wall_end, child_pid
                 else:
                     raise ValueError("unsupported routine delta operation")
         if (cursor_proof is not None or registry_proof is not None or keyprefix_proofs
-                or inbox_prefix_input is not None or consumed_prefix_input is not None):
+                or inbox_prefix_input is not None or consumed_prefix_input is not None
+                or inbox_append_input is not None):
             if before_raw_files is None:
                 raise ValueError("native prefix reconstruction requires exact pre-child bytes")
             proved_cache = set(registry_proof["changed_files"]) if registry_proof is not None else set()
@@ -777,7 +986,8 @@ def normalize(case, delta, artifact, context, *, wall_begin, wall_end, child_pid
             before = before_raw_files
         witness(case, home, before, artifact, context, {}, cursor_prefix_input=cursor_prefix_input,
             delivery_prefix_input=delivery_prefix_input, registry_prefix_input=registry_prefix_input,
-            inbox_prefix_input=inbox_prefix_input, consumed_prefix_input=consumed_prefix_input)
+            inbox_prefix_input=inbox_prefix_input, consumed_prefix_input=consumed_prefix_input,
+            inbox_append_input=inbox_append_input)
         result = {"artifact": copy.deepcopy(artifact), "delta": copy.deepcopy(semantic), "normalizations": []}
         for summary, tag, _proof in keyprefix_proofs:
             result["delta"][summary] = dict(tag)
@@ -842,13 +1052,44 @@ def normalize(case, delta, artifact, context, *, wall_begin, wall_end, child_pid
         for path, ordinal, row, fields in receipt_transforms:
             targets = [["delta", path, "frames", ordinal]]
             if ((path == CONSUMED and case == "consume") or path == HOLD or path == PRESENCE
-                    or path == WORK or path == ACK and case == "ack"):
+                    or path in {WORK, NEEDS} or path == ACK and case == "ack"):
                 targets.append(["artifact", "evidence"])
             if case == "inbox" and path in {ACK, DELIVERY}:
                 targets.append(["artifact", "evidence", "acknowledgment" if path == ACK else "receipt"])
             for target in targets:
                 for field, replacement in fields.items():
                     leaf([*target, field], row[field], replacement)
+        if case == "ask":
+            from floati.puddle_quota_snapshot import quota_utc
+
+            for ordinal, row in enumerate(semantic[EVENTS]["frames"]):
+                target = ["delta", EVENTS, "frames", ordinal]
+                if "reply_to" in row:
+                    leaf([*target, "reply_to"], row["reply_to"], generated[row["reply_to"]])
+                if row["kind"] == "ask_timeout":
+                    leaf([*target, "prefix_sha256"], row["prefix_sha256"], "<proved-prefix-digest>")
+                    leaf([*target, "idempotency_key"], row["idempotency_key"], "<generated-timeout-key>")
+            for arm, fields in (("timeout", ("question_id", "timeout_id")),
+                                ("presentation", ("question_id", "presentation_id")),
+                                ("answer", ("question_id", "answer_id")),
+                                ("answered", ("question_id", "answer_id")),
+                                ("confirmed", ("question_id", "timeout_id"))):
+                target = ["artifact", "evidence", arm, "artifact", "evidence"]
+                body = artifact["evidence"][arm]["artifact"]["evidence"]
+                if arm == "confirmed":
+                    target += ["results", 0]
+                    body = body["results"][0]
+                for field in fields:
+                    leaf([*target, field], body[field], generated[body[field]])
+            preview = artifact["evidence"]["preview"]["artifact"]["evidence"]["route"]
+            if not wall_begin <= quota_utc(preview["evaluated_at"]) <= wall_end:
+                raise ValueError("role ask preview clock outside measured invocation")
+            for field in ("evaluated_at", "age_seconds"):
+                leaf(["artifact", "evidence", "preview", "artifact", "evidence", "route", field],
+                     preview[field], "<invocation-" + field + ">")
+            projected = artifact["evidence"]["preview"]["artifact"]["evidence"]
+            leaf(["artifact", "evidence", "preview", "artifact", "evidence", "digest"],
+                 projected["digest"], "<proved-preview-digest>")
         if case in {"confluence-grant", "confluence-revoke"}:
             identifier = artifact["evidence"]["grant_id"]
             leaf(["artifact", "evidence", "grant_id"], identifier, generated[identifier])

@@ -10,6 +10,7 @@ import sys
 from .cross_attended import approved_completion, approved_start, verified_start
 from .cross_authority import Capability
 from .cross_coordinates import MAX_INTEGER, semantic
+from .cross_installed import InstalledInventory, configured_root
 from .cross_journal import CrossJournal, TeardownProgress
 from .cross_keystore import KeychainStore, ReadOutcome, SecretServiceStore
 from .errors import ProtocolRefusal
@@ -23,6 +24,8 @@ _ITEMS = ("configuration", "ballast", "gate", "sentinel", "anchor")
 
 
 def register_cross(commands):
+    from .cross_pair_adapter import register_attended
+
     family = commands.add_parser("cross", floati_mcp_exposure="never")
     verbs = family.add_subparsers(dest="cross_verb", required=True)
     enable = verbs.add_parser("enable", floati_mcp_exposure="never")
@@ -36,6 +39,14 @@ def register_cross(commands):
     disable.add_argument("--root", required=True, metavar="ROOT")
     disable.add_argument("--dry-run", action="store_true")
     disable.set_defaults(handler=_run_disable)
+    endpoint = verbs.add_parser("endpoint", floati_mcp_exposure="never")
+    endpoint.add_argument("--stdio", action="store_true", required=True)
+    endpoint.set_defaults(direct_handler=_run_ssh_endpoint, endpoint_mode="stdio")
+    pair = verbs.add_parser("pair", floati_mcp_exposure="never")
+    pair_verbs = pair.add_subparsers(dest="pair_verb", required=True)
+    relay = pair_verbs.add_parser("relay", floati_mcp_exposure="never")
+    relay.set_defaults(direct_handler=_run_ssh_endpoint, endpoint_mode="relay")
+    register_attended(pair_verbs)
 
 
 def outside_seat(root):
@@ -58,9 +69,47 @@ def confirm(start):
 
 
 def open_backend(root, kind):
-    adapter = {"keychain": KeychainStore, "secret-service": SecretServiceStore}[kind]
-    adapter.probe(root)
+    adapter = {"keychain": KeychainStore, "secret-service": SecretServiceStore}.get(kind)
+    if adapter is None:
+        return _unqualified_backend()
+    store = adapter.probe(root).qualified()
+    return store, InstalledInventory(root, store, _installed_destination())
+
+
+def _installed_destination():
+    from .installed_reader import installed_reader_identity
+    identity = installed_reader_identity()
+    if identity is None:
+        return _unqualified_backend()
+    return Path(identity["install_root"])
+
+
+def _unqualified_backend():
     raise ProtocolRefusal("cross_key_store_unavailable", "This key store has yet to qualify for cross-machine writes.")
+
+
+def _installed_services():
+    destination = _installed_destination()
+    root, config = configured_root(destination)
+    store, effects = open_backend(root, _plan(root)["store"])
+    if effects.metadata != destination / ".floati-install":
+        raise ProtocolRefusal("cross_endpoint_unproved", "The installed endpoint destination changed.")
+    effects.launch_config = config
+    _journal(root, store, effects, approve=lambda phase, body: False)
+    return effects
+
+
+def _run_ssh_endpoint(args):
+    from .cli import CONFIGURATION_REFUSED
+    from .cross_endpoint import run_endpoint
+
+    try:
+        run_endpoint(args.endpoint_mode, _installed_services, 0, 1)
+    except ProtocolRefusal as exc:
+        # Stdout is the peer's binary protocol. Only a local typed reason goes to stderr.
+        print(exc.code, file=sys.stderr)
+        return CONFIGURATION_REFUSED
+    return 0
 
 
 def _plan(root):
@@ -114,7 +163,10 @@ class _EnableInventory:
 def _journal(root, store, effects, *, approve):
     inventory = _EnableInventory(effects)
     journal = CrossJournal.for_root(root, provenance=store, anchor_store=store.anchor, quota_store=store.quota,
-                                    enable_inventory=inventory, enable_approval=approve)
+                                    enable_inventory=inventory, enable_approval=approve,
+                                    verify_endpoint=getattr(effects, "verify_endpoint", None))
+    if isinstance(effects, InstalledInventory):
+        effects.journal = journal
     inventory.journal = journal
     return journal, inventory
 

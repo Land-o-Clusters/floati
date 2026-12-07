@@ -54,6 +54,17 @@ def endpoint_bind_spec(address) -> str:
 
 
 def validate_endpoint_registration(record):
+    if record.get("schema_version") == 2:
+        if (set(record) != {"id", "kind", "schema_version", "enable_id", "enable_generation", "pid", "start_token"}
+            or type(record["schema_version"]) is not int or record["kind"] != "remote_endpoint_registered"
+            or not isinstance(record["id"], str) or not re.fullmatch(r"cross-endpoint-[0-9a-f]{32}", record["id"])
+            or not isinstance(record["enable_id"], str) or not _HEX16.fullmatch(record["enable_id"])
+            or type(record["enable_generation"]) is not int or not 1 <= record["enable_generation"] <= MAX_INTEGER
+            or type(record["pid"]) is not int or not 1 <= record["pid"] <= 2**31 - 1
+            or not isinstance(record["start_token"], str)
+            or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,256}", record["start_token"])):
+            raise endpoint_refusal()
+        return
     required = {"kind", "schema_version", "id", "enable_id", "enable_generation", "approved", "bound",
                 "dual_stack", "pid", "start_token", "socket_token"}
     if (set(record) != required or record["kind"] != "remote_endpoint_registered"

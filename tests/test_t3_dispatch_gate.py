@@ -14,7 +14,9 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 
 from floati.mcp import run_cli_artifact
@@ -30,6 +32,15 @@ from tests.test_quiet_window import _FakeHost
 REPOSITORY = Path(__file__).resolve().parents[1]
 MATCHER = "mcp__t3-code__delegate_task"
 RECEIPT_SCHEMA = REPOSITORY / "schemas/v1/t3-dispatch-receipt-record.schema.json"
+PUDDLE_DISPATCH_READER = "Puddle Sources/PuddleCore/FloatiDispatchReader.swift"
+DISPATCH_ENVELOPE = {
+    "schema_version", "kind", "id", "tenant_id", "timestamp", "dispatch_key", "parent_thread_id",
+}
+LEGACY_RECEIPT_FIELDS = DISPATCH_ENVELOPE | {
+    "provider_instance", "requested_model", "role", "isolation", "base_ref",
+    "brief_path", "task_digest", "decision", "reason", "grant_id",
+}
+CURRENT_RECEIPT_FIELDS = LEGACY_RECEIPT_FIELDS | {"dispatch_class", "hold_node"}
 
 
 class T3DispatchGateTests(OperatorTerminal, unittest.TestCase):
@@ -69,7 +80,7 @@ class T3DispatchGateTests(OperatorTerminal, unittest.TestCase):
         return shlex.split(next(h for h in hooks if h["matcher"] == MATCHER)["hooks"][0]["command"])
 
     def check(self, command, call, *, provider="account-a", model="model-a", options=None,
-              title=None, role="implementation", base_ref="refs/heads/topic"):
+              title=None, role="implementation", base_ref="refs/heads/topic", parent="parent-thread"):
         payload = {
             "hook_event_name": "PreToolUse", "tool_name": MATCHER, "tool_use_id": call,
             "tool_input": {"task": self.task, "title": title, "role": role, "isolation": "worktree",
@@ -78,7 +89,7 @@ class T3DispatchGateTests(OperatorTerminal, unittest.TestCase):
         }
         if base_ref is not None:
             payload["tool_input"]["baseRef"] = base_ref
-        return self.run_hook(command, payload, parent="parent-thread")
+        return self.run_hook(command, payload, parent=parent)
 
     def run_hook(self, command, payload, *, parent):
         run = subprocess.run(command, input=json.dumps(payload).encode(), capture_output=True,
@@ -87,6 +98,79 @@ class T3DispatchGateTests(OperatorTerminal, unittest.TestCase):
         if not run.stdout:
             return {}
         return json.loads(run.stdout)
+
+    def test_written_dispatch_keys_match_puddle_floati_dispatch_reader(self):
+        reader = PUDDLE_DISPATCH_READER
+        child_link = DISPATCH_ENVELOPE | {"status", "task_id", "child_thread_id"}
+        extended_link = child_link | {"call_id", "parent_sha256"}
+
+        # Exercise the worker's retained input contract for hooks installed before
+        # dispatch_class and hold_node were added to the pre-hook packet.
+        root = FloatiRoot.open_direct_home(self.root)
+        parent = "parent-thread"
+        legacy_request = {
+            "dispatch_key": hashlib.sha256(json.dumps([parent, "legacy"]).encode()).hexdigest(),
+            "parent_thread_id": parent, "provider_instance": "codex", "requested_model": None,
+            "role": "general", "isolation": None, "base_ref": None, "brief_path": None,
+            "task_digest": hashlib.sha256(b"Legacy dispatch.").hexdigest(),
+            "gated": False, "valid": True,
+        }
+        with self.subTest(variant="legacy receipt"):
+            worker = [str(self.runtime / "scripts/floati"), "hook", "t3-dispatch",
+                      str(root.path), root.tenant_id]
+            self.assertEqual(["allowed", "t3_ungated"], self.run_hook(
+                worker, legacy_request, parent=parent), reader)
+            receipts = self.rows()
+            self.assertEqual(1, len(receipts), reader)
+            self.assert_puddle_dispatch_row(receipts[0], "t3_dispatch_receipt", LEGACY_RECEIPT_FIELDS)
+
+        pre = self.install()
+        groups = json.loads(self.settings.read_bytes())["hooks"]
+        post = shlex.split(next(h for h in groups["PostToolUse"] if h["matcher"] == MATCHER)
+                           ["hooks"][0]["command"])
+        extended_parent = "thread:delegated-task:command%3Aparent"
+        with self.subTest(variant="current receipt"):
+            self.assertEqual({}, self.check(pre, "regular", provider="codex",
+                                            role="general", parent=parent), reader)
+            self.assertEqual({}, self.check(pre, "extended", provider="codex", parent=extended_parent,
+                                           title="[floati:class=measurement] [floati:node=builder-a]"),
+                             reader)
+            receipts = self.rows()
+            self.assertEqual(3, len(receipts), reader)
+            for receipt in receipts[1:]:
+                self.assert_puddle_dispatch_row(receipt, "t3_dispatch_receipt", CURRENT_RECEIPT_FIELDS)
+
+        for variant, call, caller, journal, kind, expected in (
+            ("child link", "regular", parent, "t3-dispatches.jsonl",
+             "t3_dispatch_child_link", child_link),
+            ("extended child link", "extended", extended_parent,
+             "t3-dispatch-extended-child-links.jsonl", "t3_dispatch_extended_child_link", extended_link),
+        ):
+            with self.subTest(variant=variant):
+                payload = {
+                    "hook_event_name": "PostToolUse", "tool_name": MATCHER, "tool_use_id": call,
+                    "tool_response": json.dumps({"taskId": f"task:{call}", "childThreadId": f"child:{call}"}),
+                }
+                self.assertEqual({}, self.run_hook(post, payload, parent=caller), reader)
+                lines = (self.root / "receipts" / journal).read_text().splitlines()
+                all_rows = list(map(json.loads, lines))
+                allowed = {kind} if kind == "t3_dispatch_extended_child_link" else {
+                    kind, "t3_dispatch_receipt", "t3_dispatch_grant",
+                }
+                self.assertLessEqual({row["kind"] for row in all_rows}, allowed, reader)
+                rows = [row for row in all_rows if row["kind"] == kind]
+                self.assertEqual(1, len(rows), reader)
+                self.assert_puddle_dispatch_row(rows[0], kind, expected)
+
+    def assert_puddle_dispatch_row(self, row, kind, fields):
+        self.assertSetEqual(set(row), fields, PUDDLE_DISPATCH_READER)
+        self.assertEqual((kind, 1), (row["kind"], row["schema_version"]), PUDDLE_DISPATCH_READER)
+        self.assertIs(type(row["schema_version"]), int, PUDDLE_DISPATCH_READER)
+
+    def assert_puddle_hold(self, row):
+        self.assert_puddle_dispatch_row(row, "t3_dispatch_receipt", CURRENT_RECEIPT_FIELDS | {"hold"})
+        self.assertSetEqual(set(row["hold"]), {"id", "detail", "expected_release"},
+                            PUDDLE_DISPATCH_READER)
 
     def test_two_calls_in_one_turn_link_to_their_own_children(self):
         pre = self.install()
@@ -190,6 +274,139 @@ class T3DispatchGateTests(OperatorTerminal, unittest.TestCase):
         return [row for row in map(json.loads, path.read_text().splitlines())
                 if row["kind"] == "t3_dispatch_receipt"]
 
+    def test_dispatch_work_receipt_joins_only_the_bound_completed_item(self):
+        self.assert_dispatch_work_chain("parent-thread", extended=False)
+
+    def test_delegated_parent_dispatch_is_allowed_and_joins_exactly(self):
+        parent = ("thread:delegated-task:command%3Amcp%3A12345678-1234-4321-8234-123456789abc"
+                  "%3Adelegate-task%3Aabcdef12-3456-4789-8abc-def012345678")
+        self.assert_dispatch_work_chain(parent, extended=True)
+
+    def assert_dispatch_work_chain(self, parent, *, extended):
+        from floati.jsonl import read_records
+        from floati.planes import AuthorityGrantStore
+        from floati.t3_dispatch import read_child_link
+        from floati.t3_gate import main
+        from floati.work import WorkLog
+
+        pre = self.install()
+        groups = json.loads(self.settings.read_bytes())["hooks"]
+        post = shlex.split(next(h for h in groups["PostToolUse"] if h["matcher"] == MATCHER)
+                           ["hooks"][0]["command"])
+        call = "work-dispatch"
+        child = "thread:delegated-task:command%3Adispatch"
+        self.assertEqual({}, self.check(pre, call, provider="codex", parent=parent))
+        root = FloatiRoot.open_direct_home(self.root)
+        dispatch_path = Path("receipts/t3-dispatches.jsonl")
+        legacy_kinds = {"t3_dispatch_receipt", "t3_dispatch_grant", "t3_dispatch_child_link"}
+        pre_rows = read_records(root, dispatch_path, allowed_kinds=legacy_kinds)
+        payload = {
+            "hook_event_name": "PostToolUse", "tool_name": MATCHER, "tool_use_id": call,
+            "tool_response": json.dumps({"taskId": "task:dispatch", "childThreadId": child}),
+        }
+        self.assertEqual({}, self.run_hook(post, payload, parent=parent))
+        if extended:
+            self.assertEqual({}, self.run_hook(post, payload, parent=parent))
+        key = self.rows()[0]["dispatch_key"]
+        self.assertEqual(hashlib.sha256(json.dumps([parent, call]).encode()).hexdigest(), key)
+        before = read_records(root, dispatch_path, allowed_kinds=legacy_kinds)
+        if extended:
+            self.assertEqual(pre_rows, before)
+            self.assertEqual([("t3_dispatch_receipt", None)],
+                             [(row["kind"], row["parent_thread_id"]) for row in before])
+            extended_kind = "t3_dispatch_extended_child_link"
+            child_link, = read_records(root, "receipts/t3-dispatch-extended-child-links.jsonl",
+                                       allowed_kinds={extended_kind})
+            self.assertEqual((parent, hashlib.sha256(parent.encode()).hexdigest(), call, key),
+                             tuple(child_link[k] for k in ("parent_thread_id", "parent_sha256",
+                                                            "call_id", "dispatch_key")))
+            validate_json_schema(child_link, REPOSITORY /
+                                 "schemas/v1/t3-dispatch-extended-child-link-record.schema.json")
+        else:
+            child_link = next(row for row in before if row["kind"] == "t3_dispatch_child_link")
+        now = datetime.now(timezone.utc)
+        Registry(root).register("builder", "Codex")
+        grant = AuthorityGrantStore(root).claim("work-claims", "builder", 3600, 3600, now)
+        work = WorkLog(root)
+        item = work.add("Dispatch work", "builder", [], now=now)
+        other = work.add("Unrelated work", "builder", [], now=now)
+        other_sha, sha = "a" * 40, "b" * 40
+        artifact = {"repo": "owner/repo", "doc": "docs/evidence/result.md"}
+        work.claim(other["id"], "builder", "work-claims", grant["epoch"], now=now)
+        work.complete(other["id"], "builder", [{**artifact, "sha": other_sha}], now=now)
+
+        def command(verb, *args):
+            out = StringIO()
+            with redirect_stdout(out):
+                code = main([verb, "--root", str(self.root), "--dispatch-key", key, *args])
+            return code, json.loads(out.getvalue())["evidence"]
+
+        def gate(commit, verdict="pass"):
+            return command("work-gate", "--verdict", verdict, "--repository", artifact["repo"],
+                           "--commit", commit)
+
+        bind = ("--child-thread-id", child, "--work-item-id", item["id"])
+        self.assertEqual((0, {"link": None, "code": "t3_work_binding_missing"}), command("work-link"))
+        self.assertEqual("t3_work_item_not_open", command(
+            "work-bind", "--child-thread-id", child, "--work-item-id", other["id"])[1]["code"])
+        self.assertEqual("t3_work_child_unbound", command(
+            "work-bind", "--child-thread-id", "thread:unrelated", "--work-item-id", item["id"])[1]["code"])
+        admitted = command("work-bind", *bind)
+        self.assertEqual(0, admitted[0], admitted)
+        self.assertEqual((0, {"link": None, "code": "work_claim_receipt_missing"}), command("work-link"))
+        self.assertEqual("work_claim_receipt_missing", gate(other_sha)[1]["code"])
+        claim = work.claim(item["id"], "builder", "work-claims", grant["epoch"], now=now)
+        self.assertEqual((0, {"link": None, "code": "work_completion_receipt_missing"}), command("work-link"))
+        completion = work.complete(item["id"], "builder", [{**artifact, "sha": sha}], now=now)
+        self.assertEqual(admitted, command("work-bind", *bind))
+        self.assertEqual((0, {"link": None, "code": "t3_work_gate_missing"}), command("work-link"))
+        self.assertEqual("t3_work_commit_unbound", gate(other_sha)[1]["code"])
+        gated = gate(sha)
+        self.assertEqual(0, gated[0], gated)
+        self.assertEqual(gated, gate(sha))
+        self.assertEqual("t3_work_gate_conflict", gate(sha, "fail")[1]["code"])
+        link = command("work-link")[1]["link"]
+        self.assertIsNotNone(link, "the completed and gated dispatch has no work link receipt")
+        self.assertEqual(child_link["id"], link["child_link_id"])
+        self.assertEqual(item["id"], link["work_item_id"])
+        self.assertEqual(claim["id"], link["claim_receipt_id"])
+        self.assertEqual(completion["id"], link["completion_receipt_id"])
+        self.assertEqual({"verdict": "pass", "repository": artifact["repo"], "commit": sha}, link["gate"])
+        validate_json_schema(link, REPOSITORY / "schemas/v1/t3-dispatch-work-link-record.schema.json")
+        self.assertEqual(before, read_records(root, dispatch_path, allowed_kinds=legacy_kinds))
+        self.assertEqual(child, read_child_link(root, key).child_thread_id)
+
+    def test_overbound_parent_is_allowed_with_a_typed_receipt_gap(self):
+        from floati.jsonl import read_records
+        from floati.t3_dispatch import read_child_link
+
+        pre = self.install()
+        groups = json.loads(self.settings.read_bytes())["hooks"]
+        post = shlex.split(next(h for h in groups["PostToolUse"] if h["matcher"] == MATCHER)
+                           ["hooks"][0]["command"])
+        parent = "é" * 513  # 1,026 UTF-8 bytes, still only 513 JSON characters.
+        call = "overbound-parent"
+        self.assertEqual({}, self.check(pre, call, provider="codex", parent=parent))
+        denied = self.check(pre, "gate-still-applies", provider="account-a", parent=parent)
+        self.assertTrue(denied["hookSpecificOutput"]["permissionDecisionReason"].startswith(
+            "t3_grant_required."))
+        self.assertEqual({}, self.run_hook(post, {
+            "hook_event_name": "PostToolUse", "tool_name": MATCHER, "tool_use_id": call,
+            "tool_response": json.dumps({"taskId": "task:gap", "childThreadId": "thread:gap"}),
+        }, parent=parent))
+        key = hashlib.sha256(json.dumps([parent, call]).encode()).hexdigest()
+        root = FloatiRoot.open_direct_home(self.root)
+        gap, = read_records(root, "receipts/t3-dispatch-extended-child-links.jsonl",
+                            allowed_kinds={"t3_dispatch_extended_child_link"})
+        self.assertIsNone(gap["parent_thread_id"])
+        self.assertEqual(hashlib.sha256(parent.encode()).hexdigest(), gap["parent_sha256"])
+        self.assertEqual(key, gap["dispatch_key"])
+        self.assertEqual(call, gap["call_id"])
+        self.assertEqual("parent-id-too-long", read_child_link(root, key).status)
+        self.assertIsNone(read_child_link(root, key).child_thread_id)
+        validate_json_schema(gap, REPOSITORY /
+                             "schemas/v1/t3-dispatch-extended-child-link-record.schema.json")
+
     def grant(self, key, *, answer=None, count="1"):
         argv = [sys.executable, "-B", "-m", "floati.t3_gate", "grant", "--root", str(self.root),
                 "--provider", "account-a", "--model", "model-a", "--expires-in", "120",
@@ -222,6 +439,8 @@ class T3DispatchGateTests(OperatorTerminal, unittest.TestCase):
                 reply = self.check(command, call, title=title, provider=provider)
                 receipt = self.rows()[-1]
                 self.assertEqual(reason, receipt["reason"])
+                if call == "held":
+                    self.assert_puddle_hold(receipt)
                 validate_json_schema(receipt, RECEIPT_SCHEMA)
                 if call == "held":
                     detail = reply["hookSpecificOutput"]["permissionDecisionReason"]
@@ -271,6 +490,7 @@ class T3DispatchGateTests(OperatorTerminal, unittest.TestCase):
         self.assertEqual(["t3_quiet_window", "t3_ungated", "t3_ungated", "t3_ungated"],
                          [row["reason"] for row in self.rows()])
         receipt = self.rows()[0]
+        self.assert_puddle_hold(receipt)
         validate_json_schema(receipt, RECEIPT_SCHEMA)
         hold = receipt["hold"]
         cap = datetime.fromisoformat(hold["expected_release"].replace("Z", "+00:00"))
@@ -386,6 +606,42 @@ class T3DispatchGateTests(OperatorTerminal, unittest.TestCase):
         result = self.check(command, "runtime-absent", provider="account-b")
         self.assertNotIn("hookSpecificOutput", result)
         self.assertIn("t3_receipt_unavailable", result["systemMessage"])
+
+    def test_dispatch_grant_expires_inside_the_current_millisecond(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        from floati import registry, t3_dispatch
+        from floati.jsonl import append_record
+        from floati.t3_dispatch_records import GRANT_KIND
+
+        root = FloatiRoot.open_direct_home(self.root)
+        expires = datetime(2026, 11, 29, 12, 0, 0, 123400, tzinfo=timezone.utc)
+        grant = t3_dispatch.record(root, GRANT_KIND, "2026-11-29T11:00:00Z",
+            provider_instance="account-a", model="model-a", count=None,
+            expires_at=expires.isoformat().replace("+00:00", "Z"), idempotency_key="precise-expiry",
+            human_act={"channel": "controlling_terminal", "rendered_digest": "1" * 64})
+        append_record(root, t3_dispatch.LEDGER, grant, allowed_kinds={GRANT_KIND})
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant
+
+        for offset, expected in (
+            (-100, ["allowed", "t3_grant_consumed"]),
+            (0, ["denied", "t3_grant_required"]),
+            (100, ["denied", "t3_grant_required"]),
+        ):
+            instant = expires + timedelta(microseconds=offset)
+            request = dict.fromkeys(t3_dispatch.FACT_FIELDS)
+            request.update(provider_instance="account-a", requested_model="model-a",
+                           gated=True, dispatch_key=hashlib.sha256(str(offset).encode()).hexdigest())
+            output = StringIO()
+            with self.subTest(offset=offset), patch.object(registry, "datetime", Clock), patch.object(
+                    t3_dispatch, "datetime", Clock, create=True), patch(
+                    "sys.stdin", StringIO(json.dumps(request))), redirect_stdout(output):
+                t3_dispatch.worker([str(root.path), root.tenant_id])
+                self.assertEqual(expected, json.loads(output.getvalue()))
 
     def test_expired_counted_grant_has_no_headroom_and_a_window_covers_multiple_calls(self):
         from floati.jsonl import append_record

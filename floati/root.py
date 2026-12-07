@@ -158,7 +158,12 @@ class FloatiRoot:
                 "the invoked direct home must not be a symlink",
             )
         try:
-            home = candidate.resolve()
+            try:
+                home = candidate.resolve(strict=True)
+            except (FileNotFoundError, NotADirectoryError):
+                # Creation may name a missing path. Strict resolution still
+                # distinguishes an unavailable parent, such as a symlink loop.
+                home = candidate.resolve()
         except (OSError, RuntimeError) as exc:
             raise ProtocolRefusal(
                 "root_unavailable",

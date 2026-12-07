@@ -31,6 +31,7 @@ from floati.root import FloatiRoot
 from floati.seat_teardown import completed_teardown_for_session
 from floati.seat_teardown_prefix import prefix_proof
 from tests.bus_scale_case_seeds import inventory, make_case_seed_pair
+from tests.bus_scale_control_outcomes import observe_control
 from tests.bus_scale_test_profile import full_scale_enabled, seed_counts
 from tests.harbor_bus_scale_expanded_observation import ADAPTER, ENTRY, RecordingOwner, load
 from tests.test_bus_scale_seat_teardown_boundary import ACTOR, SESSION, SOURCE, _NativePrelude, _inventory, _json
@@ -384,8 +385,8 @@ class SeatTeardownObservationTests(StableSourceFixture, unittest.TestCase):
                 patch.object(self.adapter, "prepare_teardown_inbox", warmed),\
                 patch.object(helper, "normalize", normalized),\
                 patch.object(self.adapter, "teardown_bus_tree", projected):
-            arm = self.adapter.expanded_observation(owner, CASE, self.pair, "1",
-                                                    self.workspace, self.place, ENTRY)
+            arm = observe_control(self.adapter, owner, CASE, self.pair, "1",
+                                  self.workspace, self.place, ENTRY)
         self.assertEqual(["unexplained-node", "content", "mode", "mtime"], checked)
         self.assertEqual({"exit_code": 0, "status": "ok", "effect": {
             "kind": "seat_teardown_completed", "count": 1}}, arm["native"])

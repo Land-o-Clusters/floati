@@ -6,6 +6,39 @@ All notable changes to Floati are recorded here, by hand. The format follows
 
 ## [Unreleased]
 
+## [0.2.3] — 2026-12-02
+
+Ledger contract: `c7.41`.
+
+<!-- DRAFT-OPUS 2026-12-02 -->
+
+**Cursor keeps receiving Floati mail in long conversations.** [Cursor stop-hook tests](tests/test_cursor_hook_rearm_death_1.py)
+
+### What changed
+
+- **Cursor mail survives the half-hour mark.** The stop hook counts only the current chain of waits against Cursor's time limit. Even with no time left to wait, it checks for mail and shows what's already there. [Cursor stop-hook tests](tests/test_cursor_hook_rearm_death_1.py)
+- **Puddle can show activity from the fleet's headless Codex threads.** `floati confluence grant --consumer puddle-codex-activity` lets Puddle show token use and progress. The export starts off, can be revoked, and leaves out conversation text. [Activity export tests](tests/test_native_thread_protocol.py)
+- **Doctor reports what it checked.** Plain `floati doctor` checks caches against their sealed records and names that scope in its output. Use `floati doctor --deep` to re-read cached bytes. [Doctor tests](tests/test_doctor_delivery.py)
+- **Check a package install without a source checkout.** `floati --version` prints the installed version. On a `pip` or `uv` install, `floati doctor` runs without `--source` and marks checks that need a checkout as unavailable. [Package checks](scripts/check-pypi-package.py)
+- **T3 dispatch receipts can follow the work.** `python3 -m floati.t3_gate` adds `work-bind`, `work-gate` and `work-link`. They connect a dispatch to its work item, claim, completion and the gate verdict for the delivered commit. Nested dispatches can get receipts too, and dispatch permission is independent of the parent's ID. On an existing install, remove the Floati `PreToolUse` entry and reinstall the hook to get nested receipts. [Dispatch receipt tests](tests/test_t3_dispatch_gate.py)
+- **T3 quota needs a verified account match.** If Floati cannot confirm the instance's account, or the account differs from the one requested, the reading is unavailable. [Quota binding tests](tests/test_net_address_1.py)
+- **Mail commands reuse the history they've checked.** `floati send` looks up the selected mail directly in the send index. `floati sent` reuses verified sender order. Warm reads in `replay`, `ask`, `verify` and `doctor` use the records they need. [Send and sent tests](tests/test_send_prefix.py) · [Replay tests](tests/test_message_consumption_command.py) · [Ask tests](tests/test_net_ask_1.py) · [Verify tests](tests/test_verify_receipts.py) · [Doctor tests](tests/test_doctor_delivery.py)
+- **The send index is smaller and rebuildable.** Older Floati versions rebuild their own index when they encounter the compact format. After history rolls into archives, a warm send reads the new events. A changed or damaged archive forces it to check the history again. [Index tests](tests/test_send_prefix.py) · [Archive read tests](tests/test_inbox_prefix.py)
+- **Deadlines take effect at the recorded instant.** A waiter stamp, send readiness, a dispatch grant, a quota reading, a territory lease and an ad-hoc launch grant can no longer count as current for the rest of the millisecond after expiry. [Waiter stamp](tests/test_confluence_roster.py) · [Send readiness](tests/test_f2_readiness_hold.py) · [Dispatch grant](tests/test_t3_dispatch_gate.py) · [Quota reading](tests/test_net_address_1.py) · [Territory lease](tests/test_lane_workspace_cli.py) · [Launch grant](tests/test_adhoc_worker.py)
+- **Three fixes for newer Python versions.** On Python 3.12 and 3.13, Floati reports a deeply nested Cursor file as incomplete and keeps the failure details from parallel selftests. Generated help works on 3.13. [Cursor session tests](tests/test_f2_recent_sessions.py) · [Selftest output tests](tests/test_selftest_parallel.py) · [Generated help tests](tests/test_describe_contract.py)
+- **New installs store ledger cuts more compactly.** Every shipped cut still verifies from the installed copy. To upgrade a source install from 0.2.x, use the new checkout's installer (`python3 -B -m floati install --source <new checkout> --destination <install>`) or install the new tag with `uv tool install`. The old `floati update --source` refuses the new layout before writing anything. [Installed ledger tests](tests/test_ledger_contract_freeze.py) · [Upgrade tests](tests/test_deploy.py)
+- **A Confluence release names the adoption it ends.** Pass `--adoption-id` to `floati confluence release` so a delayed release cannot close a newer adoption of the same session. [Confluence tests](tests/test_confluence.py)
+
+### What we did not measure
+
+- **Cursor's live timeout across a mail-delivery follow-up.** The stop-hook tests use a fixture clock. Cursor's real timeout across that boundary is still unmeasured. [Stop-hook tests](tests/test_cursor_hook_rearm_death_1.py)
+- **Cross-machine operation.** It is still off by default and needs qualification. [Opt-in tests](tests/test_cross_optin.py)
+- **A PyPI release.** The wheel has an install check. PyPI publication is still pending, so install from the tagged source. [Package checks](scripts/check-pypi-package.py) · [Install instructions](README.md#start-here)
+
+### Release receipt
+
+<!-- Fill from the qualified run: tag and peeled commit, public bundle manifest SHA-256, harbor source, suite count and duration on each platform, skips. -->
+
 ## [0.2.2] — 2026-11-28
 
 Ledger contract: `c7.30`.

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
 
+from .bus_epoch import shared_epoch_operation
 from .errors import IntegrityFailure, ProtocolRefusal
 from .ids import uuid7_hex
 from .jsonl import read_records, transact
@@ -86,6 +87,7 @@ class ManagedSessions:
     def project(self) -> Dict[str, Dict[str, object]]:
         return _project(read_records(self.root, LEDGER, allowed_kinds=KINDS))
 
+    @shared_epoch_operation
     def adopt(
         self,
         session_id: str,
@@ -101,9 +103,9 @@ class ManagedSessions:
         subject = validate_identifier(lease_subject, "lease_subject")
         if not isinstance(lease_epoch, int) or isinstance(lease_epoch, bool) or lease_epoch < 1:
             raise ProtocolRefusal("lease_epoch_invalid", "lease epoch must be a positive integer")
-        current = _utc(now)
         Registry(self.root).require_active(manager)
-        lease_path = AuthorityGrantStore(self.root).path_for(subject)
+        grants = AuthorityGrantStore(self.root)
+        lease_path = grants.path_for(subject)
         lease_records = read_records(
             self.root,
             lease_path.relative_to(self.root.tenant_home),
@@ -121,23 +123,26 @@ class ManagedSessions:
                 "managed_lease_mismatch",
                 "managed adoption must bind the manager's exact active authority lease",
             )
-        if current >= _parse(str(lease_expires_at)):
-            raise ProtocolRefusal("managed_lease_expired", "managed adoption lease is expired")
-        record: Dict[str, object] = {
-            "schema_version": 0,
-            "id": "adoption-" + uuid7_hex(),
-            "tenant_id": self.root.tenant_id,
-            "timestamp": _format(current),
-            "kind": "session_adoption",
-            "session_id": session,
-            "mode": "MANAGED",
-            "manager_node_id": manager,
-            "lease_subject": subject,
-            "lease_epoch": lease_epoch,
-            "lease_expires_at": lease_expires_at,
-        }
 
         def decide(records: list[Dict[str, object]]):
+            current = _utc(now)
+            if current >= _parse(str(lease_expires_at)):
+                raise ProtocolRefusal(
+                    "managed_lease_expired", "managed adoption lease is expired; select a live grant",
+                )
+            record: Dict[str, object] = {
+                "schema_version": 0,
+                "id": "adoption-" + uuid7_hex(),
+                "tenant_id": self.root.tenant_id,
+                "timestamp": _format(current),
+                "kind": "session_adoption",
+                "session_id": session,
+                "mode": "MANAGED",
+                "manager_node_id": manager,
+                "lease_subject": subject,
+                "lease_epoch": lease_epoch,
+                "lease_expires_at": lease_expires_at,
+            }
             prior = _project(records).get(session)
             if prior is not None and prior["state"] == "adopted":
                 raise ProtocolRefusal(
@@ -146,7 +151,15 @@ class ManagedSessions:
                 )
             return record, record
 
-        return transact(self.root, LEDGER, decide, allowed_kinds=KINDS)
+        # Order: epoch guard, authority CAS lock, session ledger lock.
+        # Recheck the physical tail under CAS and hold it through the append.
+        with grants.locked_tail(subject) as current_lease:
+            if current_lease != lease:
+                raise ProtocolRefusal(
+                    "managed_lease_mismatch",
+                    "authority changed before adoption; read the current grant before retrying",
+                )
+            return transact(self.root, LEDGER, decide, allowed_kinds=KINDS)
 
     def release(
         self,
@@ -154,6 +167,7 @@ class ManagedSessions:
         manager_node_id: str,
         lease_epoch: int,
         *,
+        adoption_id: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> Dict[str, object]:
         session = validate_identifier(session_id, "session")
@@ -167,12 +181,13 @@ class ManagedSessions:
             if (
                 active is None
                 or active["state"] != "adopted"
+                or active["adoption_id"] != adoption_id
                 or active["manager_node_id"] != manager
                 or active["lease_epoch"] != lease_epoch
             ):
                 raise ProtocolRefusal(
                     "managed_release_mismatch",
-                    "release must bind the exact active adoption manager and lease epoch",
+                    "release requires the active adoption ID from its receipt, manager, and lease epoch",
                 )
             record: Dict[str, object] = {
                 "schema_version": 0,

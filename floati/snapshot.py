@@ -8,7 +8,7 @@ import os
 import re
 import stat
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 
@@ -74,6 +74,7 @@ class SourceSpec:
 class SnapshotLoad:
     payload: Dict[str, object]
     tails: Dict[str, Tuple[Dict[str, object], ...]]
+    source_bytes: Dict[str, bytes] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -424,7 +425,7 @@ class SnapshotStore:
             )
         return envelope
 
-    def load(self) -> SnapshotLoad:
+    def load(self, *, retain_source_bytes: bool = False) -> SnapshotLoad:
         envelope = self._read_envelope()
         version = envelope["snapshot_version"]
         if version != SNAPSHOT_VERSION or isinstance(version, bool):
@@ -476,6 +477,7 @@ class SnapshotStore:
                 "snapshot_source_set_mismatch", "derived snapshot source set changed"
             )
         tails: Dict[str, Tuple[Dict[str, object], ...]] = {}
+        source_bytes: Dict[str, bytes] = {}
         for source, anchor in zip(sources, anchors):
             if not isinstance(anchor, dict) or frozenset(anchor) != _SOURCE_FIELDS:
                 raise SnapshotRefusal(
@@ -532,5 +534,8 @@ class SnapshotStore:
                         "snapshot_tail_duplicate_id", "tail may repeat a prefix record id"
                     )
                 tail_seen.add(record_id)
-            tails[source.relative.as_posix()] = tail_records
-        return SnapshotLoad(dict(payload), tails)
+            relative = source.relative.as_posix()
+            tails[relative] = tail_records
+            if retain_source_bytes:
+                source_bytes[relative] = data
+        return SnapshotLoad(dict(payload), tails, source_bytes)

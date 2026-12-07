@@ -246,13 +246,14 @@ class RecentSessionsTests(unittest.TestCase):
 
     def test_cursor_hostile_json_is_incomplete_without_hiding_valid_rows(self):
         """Catches malformed field types or ambiguous JSON crashing/creating testimony."""
-        valid, _digest = self.cursor("valid")
+        valid, _digest = self.cursor("valid", detail={"quoted": '[{"\\}]'})
         encoded = json.dumps(valid).encode()
         malformed = [
             json.dumps({**valid, "event": []}).encode(),
             json.dumps({**valid, "event": {}}).encode(),
             b'{"publication":"not-flushed",' + encoded[1:],
             b'{"nested":' + b'[' * 1200 + b'0' + b']' * 1200 + b',' + encoded[1:],
+            b'{"nested":' + b'{"k":' * 1200 + b'0' + b'}' * 1200 + b',' + encoded[1:],
             b'{"nonfinite":NaN,' + encoded[1:],
         ]
         path = self.root.tenant_home / self.journal_path

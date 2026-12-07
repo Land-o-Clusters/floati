@@ -400,7 +400,8 @@ def native_delta(case, before, after, *, home=None, receipt_prefix_input=None, p
         elif case == "send" and path.startswith(".send-prefix/"):
             if home is None or prefix_input is None:
                 raise RuntimeError("native send cache delta requires complete pre-child proof")
-            operation = "replace" if path.endswith(".json") else "append"
+            projection_pack = path == ".send-prefix/doctor-mail.bin"
+            operation = "replace" if path.endswith(".json") or projection_pack and not new.startswith(old) else "append"
             if operation == "append" and not new.startswith(old):
                 raise RuntimeError("native send cache node rewrote retained bytes: " + path)
             payload = new if operation == "replace" else new[len(old):]
@@ -598,9 +599,11 @@ def effect_witness(case, home, before, stdout, stderr, detail, *, workspace=None
             raise RuntimeError("native status omitted its exact fixture evidence")
         now = datetime.fromisoformat(evidence["nodes"][0]["wake_health"]["recent_sessions"]["window_end"].replace("Z", "+00:00"))
         snapshot, mode = FleetProjection(root)._snapshot(now)
+        from floati.fleet_presence import presence_status
         from floati.installer_shadow import observe_installer_shadow
         expected_evidence = dict(status_schema_version=1, kind="fleet_status", root=str(home),
-            tenant_id="scale-fleet", mode=mode, installer_shadow=observe_installer_shadow(None), **snapshot)
+            tenant_id="scale-fleet", mode=mode, installer_shadow=observe_installer_shadow(None),
+            fleet_presence=presence_status(root), **snapshot)
         if {key: value for key, value in evidence.items() if key != "scope"} != expected_evidence:
             raise RuntimeError("native status differs from its full fixed-time native projection")
     if case == "receipts-history":

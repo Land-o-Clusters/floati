@@ -509,6 +509,8 @@ class PrepClearLooseningTests(unittest.TestCase):
                 "t3_dispatch_grant",
                 "t3_dispatch_receipt",
                 "t3_dispatch_child_link",
+                "t3_dispatch_extended_child_link",
+                "t3_dispatch_work_link",
             },
             set(_SPECS) - before,
         )

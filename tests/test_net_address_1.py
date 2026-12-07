@@ -693,8 +693,8 @@ class NetAddress1Tests(unittest.TestCase):
                 "instance_ref": instance_ref, "verified_at": "2026-11-26T12:00:00Z",
             }) for row, digit, instance_ref in zip((blue, green), ("4", "5"), references)
         ]
-        blue_instance = T3Instance("codex-blue", "codex", start)
-        green_instance = T3Instance("codex-green", "codex", start)
+        blue_instance = T3Instance("codex-blue", "codex", start, blue["account_ref"])
+        green_instance = T3Instance("codex-green", "codex", start, green["account_ref"])
         inventory = T3Inventory("env-local", True, (blue_instance, green_instance))
         current = inventory
 
@@ -733,7 +733,8 @@ class NetAddress1Tests(unittest.TestCase):
             unknown(readout([bound_blue, bound_green]), "t3_instance_removed")
             current = T3Inventory("env-local", False, (blue_instance,))
             unknown(readout([bound_blue, bound_green]), "t3_instance_inventory_unavailable")
-            recreated = T3Instance("codex-green", "codex", start.replace(hour=12, second=15))
+            recreated = T3Instance("codex-green", "codex", start.replace(hour=12, second=15),
+                                   green["account_ref"])
             current = T3Inventory("env-local", True, (blue_instance, recreated))
             unknown(readout([bound_blue, bound_green]), "t3_instance_binding_changed")
 
@@ -754,8 +755,8 @@ class NetAddress1Tests(unittest.TestCase):
         ]
         start = datetime(2026, 11, 26, 11, tzinfo=timezone.utc)
         instances = (
-            T3Instance("codex-blue", "codex", start),
-            T3Instance("codex-green", "codex", start),
+            T3Instance("codex-blue", "codex", start, blue["account_ref"]),
+            T3Instance("codex-green", "codex", start, green["account_ref"]),
             T3Instance("claude", "claude", None),
         )
         args = ["route", "--root", str(self.fleet.fleet), "--environment", "env-local",
@@ -776,14 +777,20 @@ class NetAddress1Tests(unittest.TestCase):
 
         fresh = start.replace(hour=12, second=30)
         added = start.replace(hour=12, second=15)
-        switched = (instances[0], T3Instance("codex-green", "codex", added), instances[2])
+        switched = (instances[0], T3Instance("codex-green", "codex", added, blue["account_ref"]), instances[2])
+        unbound = (instances[0], T3Instance("codex-green", "codex", start), instances[2])
         for label, rows, current, at, expected in (
             ("fresh", bound_rows, instances, fresh, (2300, 6700)),
+            ("right instance on the wrong account",
+             [bound_rows[0], dict(bound_rows[1], account_ref="acct-" + "9" * 32)],
+             instances, fresh, (2300, "t3_instance_binding_mismatch")),
+            ("inventory without verified account", bound_rows, unbound, fresh,
+             (2300, "t3_instance_account_unbound")),
             ("missing binding", [bound_rows[0], green], instances, fresh,
-             (2300, "t3_instance_binding_mismatch")),
+             (2300, "t3_instance_binding_missing")),
             ("expired", bound_rows, instances, fresh.replace(minute=2, second=0),
              ("quota_reading_stale", "quota_reading_stale")),
-            ("account switched", bound_rows, switched, fresh, (2300, "t3_instance_binding_changed")),
+            ("account switched", bound_rows, switched, fresh, (2300, "t3_instance_binding_mismatch")),
             ("removed", bound_rows, (instances[0], instances[2]), fresh, (2300, "t3_instance_removed")),
         ):
             with self.subTest(label=label):
@@ -804,10 +811,48 @@ class NetAddress1Tests(unittest.TestCase):
                                           row["reading_id"]))
                         self.assertEqual(bound_rows[index]["value"]["window_seconds"], row["window_seconds"])
                     else:
-                        self.assertEqual(("UNKNOWN", value), (row["outcome"], row["code"]))
+                        self.assertEqual(("UNKNOWN", value), (row["outcome"], row.get("code")))
                         self.assertNotIn("remaining_bps", row)
                 self.assertNotIn("selected_provider", artifact["evidence"])
         self.assertEqual([], self.fleet.events())
+
+    def test_t3_route_refuses_quota_expired_inside_the_current_millisecond(self):
+        from floati import registry, t3_gate
+        from floati.t3_quota_readout import T3Instance, T3Inventory
+
+        snapshot, document, _, _ = self.quota_v2_fixture()
+        blue = document["readings"][0]
+        blue["observed_at"] = "2026-11-26T12:00:00.123400Z"
+        blue["value"]["expires_at"] = "2026-11-26T12:02:00.123400Z"
+        blue["t3_provider_instance"] = {
+            "instance_ref": "93d1a5add3586df103c734078d7b86270d6abcb177dd859587a902e5f2588f8a",
+            "verified_at": blue["observed_at"],
+        }
+        self.quota_v2_publish(snapshot, dict(document, readings=[blue]))
+        since = datetime(2026, 11, 26, 11, tzinfo=timezone.utc)
+        expires = datetime(2026, 11, 26, 12, 2, 0, 123400, tzinfo=timezone.utc)
+        inventory = T3Inventory("env-local", True, (
+            T3Instance("codex-blue", "codex", since, blue["account_ref"]),
+        ))
+        args = ["route", "--root", str(self.fleet.fleet), "--environment", "env-local",
+                "--provider", "codex-blue", "--puddle-quota-snapshot", str(snapshot)]
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant
+
+        for offset, expected in ((-100, ("MEASURED", None)),
+                                 (0, ("UNKNOWN", "quota_reading_stale")),
+                                 (100, ("UNKNOWN", "quota_reading_stale"))):
+            instant = expires + timedelta(microseconds=offset)
+            stdout = io.StringIO()
+            with self.subTest(offset=offset), patch.object(registry, "datetime", Clock), patch.object(
+                t3_gate, "datetime", Clock, create=True
+            ), redirect_stdout(stdout):
+                self.assertEqual(0, t3_gate.main(args, read_inventory=lambda _env: inventory))
+                row = json.loads(stdout.getvalue())["evidence"]["providers"][0]
+                self.assertEqual(expected, (row["outcome"], row.get("code")))
 
     def test_retiring_the_last_recipient_invalidates_the_preview(self):
         """A vanished group must refuse as changed rather than reuse stale recipients."""

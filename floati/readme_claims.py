@@ -32,6 +32,7 @@ QUANTITY = re.compile(r'(?<![\w/#.])\d[\d,]*(?:\.\d+)?(?:[A-Za-zµμ%]+)?(?!\w|\
 TEARDOWN_COLUMNS = frozenset({'teardown', 'worker teardown', 'observed lifecycle'})
 TEARDOWN_ABSENCE = re.compile(r'NOT_YET_MEASURED: `[a-z][a-z0-9_]*`')
 WORKER_TEARDOWN = 'worker teardown'
+ZCODE_CONFORMANCE = 'zcode conformance'
 
 
 def normalize_unit(text):
@@ -194,6 +195,18 @@ def _worker_teardown_verdict(path, harness):
     return None
 
 
+def _zcode_conformance(path):
+    from .zcode_conformance_receipt import classify_receipt
+
+    if path.suffix != '.json':
+        return False
+    try:
+        result = classify_receipt(json.loads(path.read_text(encoding='utf-8')))
+        return result['live_conformance']
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def _units(source):
     """Yield (line, sentence-or-cell, verdict kind, harness) in document order."""
     paragraph = []
@@ -254,16 +267,19 @@ def _units(source):
                         if name in TEARDOWN_COLUMNS:
                             verdict_columns[i] = name if name == WORKER_TEARDOWN else 'teardown'
                         elif name in {'bus', 'work', 'wake'}:
-                            verdict_columns[i] = 'capability'
-            # A shortened Markdown row still renders missing verdict cells.
-            # Do not let dropping the trailing separators erase the claim.
-            teardown_width = max((i + 1 for i, kind in verdict_columns.items()
-                                  if kind in ('teardown', WORKER_TEARDOWN)), default=0)
-            cells.extend([''] * max(0, teardown_width - len(cells)))
+                            verdict_columns[i] = name
+            # Missing receipt-bearing cells still render in a shortened row.
+            harness = _visible(cells[0]).strip('*_ ').casefold()
+            required = {'teardown', WORKER_TEARDOWN}
+            if harness == 'zcode':
+                required.update(('bus', 'work'))
+            width = max((i + 1 for i, kind in verdict_columns.items() if kind in required), default=0)
+            cells.extend([''] * max(0, width - len(cells)))
             for i, cell in enumerate(cells):
                 verdict = verdict_columns.get(i) if not header else None
-                if cell or verdict in ('teardown', WORKER_TEARDOWN):
-                    harness = _visible(cells[0]).strip('*_ ').casefold() if verdict == WORKER_TEARDOWN else None
+                if cell or verdict in required:
+                    if harness == 'zcode' and verdict in ('bus', 'work'):
+                        verdict = ZCODE_CONFORMANCE
                     yield line_number, cell, verdict, harness
             continue
         table = False
@@ -309,11 +325,15 @@ def readme_claim_census(repo_root):
                 normalize_unit(markdown) == text
                 and _worker_teardown_verdict(root / target, harness) == normalize_unit(visible).casefold()
             ))
+            and (verdict != ZCODE_CONFORMANCE or (
+                (normalize_unit(markdown) == text and normalize_unit(visible) == '—')
+                or _zcode_conformance(root / target)
+            ))
             for markdown, target in local_links
         )
         claim = {"line": line, "text": text,
                  "claim_digest": hashlib.sha256(text.encode('utf-8')).hexdigest(), "linked": linked}
-        if verdict == WORKER_TEARDOWN:
+        if verdict in (WORKER_TEARDOWN, ZCODE_CONFORMANCE):
             claim['requires_replay'] = True
         claims.append(claim)
     return claims

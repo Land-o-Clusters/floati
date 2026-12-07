@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from importlib.metadata import distributions
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,33 @@ def run(*argv, cwd, env, capture=False, request=None):
     return result.stdout
 
 
-def quickstart(launcher, cwd, env):
+def quickstart(launcher, cwd, env, expected_version):
+    version = run(launcher, "--version", cwd=cwd, env=env, capture=True).strip()
+    assert version == expected_version, (version, expected_version)
+    print(f"Installed floati version: {version}", flush=True)
+
+    help_page = run(launcher, "doctor", "--help", cwd=cwd, env=env, capture=True)
+    assert "[--source SOURCE]" in help_page, help_page
+
+    for flags in ((), ("--json",)):
+        report = json.loads(run(launcher, "doctor", *flags, cwd=cwd, env=env, capture=True))
+        assert report["status"] == "healthy", report
+        evidence = report["evidence"]
+        assert evidence["installed_distribution"]["version"] == expected_version, evidence
+        findings = evidence["findings"]
+        assert evidence["source"] is None and evidence["ref"] is None, evidence
+        assert evidence["root"] is None, evidence
+        assert any(row["code"] == "installed_entry_point" and row["severity"] == "ok"
+                   for row in findings), findings
+        assert {row["subject"] for row in findings
+                if row["code"] == "not_applicable_without_source"} == {
+                    "installer_shadow", "deploy_currency", "manifest_exact_set",
+                }, findings
+        assert any(row["code"] == "bus_root_unselected" for row in findings), findings
+        assert any(row["code"] == "installed_home" and row["severity"] == "ok"
+                   for row in findings), findings
+        assert any(row["code"] == "codex_wait_hook_absent" for row in findings), findings
+
     root = cwd / "demo"
     preview_argv = ("setup", "--root", str(root), "--seat", "codex",
                     "--session", "demo-codex", "--hook", "codex")
@@ -49,6 +76,16 @@ def quickstart(launcher, cwd, env):
     installed = command(*preview_argv, "--confirm", preview["confirmation"])["evidence"]
     assert installed["state"] == "installed"
     assert installed["hooks"]["codex"]
+    doctor = subprocess.run(
+        (launcher, "doctor", "--root", str(root), "--json"), cwd=cwd, env=env,
+        capture_output=True, text=True, timeout=20,
+    )
+    print(f"Doctor with configured root and untrusted hook: exit {doctor.returncode}", flush=True)
+    evidence = json.loads(doctor.stdout)["evidence"]
+    assert doctor.returncode == 35 and evidence["root"] == str(root), evidence
+    assert any(row["code"] == "root_valid" for row in evidence["findings"]), evidence
+    assert any(row["code"] == "codex_wait_hook_trust" and row["hook_armed"] is False
+               for row in evidence["findings"]), evidence
     workspace = Path(installed["workspace"])
     command("register", "--root", str(root), "claude", "--harness", "Claude")
     command("who", "--root", str(root))
@@ -108,6 +145,24 @@ def quickstart(launcher, cwd, env):
     assert response["id"] == request["id"] and response["result"]["serverInfo"], response
 
 
+def check_broken_entry_point(python, launcher, cwd, env):
+    original = launcher.read_bytes()
+    try:
+        launcher.write_bytes(original + b"\n# Changed entry point\n")
+        result = subprocess.run(
+            (python, "-m", "floati", "doctor", "--json"),
+            cwd=cwd, env=env, capture_output=True, text=True, timeout=20,
+        )
+        print(f"Doctor with changed wheel launcher: exit {result.returncode}", flush=True)
+        evidence = json.loads(result.stdout)["evidence"]
+        assert result.returncode == 35 and any(
+            row["code"] == "installed_entry_point_invalid" and row["severity"] == "error"
+            for row in evidence.get("findings", ())
+        ), result.stdout + result.stderr
+    finally:
+        launcher.write_bytes(original)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--uv", type=Path, help="absolute uv executable for the tool-install arm")
@@ -132,6 +187,8 @@ def main():
             cwd=ROOT, env=build_env)
         wheel, = artifacts.glob("*.whl")
         sdist, = artifacts.glob("*.tar.gz")
+        distribution, = distributions(path=[str(wheel)])
+        expected_version = distribution.version
         run(sys.executable, "-m", "twine", "check", "--strict", str(wheel), str(sdist),
             cwd=bank, env=env)
         manifest = json.loads((ROOT / "bundle-manifest.v0.json").read_text())
@@ -150,7 +207,9 @@ def main():
         else:
             run(sys.executable, "-m", "venv", str(bank / "venv"), cwd=bank, env=env)
             run(python, "-m", "pip", "install", "--no-index", "--no-deps", wheel, cwd=bank, env=env)
-        quickstart(bank / "venv/bin/floati", bank, env)
+        launcher = bank / "venv/bin/floati"
+        check_broken_entry_point(python, launcher, bank, env)
+        quickstart(launcher, bank, env, expected_version)
         if args.uv:
             user = bank / "tool-home"
             user.mkdir()
@@ -161,7 +220,7 @@ def main():
                             UV_PYTHON=sys.executable)
             run(args.uv, "tool", "install", "floati", cwd=user, env=tool_env)
             assert (bin_dir / "floati").is_file()
-            quickstart("floati", user, tool_env)
+            quickstart("floati", user, tool_env, expected_version)
 
 
 if __name__ == "__main__":

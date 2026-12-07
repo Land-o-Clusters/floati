@@ -33,6 +33,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 from tests.bus_scale_attention import (ATTENTION_CASES, AttentionCategoryMismatch,
@@ -605,7 +606,7 @@ def restore(pair,seed,seed_tree,baseline_path,manifest,receipt_path):
 
 def native_delta(before,after,*,home=None,cursor_prefix_input=None,delivery_prefix_input=None,prefix_input=None,
                  registry_prefix_input=None,inbox_prefix_input=None,consumed_prefix_input=None,
-                 inbox_append_input=None,cut_input=None):
+                 inbox_append_input=None,cut_input=None,wake_prefix_input=None):
     cache_names=set()
     candidate={}
     if cursor_prefix_input is not None or delivery_prefix_input is not None:
@@ -621,6 +622,13 @@ def native_delta(before,after,*,home=None,cursor_prefix_input=None,delivery_pref
         require(home is not None,"send cache transport lacks its exact live root")
         cache_names.add(".send-prefix")
         candidate=raw_candidate_delta(before,after)
+    if wake_prefix_input is not None:
+        from _bus_scale_fixture_proofs.bus_scale_prefix_effects import CACHE, verify_readonly_prefix_rebuild
+        from _bus_scale_fixture_proofs.bus_scale_cursor_prefix_effects import raw_candidate_delta
+        require(home is not None,"wake-record cache proof needs its live root")
+        if verify_readonly_prefix_rebuild(home,before,after,wake_prefix_input):
+            cache_names.add(CACHE)
+            candidate=raw_candidate_delta(before,after)
     registry_changed=any((path==".registry-prefix" or path.startswith(".registry-prefix/"))
                          and before.get(path)!=after.get(path) for path in set(before)|set(after))
     if registry_changed:
@@ -945,6 +953,16 @@ def capture_mail_certificates(home,raw,*,cursor_preflights=()):
         if not name.startswith((".cursor-prefix-",".receipt-prefix-",".consumed-prefix-")) or name in certificates:
             continue
         checkpoint=raw.get(name+"/checkpoint.json")
+        if checkpoint is None and name.startswith(".consumed-prefix-"):
+            relative, = (path for path in raw if path.startswith("receipts/consumed/")
+                and path.endswith(".jsonl") and consumed.cache_name(path) == name)
+            rows = keys._transcript(root, relative, consumed.KINDS, raw[relative])
+            require(bool(rows), "retained rolled consumption lacks its source rows")
+            node, plane = rows[0]["recipient"], rows[0]["worker_session_id"]
+            require(consumed._coordinates(root, node, plane)[0] == relative,
+                    "retained rolled consumption names a foreign source")
+            consumed.verify_consumed_roll_fallback(root, raw, node=node, worker_session_id=plane)
+            continue
         require(checkpoint is not None,"retained mail bank lacks checkpoint")
         payload=json.loads(checkpoint)["payload"]
         relative=payload["binding"]["relative"]
@@ -1402,7 +1420,8 @@ def expanded_observation(owner,case,seed_pair,scale,workspace,place,entry):
         inbox_preflight=None
         consumed_input=None
         inbox_append_input=None
-        if case in {"consume","work-complete","inbox","node-drain","seat-board","wake-wait","node-prep-clear"}:
+        wake_prefix_input=None
+        if case in {"consume","work-complete","inbox","node-drain","seat-board","wake-wait","node-prep-clear","ask"}:
             from floati.inbox_prefix import warm as warm_inbox
             from floati.root import FloatiRoot
             authoritative={p.relative_to(home).as_posix():p.read_bytes() for p in home.rglob("*.jsonl")}
@@ -1444,6 +1463,10 @@ def expanded_observation(owner,case,seed_pair,scale,workspace,place,entry):
         if case=="node-prep-clear":
             from _bus_scale_fixture_proofs.bus_scale_prefix_effects import capture_prefix_input
             prefix_input=capture_prefix_input(home,before)
+        if case=="wake-record":
+            from _bus_scale_fixture_proofs.bus_scale_prefix_effects import capture_prefix_input
+            wake_prefix_input=capture_prefix_input(home,before)
+        if case in {"ask", "node-prep-clear"}:
             from _bus_scale_fixture_proofs.bus_scale_inbox_prefix_effects import capture_inbox_prefix_append_input
             inbox_append_input=capture_inbox_prefix_append_input(home,before)
         before_inventory=file_inventory(home)
@@ -1454,6 +1477,19 @@ def expanded_observation(owner,case,seed_pair,scale,workspace,place,entry):
         environment={key:value for key,value in os.environ.items()
                      if not key.startswith(("GIT_","FLOATI_","PYTHON","LD_","DYLD_"))}
         environment.update(PATH="/usr/bin:/bin",PYTHONNOUSERSITE="1",PYTHONDONTWRITEBYTECODE="1")
+        if case == "sequencer-status":
+            from floati.host_paths import HOST_TEMP_ROOT_VARIABLE, host_temp_root_override
+
+            # Observe the same private socket coordinate the parent will prove.
+            socket_root = host_temp_root_override()
+            if socket_root is not None:
+                environment[HOST_TEMP_ROOT_VARIABLE] = str(socket_root)
+        # The suite HOME can age out before the control phase. Bind each
+        # child to private storage owned by this arm for its entire lifetime.
+        child_home = Path(tempfile.mkdtemp(prefix="child-home-", dir=place))
+        environment.update(HOME=str(child_home), XDG_CONFIG_HOME=str(child_home / ".config"),
+                           XDG_DATA_HOME=str(child_home / ".local/share"),
+                           XDG_CACHE_HOME=str(child_home / ".cache"))
         usage_before=resource.getrusage(resource.RUSAGE_CHILDREN)
         wall_begin,filesystem_clock=capture_filesystem_clock()
         with output.open("xb") as stdout,error.open("xb") as stderr:
@@ -1490,7 +1526,8 @@ def expanded_observation(owner,case,seed_pair,scale,workspace,place,entry):
                 "native operation changed a retained file mode")
         delta=native_delta(before,after,home=home,cursor_prefix_input=cursor_input,
             delivery_prefix_input=delivery_input,prefix_input=prefix_input,registry_prefix_input=registry_input,
-            inbox_prefix_input=inbox_input,consumed_prefix_input=consumed_input,inbox_append_input=inbox_append_input,cut_input=cut_input)
+            inbox_prefix_input=inbox_input,consumed_prefix_input=consumed_input,inbox_append_input=inbox_append_input,
+            cut_input=cut_input,wake_prefix_input=wake_prefix_input)
         cursor_bounds={"cursor_prefix_input":cursor_input} if cursor_input is not None else {}
         cursor_bounds["registry_prefix_input"]=registry_input
         if "lifecycle" in Path(helper.__file__).name:
@@ -1522,6 +1559,8 @@ def expanded_observation(owner,case,seed_pair,scale,workspace,place,entry):
             bounds["before_raw_files"]=before
         if prefix_input is not None:
             bounds["prefix_input"]=prefix_input
+        if wake_prefix_input is not None:
+            bounds["wake_prefix_input"]=wake_prefix_input
         if "lifecycle" in Path(helper.__file__).name:
             bounds["cut_input"]=cut_input
         if cursor_input is not None:

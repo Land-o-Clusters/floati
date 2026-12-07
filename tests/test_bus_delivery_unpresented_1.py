@@ -122,8 +122,8 @@ class BusDeliveryUnpresentedTests(unittest.TestCase):
         # synthetic two-second testimony window.
         def fixture_now():
             return datetime.fromtimestamp(f.clock.wall_time(), timezone.utc)
-        with mock.patch("floati.events.utc_now", side_effect=lambda:
-                fixture_now().isoformat(timespec="milliseconds").replace("+00:00", "Z")):
+        with mock.patch("floati.events.utc_now", side_effect=lambda *, timespec="milliseconds":
+                fixture_now().isoformat(timespec=timespec).replace("+00:00", "Z")):
             f.run_hold("Codex", lambda: f.send("during-hold", now=fixture_now()))
         rows = self._delivery_rows(f.node, root=f.root)
         self.assertEqual(1, len(rows))

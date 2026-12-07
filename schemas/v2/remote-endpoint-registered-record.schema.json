@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://landoclusters.com/floati/schemas/v2/remote-endpoint-registered-record.schema.json",
+  "title": "Local stdio endpoint registration (semantic body)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_version",
+    "id",
+    "enable_id",
+    "enable_generation",
+    "pid",
+    "start_token"
+  ],
+  "properties": {
+    "kind": {
+      "const": "remote_endpoint_registered"
+    },
+    "schema_version": {
+      "const": 2
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^cross-endpoint-[0-9a-f]{32}$"
+    },
+    "enable_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "enable_generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "pid": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "start_token": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,256}$"
+    }
+  }
+}

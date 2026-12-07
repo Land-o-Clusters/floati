@@ -361,7 +361,7 @@ canonical interpreter path**; a symlink is refused, so name the resolved
 target. With neither a declaration nor a candidate the launcher refuses,
 typed, **exit 20** - it never falls back to `PATH`, because a `PATH` an
 attacker can prepend to would choose the Python that runs the whole product.
-`floati doctor` reports the outcome as the `launcher_interpreter` finding,
+`floati doctor --source PATH` reports the outcome as the `launcher_interpreter` finding,
 naming the interpreter and whether it was `declared`, a `candidate`, or
 `absent` (the process was not started through the launcher).
 

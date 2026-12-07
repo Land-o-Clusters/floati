@@ -116,3 +116,22 @@ def gate_prefix(key: bytes, counter: int) -> bytes:
         raise ValueError("invalid gate counter")
     prefix = b"\x03" + bytes(23) + counter.to_bytes(8, "big")
     return prefix + hmac.digest(key, enc(b"floati-gate-v3") + prefix, "sha256")
+
+
+def sorted_grant(allow, wake):
+    from .session_identity import IDENTIFIER_PATTERN
+    from .errors import ProtocolRefusal
+
+    for nodes in (allow, wake):
+        if (any(not isinstance(node, str) or not IDENTIFIER_PATTERN.fullmatch(node) for node in nodes)
+            or len(set(nodes)) != len(nodes)):
+            raise ProtocolRefusal("cross_pairing_protocol", "The local node grant is invalid.")
+    if not set(wake).issubset(allow):
+        raise ProtocolRefusal("cross_pairing_protocol", "Wake nodes must belong to the local message grant.")
+    return tuple(sorted(allow)), tuple(sorted(wake))
+
+
+def grant_panel_digest(role, receipt, allow, wake):
+    template = b"pair-show-v5" if role == "S" else b"pair-join-v5"
+    return _hash(b"floati-pair-v12-panel", template, bytes.fromhex(receipt),
+                 canonical({"allow": list(allow), "wake": list(wake)})).hex()

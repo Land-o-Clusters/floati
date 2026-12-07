@@ -112,6 +112,8 @@ def _finding_line(
                 + _text(finding.get("code"))
             )
         parts.extend((_finding_coordinate(artifact, finding), remediation))
+    elif finding.get("code") == "not_applicable_without_source" and finding.get("remediation"):
+        parts.append(_text(finding["remediation"]))
     return " // ".join(parts)
 
 

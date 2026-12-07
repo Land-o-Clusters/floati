@@ -140,6 +140,112 @@ class CrossOptinTests(unittest.TestCase):
                 self.fail(f"cross command exited during parsing ({exc.code}): {err.getvalue()}")
         return code, json.loads(out.getvalue())["evidence"]
 
+    def test_stdio_requires_installed_token_and_current_enable_material(self):
+        from floati import cross_optin
+        from floati.cross_keystore import FixtureStore
+        from floati.errors import ProtocolRefusal
+        from floati.root import FloatiRoot
+
+        root = FloatiRoot.open_direct_home(self.root)
+        install = self.root.parent / "installation"
+        metadata = install / ".floati-install"
+        metadata.mkdir(mode=0o700, parents=True)
+        store = FixtureStore()
+        effects = cross_optin.InstalledInventory(root, store, install)
+        journal, _ = cross_optin._journal(root, store, effects, approve=lambda *_: False)
+        with patch.object(cross_optin, "open_backend", return_value=(store, effects)), (
+            patch.object(cross_optin, "confirm", return_value=True)
+        ):
+            self.assertEqual(0, self.cli("enable")[0])
+            config = metadata / "cross-endpoint.json"
+            original = config.read_bytes()
+            self.assertEqual(0o600, config.stat().st_mode & 0o777)
+            start = cross_optin._latest_start(journal.read_committed(require_settled=True).records)
+            with patch.object(cross_optin, "_installed_destination", return_value=install):
+                endpoint = cross_optin._installed_services().start_stdio()
+            self.assertTrue(endpoint.current())
+            gate = self.root / "cross" / "gate-state"
+            image = gate.read_bytes()
+            gate.unlink()
+            self.assertFalse(endpoint.current())
+            gate.write_bytes(image)
+            gate.chmod(0o600)
+            self.assertTrue(endpoint.current())
+            changed = original.replace(start["token"].encode(), b"0" * 32)
+            config.write_bytes(changed)
+            self.assertFalse(endpoint.current())
+            with self.assertRaises(ProtocolRefusal):
+                effects.start_stdio()
+            self.assertEqual(35, self.cli("disable")[0])
+            self.assertEqual(changed, config.read_bytes())
+            config.write_bytes(original)
+            self.assertEqual(35, self.cli("disable")[0])
+            self.assertFalse(config.exists())
+            self.assertFalse(gate.exists())
+            self.assertIsNone(store.anchor.read())
+            self.assertFalse(endpoint.current())
+
+    def test_disable_stops_only_the_registered_stdio_process(self):
+        from floati import cross_optin
+        from floati.cross_keystore import FixtureStore
+        from floati.root import FloatiRoot
+
+        root = FloatiRoot.open_direct_home(self.root)
+        install = self.root.parent / "install"
+        (install / ".floati-install").mkdir(mode=0o700, parents=True)
+        store = FixtureStore()
+        effects = cross_optin.InstalledInventory(root, store, install)
+        with patch.object(cross_optin, "open_backend", return_value=(store, effects)), (
+            patch.object(cross_optin, "confirm", return_value=True)
+        ):
+            self.assertEqual(0, self.cli("enable")[0])
+            ready, notify = os.pipe()
+            control, release = os.pipe()
+            child = os.fork()
+            if child == 0:
+                try:
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    os.close(ready)
+                    os.close(release)
+                    if effects.start_stdio().current():
+                        os.write(notify, b"R")
+                        os.read(control, 1)
+                finally:
+                    os._exit(63)
+            os.close(notify)
+            os.close(control)
+            try:
+                self.assertEqual([ready], select.select([ready], [], [], 20)[0])
+                self.assertEqual(b"R", os.read(ready, 1))
+                self.assertEqual(35, self.cli("disable")[0])
+            finally:
+                os.close(ready)
+                os.close(release)
+                _, status = os.waitpid(child, 0)
+            self.assertTrue(os.WIFSIGNALED(status))
+            self.assertEqual(signal.SIGTERM, os.WTERMSIG(status))
+            # The registered child is reaped. The independent final OS check
+            # can now prove departure even if the first read raced with exit.
+            code, evidence = self.cli("disable")
+            self.assertEqual(35, code)
+            self.assertIs(evidence["checks"]["no_live_endpoint"], True)
+
+    def test_stdio_process_readback_requires_measurable_native_identity(self):
+        from floati.cross_installed import observe_stdio
+        from floati.quiet_window import NativeHost
+
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE) as child:
+            token = NativeHost().identity(child.pid)
+            record = dict(schema_version=2, pid=child.pid, start_token=token)
+            try:
+                self.assertEqual("stdio", observe_stdio(record))
+                self.assertEqual("pending", observe_stdio(dict(record, start_token="unqualified")))
+            finally:
+                child.stdin.close()
+                child.wait(timeout=20)
+        self.assertEqual("inert", observe_stdio(record))
+
     def test_fresh_root_previews_and_help_leave_complete_inventory_and_network_untouched(self):
         global _audit_events, _audit_root
         def census():
@@ -164,6 +270,97 @@ class CrossOptinTests(unittest.TestCase):
         finally:
             _audit_events = None
             _audit_root = None
+
+    def test_installed_ssh_commands_refuse_before_io_when_the_store_is_unqualified(self):
+        for command in (("endpoint", "--stdio"), ("pair", "relay")):
+            with self.subTest(command=command), TemporaryDirectory() as home:
+                with (Path(home) / "protocol").open("w+b") as protocol:
+                    protocol.write(b"unread envelope")
+                    protocol.seek(0)
+                    result = subprocess.run([sys.executable, "-B", "-m", "floati", "cross", *command],
+                                            env=dict(os.environ, HOME=home), stdin=protocol,
+                                            capture_output=True, timeout=15)
+                    self.assertEqual(0, protocol.tell())
+                self.assertEqual(20, result.returncode)
+                self.assertEqual(b"", result.stdout)
+                self.assertEqual(b"cross_key_store_unavailable\n", result.stderr)
+                self.assertEqual(["protocol"], sorted(os.listdir(home)))
+
+    def test_killed_store_intent_requires_explicit_settlement_and_preserves_corruption(self):
+        from floati.cross_keystore import Observation, ReadOutcome, SecretServiceStore, WriteOutcome, _KILLED
+        from floati.root import FloatiRoot
+
+        store = SecretServiceStore(FloatiRoot.open_direct_home(self.root), Path("/unused-fixture-helper"))
+        slot = "sentinel"
+        before = Observation(ReadOutcome.PRESENT, b"prior")
+        after = Observation(ReadOutcome.PRESENT, b"successor")
+        with patch.object(store, "_lookup", return_value=before) as lookup, (
+            patch.object(store, "_issue", return_value=_KILLED)
+        ):
+            self.assertIs(WriteOutcome.UNKNOWN, store.replace(slot, before.value, after.value))
+            intent, = (self.root / "cross-keystore").glob("*.intent")
+            saved = intent.read_bytes()
+            lookup.return_value = after
+            self.assertIs(ReadOutcome.UNKNOWN, store.observe(slot).outcome,
+                          "ordinary read settled a killed writer's intent")
+            self.assertEqual(saved, intent.read_bytes())
+
+            lookup.return_value = before
+            self.assertIs(ReadOutcome.UNKNOWN, store.repair_intent(slot).outcome)
+            self.assertEqual(saved, intent.read_bytes())
+            corrupt = json.loads(saved)
+            corrupt["state"] = []
+            damaged = json.dumps(corrupt, sort_keys=True).encode("ascii")
+            intent.write_bytes(damaged)
+            lookup.return_value = after
+            self.assertIs(ReadOutcome.UNKNOWN, store.repair_intent(slot).outcome)
+            self.assertEqual(damaged, intent.read_bytes())
+
+            intent.write_bytes(saved)
+            self.assertEqual(after, store.repair_intent(slot))
+            self.assertFalse(intent.exists())
+            self.assertEqual(after, store.observe(slot))
+
+    def test_installed_disable_removes_only_attributable_empty_store_intent_inventory(self):
+        from floati import cross_optin
+        from floati.cross_keystore import FixtureStore, Observation, ReadOutcome, SecretServiceStore, WriteOutcome
+        from floati.root import FloatiRoot
+
+        for case in ("owned", "foreign-file", "foreign-replacement"):
+            with self.subTest(case=case):
+                self.root = self.root.parent / case
+                self.root.mkdir(mode=0o700)
+                root = FloatiRoot.open_direct_home(self.root)
+                install = self.root.parent / (case + "-installation")
+                (install / ".floati-install").mkdir(mode=0o700, parents=True)
+                store = FixtureStore()
+                effects = cross_optin.InstalledInventory(root, store, install)
+                with patch.object(cross_optin, "open_backend", return_value=(store, effects)), (
+                    patch.object(cross_optin, "confirm", return_value=True)
+                ):
+                    self.assertEqual(0, self.cli("enable")[0])
+                    platform = SecretServiceStore(root, Path("/unused-fixture-helper"))
+                    absent = Observation(ReadOutcome.CONFIRMED_ABSENT)
+                    present = Observation(ReadOutcome.PRESENT, b"fixture")
+                    with patch.object(platform, "_lookup", side_effect=[absent, present, present, absent]), (
+                        patch.object(platform, "_issue")
+                    ):
+                        self.assertIs(WriteOutcome.APPLIED, platform.replace("sentinel", None, present.value))
+                        self.assertIs(WriteOutcome.APPLIED, platform.replace("sentinel", present.value, None))
+                    directory = self.root / "cross-keystore"
+                    if case == "foreign-file":
+                        (directory / "keep").write_bytes(b"foreign")
+                    if case == "foreign-replacement":
+                        directory.rename(self.root / "kept-original")
+                        directory.mkdir(mode=0o700)
+                    code, evidence = self.cli("disable")
+                    self.assertEqual(35, code, evidence)  # Independent OS service checks are pending.
+                    self.assertEqual("confirmed", evidence["independent_denial"])
+                    self.assertEqual(case != "owned", directory.is_dir())
+                    rows = {row["item"]: row["class"] for row in evidence["inventory"]}
+                    self.assertEqual("confirmed_absent" if case == "owned" else "unproved", rows.get("store-intents"))
+                    if case == "foreign-file":
+                        self.assertEqual(b"foreign", (directory / "keep").read_bytes())
 
     def fixture(self):
         from floati.cross_keystore import FixtureStore

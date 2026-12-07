@@ -1,6 +1,9 @@
 """Worktree bootstrap and gateway pin diagnostics."""
 
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +12,29 @@ from scripts import agent_bootstrap
 
 
 class AgentBootstrapTests(unittest.TestCase):
+    def test_bootstrap_refuses_before_entering_the_driver_without_uv(self):
+        with tempfile.TemporaryDirectory() as bank:
+            root = Path(bank)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / "agent-bootstrap.sh"
+            shutil.copyfile(
+                Path(__file__).resolve().parents[1] / "scripts" / launcher.name,
+                launcher,
+            )
+            (scripts / "agent_bootstrap.py").write_text(
+                "from pathlib import Path\nPath('driver-entered').touch()\n"
+            )
+            result = subprocess.run(
+                ["/bin/sh", launcher], cwd=root,
+                env={**os.environ, "PATH": "/usr/bin:/bin"},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("uv python install", result.stderr)
+            self.assertFalse((root / "driver-entered").exists())
+            self.assertFalse((root / ".venv").exists())
+
     def test_foreign_venv_is_refused_before_use(self):
         with tempfile.TemporaryDirectory() as bank:
             root = Path(bank).resolve()

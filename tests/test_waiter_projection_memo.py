@@ -136,6 +136,39 @@ class WaiterProjectionMemoTests(unittest.TestCase):
     def test_partial_publication_never_retries_old_envelopes(self):
         self.controls("publication_failures")
 
+    def test_cursor_hook_runs_share_one_virtual_timeline_not_the_wall(self):
+        """A slow machine must not make the second hook run a different test.
+
+        The waiter charges the wall seconds since the conversation's last
+        journal row against its chain budget. This control's hook timeout is
+        ten seconds, so four wall seconds between two runs end the second one
+        with `{}` before it reads any mail. A hosted runner spends that much
+        between the runs, a fast box does not. Wall time is forced forward here,
+        deterministically, and the run must still present its new mail.
+        """
+        import time as real_time
+        import types
+        from unittest.mock import patch
+        from floati import cursor_wait
+
+        shifted = types.SimpleNamespace(**{name: getattr(real_time, name)
+            for name in dir(real_time) if not name.startswith("_")})
+        shifted.gmtime = lambda seconds=None: real_time.gmtime(
+            (real_time.time() if seconds is None else seconds) + 6.0)
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary:
+            fixture = probe.NativeFixture(Path(temporary) / "cursor-wall", "cursor")
+            first = fixture.send("first")
+            fixture.adapter()
+            fresh = fixture.send("new-mail")
+            with patch.object(cursor_wait, "time", shifted):
+                observed = fixture.adapter()
+            import json
+            text = json.loads(observed["stdout"]).get("followup_message", "")
+            self.assertIn("Exact native envelopes:\n", text, observed)
+            self.assertIn(fresh["id"], text, observed)
+            self.assertEqual([[first["id"]], [fresh["id"]]],
+                [row["item_ids"] for row in fixture.deliveries()], observed)
+
     def test_controller_admission_is_distinct_and_keeps_refusal_precedence(self):
         self.controls("controller_admission")
 

@@ -103,7 +103,7 @@ class KeyPrefix:
                 "members": {"nodes": "retained_immutable", "buckets": "derived_replaceable"}}}
 
     def __init__(self, root, kinds, *, relative, cache_name, format, revision=None, folds=None,
-                 read_only=False):
+                 read_only=False, create=True):
         self.read_only = read_only
         self.root, self.kinds = root, frozenset(kinds)
         storage = self.storage_declaration(relative=relative, cache_name=cache_name)
@@ -114,11 +114,12 @@ class KeyPrefix:
             raise send_prefix.CacheMiss()
         self._io = None
         self._anchors = None
-        with self._scope(create=not read_only):
+        create = create and not read_only
+        with self._scope(create=create):
             try:
                 self.secret = self._read_at("home", "seal.key", 32)
             except FileNotFoundError:
-                if read_only:
+                if not create:
                     raise send_prefix.CacheMiss()
                 self.secret = os.urandom(32)
                 self._atomic_at("home", "seal.key", self.secret)

@@ -7,12 +7,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
 from unittest import mock
 
+from floati.archive_retention import REMOVAL_LEDGER
 from floati.bus_epoch import roll_automatic_epoch, validate_epoch_receipt_archive, verify_epoch_archive
 from floati.cli import main
 from floati.epoch_carry import build_carry_plan
@@ -86,6 +88,64 @@ class ArchiveRetentionTests(unittest.TestCase):
             self.assertEqual((destination / relative).read_bytes(), payload)
         self.assert_live_mail()
 
+    def test_backup_refuses_changed_archive_bytes(self):
+        member = self.archive / "events.jsonl"
+        damaged = member.read_bytes().replace(b"fixture one", b"fixture 1st")
+        self.assertNotEqual(damaged, self.expected["events.jsonl"])
+        member.write_bytes(damaged)
+        destination = self.base / "unverified-backup"
+
+        code, output, _diagnostic = self.backup(destination)
+
+        self.assertEqual(code, 33, output)
+        self.assertEqual(json.loads(output)["evidence"]["code"], "epoch_receipt_archive_invalid")
+        self.assertFalse(destination.exists())
+
+    def test_backup_respects_destination_boundary_during_publication(self):
+        for scenario in ("existing", "redirected"):
+            with self.subTest(scenario=scenario):
+                parent = self.base / scenario
+                parent.mkdir()
+                destination = parent / "backup"
+                moved = parent.with_name(parent.name + "-moved")
+                mkdir = os.mkdir
+                path_mkdir = Path.mkdir
+                raced = False
+
+                def mkdir_and_race(path, *args, **kwargs):
+                    nonlocal raced
+                    result = mkdir(path, *args, **kwargs)
+                    if Path(path).name == "backup.partial" and not raced:
+                        raced = True
+                        if scenario == "existing":
+                            destination.mkdir()
+                        else:
+                            parent.rename(moved)
+                            parent.symlink_to(self.root.path, target_is_directory=True)
+                    return result
+
+                with mock.patch("os.mkdir", side_effect=mkdir_and_race), mock.patch.object(
+                    Path, "mkdir", autospec=True,
+                    side_effect=lambda path, *args, **kwargs: (
+                        mkdir_and_race(path, *args) if path == destination.with_suffix(".partial") and not kwargs
+                        else path_mkdir(path, *args, **kwargs)
+                    ),
+                ):
+                    try:
+                        code, output, _diagnostic = self.backup(destination)
+                    except OSError as exc:
+                        self.fail(f"backup emitted an untyped publication failure: {exc}")
+
+                self.assertTrue(raced)
+                self.assertEqual(code, 20, output)
+                self.assertEqual(json.loads(output)["evidence"]["code"], "archive_backup_refused")
+                if scenario == "existing":
+                    self.assertEqual(list(destination.iterdir()), [])
+                else:
+                    self.assertFalse((self.root.path / "backup").exists())
+                self.assertFalse(((moved if scenario == "redirected" else parent) / "backup.partial").exists())
+                self.assertFalse((self.root.path / "backup.partial").exists())
+
     def test_relocated_root_retains_receipt_bound_archives_without_rewriting_history(self):
         from floati.archive_retention import _owned_archive
 
@@ -137,7 +197,7 @@ class ArchiveRetentionTests(unittest.TestCase):
             _owned_archive(moved, self.receipt)
         self.assertEqual(refused.exception.code, "epoch_archive_retention_invalid")
 
-    def test_expiry_removes_payload_only_after_live_mail_remains_independent(self):
+    def expire(self):
         rolled_at = datetime.fromisoformat(self.receipt["timestamp"].replace("Z", "+00:00"))
         future = rolled_at + timedelta(days=30, seconds=1)
         class FutureClock(datetime):
@@ -146,6 +206,31 @@ class ArchiveRetentionTests(unittest.TestCase):
                 return cls.fromisoformat(future.isoformat()).astimezone(tz)
         with mock.patch("floati.epoch_rotation.datetime", FutureClock):
             maintenance(self.root, actor="sender", trigger="send")
+
+    def test_expiry_reconciles_receipt_after_interrupted_unlink(self):
+        unlink = os.unlink
+
+        def interrupted(path, *args, **kwargs):
+            if path == self.archive:
+                raise PermissionError("fixture interruption")
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch("floati.archive_retention.os.unlink", side_effect=interrupted):
+            with self.assertRaises((OSError, IntegrityFailure)):
+                self.expire()
+        ledger = self.root.path / REMOVAL_LEDGER
+        testimony = ledger.read_bytes()
+        self.assertEqual(len(decode_frames(testimony)), 1)
+        self.assertTrue(self.archive.is_file())
+
+        self.expire()
+
+        self.assertFalse(self.archive.exists(), "receipt stranded a still-retained payload")
+        self.assertEqual(ledger.read_bytes(), testimony)
+        self.assert_live_mail()
+
+    def test_expiry_removes_payload_only_after_live_mail_remains_independent(self):
+        self.expire()
         self.assert_live_mail()
         self.assertFalse(self.archive.exists(),
             "native maintenance retained the default-expired epoch payload after 30 days")

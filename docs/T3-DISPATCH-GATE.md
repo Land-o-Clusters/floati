@@ -35,9 +35,9 @@ the gate list so they can still identify gated targets when Floati is unavailabl
 To remove this opt-in, remove the matching Floati entries under `PreToolUse`,
 `PostToolUse` and `PostToolUseFailure` in the named settings file. To change
 the gate list, remove the Floati `PreToolUse` entry and preview the new list.
-Preview and confirm again with the same paths and gate list to add the
-post-call hooks to an existing Floati pre-call installation. Use a Floati
-runtime that supports child links for each hook sharing the dispatch ledger.
+To upgrade to extended parent-ID receipts, remove the previous Floati
+`PreToolUse` entry and preview and confirm with the current runtime.
+Use a Floati runtime that supports child links for each hook sharing the dispatch ledger.
 
 From the Floati source or installed tree, run this command at a controlling
 terminal outside a seat workspace and type the one-time code it shows:
@@ -80,6 +80,46 @@ empty.
 
 A child link records the IDs T3 returned at dispatch time. Child run
 completion is a separate event.
+
+Parent ID format has no effect on the dispatch decision. For a parent
+outside the legacy format, including percent-encoded delegated thread IDs,
+the original pre-call record has a null parent field. Its dispatch key
+uses the full incoming parent and call ID. The post hook records the exact
+parent, byte digest, call ID, key and child observation in the additive
+`receipts/t3-dispatch-extended-child-links.jsonl` journal. The original
+dispatch journal remains readable by older runtimes.
+
+Extended parent IDs support up to 1,024 UTF-8 bytes. An ID outside that
+bound or without a lossless UTF-8 representation leaves a typed
+`parent-id-too-long` or `parent-id-not-utf8` observation, with a digest
+and no parent or child IDs. The work-link commands resolve either kind
+of linked observation through the same exact dispatch key.
+
+## Link a dispatch to gated work
+
+After the child link is recorded and before the item is claimed, the local
+coordinator binds the exact child and existing open work item. A dispatch,
+child thread and work item each belong to at most one binding in the fleet.
+After the normal work claim and completion, the local gate operator can
+record their verdict for a repository and full commit named in that
+item's completion. The verdict is an operator attestation. These commands
+do not run checks or grant authority.
+
+```sh
+python3 -m floati.t3_gate work-bind --root FLEET --dispatch-key KEY \
+  --child-thread-id CHILD --work-item-id WORK
+python3 -m floati.t3_gate work-gate --root FLEET --dispatch-key KEY \
+  --verdict pass --repository OWNER/REPO --commit DELIVERED_SHA
+python3 -m floati.t3_gate work-link --root FLEET --dispatch-key KEY
+```
+
+Both writes can be retried with identical arguments. The query returns
+`link: null` and a code when the binding, claim, completion or verdict
+is absent. A completed link carries the child-link, work item, claim and
+completion IDs and the gate verdict. The separate
+`receipts/t3-dispatch-work-links.jsonl` journal carries the new
+`t3_dispatch_work_link` records. Earlier readers continue to use the
+dispatch and work ledgers at their existing coordinates.
 
 ## Holds on new dispatches
 
@@ -162,7 +202,10 @@ the target and dispatches it through T3.
 
 The target list identifies which rows to show. A local integration must
 also provide fresh inventory and independently verify continuity of each
-instance's registration and provider account. The Python entry point
-`floati.t3_gate.main` accepts that trusted inventory reader. Until a live
+instance's registration and provider account. The trusted inventory reader
+accepted by `floati.t3_gate.main` must supply the opaque Puddle account
+reference and the start of its current registration/account continuity.
+The quota row must match that account and the exact instance. Missing
+account evidence returns `t3_instance_account_unbound`. Until a live
 reader is wired in, the standalone command returns UNKNOWN for every
 target, including when the export contains a matching instance reference.

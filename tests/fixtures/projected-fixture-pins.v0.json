@@ -1,11 +1,23 @@
 {
   "fixtures": {
+    "tests/fixtures/bus-scale-census/attended-pairing-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "77be295ab0b71688682e9ba7915d78068240b633e90112113cd576ec8f0662a1",
+      "source_sha256": "f0754d52e0786d434c16c61edac9fcb04ca5be8b9956bf45604c6fa750afe60a"
+    },
     "tests/fixtures/bus-scale-census/native-command-amendment-0aeb5d0a.json": {
       "adapters": [
         "machine_literal_escape"
       ],
       "projected_sha256": "d8daf742cdd7ef76f5e916d9efbbb809cec4f07b7a62e3a256c2c6a4cbb909b6",
       "source_sha256": "1d564e1d88343cd278a709e56a90063b59615ec9bedae81c29b645872bb21140"
+    },
+    "tests/fixtures/bus-scale-census/native-command-amendment-422e614b.json": {
+      "adapters": [],
+      "projected_sha256": "0e99b3cc1e47c53f2e9f220cea39f8ba5c8e8e440a0b03436c1c0bcf3c8a4c06",
+      "source_sha256": "0e99b3cc1e47c53f2e9f220cea39f8ba5c8e8e440a0b03436c1c0bcf3c8a4c06"
     },
     "tests/fixtures/bus-scale-census/native-command-amendment-4aa55427.json": {
       "adapters": [
@@ -27,6 +39,13 @@
       ],
       "projected_sha256": "9d12e4614b30cec7d54da5a1e0f844a3f03413578892402f106875957d77b576",
       "source_sha256": "f97fca08deced2ecd016a7b849e4367e5118fdd5a3be6268ad99b36f68fcfc7a"
+    },
+    "tests/fixtures/bus-scale-census/native-command-amendment-993dc54d.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "46bd3ebceaccd067b5e1725043fda8fbe857a10c8bb6b1d050ebc8d1aedc0ebc",
+      "source_sha256": "4bfd72ffd72ecb16a6592e760926d10de3ff5f6846f4a519bcbe3d09f31b3324"
     },
     "tests/fixtures/bus-scale-census/native-command-amendment-d6263c86.json": {
       "adapters": [

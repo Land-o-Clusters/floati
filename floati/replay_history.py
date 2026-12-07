@@ -21,15 +21,21 @@ def read_epoch_member(root, archive, relative, kinds):
     return _decode_path_records(root.tenant_home / relative, root.tenant_id, kinds, raw)
 
 
-def event_epochs(root):
-    """Return oldest-to-newest events and any receipt-backed retention gap."""
+def event_epochs(root, *, question_id=None, message_ids=()):
+    """Return replay events oldest first and any receipt-backed retention gap."""
     from .archive_retention import REMOVAL_KIND, REMOVAL_LEDGER
+    from .inbox_prefix import replay_frames
 
     relative = "events.jsonl"
-    live = read_epoch_member(root, None, relative, EVENT_KINDS)
+    selected = replay_frames(root, question_id=question_id, message_ids=message_ids)
+    if selected is None:
+        live = read_epoch_member(root, None, relative, EVENT_KINDS)
+        first = live[0] if live else None
+    else:
+        first, live = selected
     archives = []
     gap = None
-    if live and live[0]["kind"] == "bus_epoch_roll_receipt":
+    if first and first["kind"] == "bus_epoch_roll_receipt":
         def removed(receipt):
             nonlocal gap
             removals = read_epoch_member(root, None, REMOVAL_LEDGER, {REMOVAL_KIND})
@@ -43,7 +49,8 @@ def event_epochs(root):
 
         for _receipt, archive in iter_roll_lineage(
                 root, max_records=MAX_LEDGER_RECORDS, max_bytes=MAX_LEDGER_BYTES,
-                report_absent=removed):
+                report_absent=removed,
+                certified_live_receipt=first if selected is not None else None):
             if archive is not None:
                 archives.append(archive)
 
@@ -52,7 +59,8 @@ def event_epochs(root):
             events = read_epoch_member(root, archive, relative, EVENT_KINDS)
             validate_event_records(events)
             yield archive, events
-        validate_event_records(live)
+        if selected is None:
+            validate_event_records(live)
         yield None, live
 
     return snapshots(), gap

@@ -33,19 +33,28 @@
       ]
     },
     "root": {
-      "type": "string",
+      "type": ["string", "null"],
       "minLength": 1,
       "maxLength": 4096
     },
     "source": {
-      "type": "string",
+      "type": ["string", "null"],
       "minLength": 1,
       "maxLength": 4096
     },
     "ref": {
-      "type": "string",
+      "type": ["string", "null"],
       "minLength": 1,
       "maxLength": 1024
+    },
+    "installed_distribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "entry_point"],
+      "properties": {
+        "version": {"type": ["string", "null"], "minLength": 1},
+        "entry_point": {"type": ["string", "null"], "minLength": 1}
+      }
     },
     "unrecognized_kinds": {
       "type": "array",
@@ -83,6 +92,19 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {"required": ["installed_distribution"]},
+      "then": {"properties": {"source": {"type": "null"}, "ref": {"type": "null"}}},
+      "else": {
+        "properties": {
+          "root": {"type": "string"},
+          "source": {"type": "string"},
+          "ref": {"type": "string"}
+        }
+      }
+    }
+  ],
   "$defs": {
     "codex_wait_window": {
       "type": "object",

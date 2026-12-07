@@ -1,8 +1,11 @@
 """Real parent-ledger / real-child shared protocol tests, not run_exact success."""
+import builtins
 from copy import deepcopy
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import inspect
+import io
 import json
 import multiprocessing
 import os
@@ -168,7 +171,8 @@ class _NativeThreadProtocolFixture(AdhocFixture):
 
     @contextmanager
     def launch_sender(self):
-        authenticated = self._testMethodName == "test_confluence_attributes_only_authenticated_native_launches"
+        authenticated = (self._testMethodName == "test_confluence_attributes_only_authenticated_native_launches"
+                         or self._testMethodName.startswith("test_confluence_activity_"))
         if not authenticated and self._testMethodName != "test_confluence_marks_a_launch_without_sender_testimony_incomplete":
             yield
             return
@@ -570,6 +574,289 @@ class NativeThreadProtocolTests(_NativeThreadProtocolFixture, unittest.TestCase)
 class SynchronousNativeThreadProtocolTests(_NativeThreadProtocolFixture, unittest.TestCase):
     """Private-root synchronous protocol cases without real timing budgets."""
 
+    def activity_fixture(self):
+        from floati.confluence import ConfluenceGrantLedger
+
+        self.activity_grants = ConfluenceGrantLedger(self.root)
+        self.activity_grants.grant("puddle", "activity-fixture")
+        self.activity_output = self.base / "receipts-read.json"
+        self.activity_sidecar = self.base / "codex-activity.json"
+        opened = self.controller().accept(self.event(), now=self.now)
+        slot = self.root.path / "provider-state" / self.profile_record["id"]
+        timestamp = self.now.isoformat(timespec="seconds")
+        day = slot / "sessions" / self.now.strftime("%Y/%m/%d")
+        day.mkdir(parents=True)
+        rollout = day / f"rollout-{timestamp[:19].replace(':', '-')}-{self.coordinate['session_id']}.jsonl"
+        return opened["opened_record_id"], slot, rollout
+
+    def activity_export(self, status, *, version=2):
+        from floati.cli import main
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(["confluence", "bundle", "--root", str(self.root.path), "--consumer",
+                         "puddle", "--out", str(self.activity_output), "--schema-version", str(version)])
+        self.assertEqual(0, code, output.getvalue())
+        self.assertEqual(status != "disabled", self.activity_sidecar.is_file(),
+                         "only an opted-in export publishes an activity sidecar")
+        self.assertNotIn("codex_activity", json.loads(self.activity_output.read_bytes()))
+        summary = json.loads(output.getvalue())["evidence"]["codex_activity"]
+        self.assertEqual({"opt_in", "status", "generation"}, set(summary))
+        if status != "disabled":
+            projection = json.loads(self.activity_sidecar.read_bytes())
+            self.assertEqual(summary, {key: projection[key] for key in summary})
+        self.assertEqual(status, summary["status"])
+        self.assertEqual(status != "disabled", summary["opt_in"])
+        return summary
+
+    def enable_activity(self):
+        self.activity_grants.grant("puddle-codex-activity", "include-codex-activity")
+
+    def activity_rollout(self, rollout, extra_events=()):
+        session = self.coordinate["session_id"]
+        stamp = self.now.isoformat()
+        usage = {"input_tokens": 12, "cached_input_tokens": 3, "output_tokens": 5,
+                 "reasoning_output_tokens": 2, "total_tokens": 17}
+        token = {"type": "token_count", "info": {
+            "last_token_usage": {**usage, "conversation": "PRIVATE_TOKEN_TEXT"},
+            "total_token_usage": usage,
+        }}
+        payloads = [
+            ("session_meta", {"id": session, "cwd": "/PRIVATE_SLOT_PATH", "instructions": "PRIVATE_META"}),
+            ("response_item", {"type": "message", "content": "PRIVATE_CONVERSATION"}),
+            ("event_msg", {"type": "task_started", "turn_id": session, "message": "PRIVATE_PROMPT"}),
+            ("event_msg", token),
+            ("event_msg", token),
+            ("event_msg", {"type": "compact_completed", "summary": "PRIVATE_COMPACTION"}),
+            ("event_msg", {"type": "task_complete", "succeeded": True, "last_agent_message": "PRIVATE_REPLY"}),
+        ]
+        payloads.extend(("event_msg", event) for event in extra_events)
+        rollout.write_bytes(b"".join(fixture_frame({"type": kind, "timestamp": stamp, "payload": payload})
+                                     for kind, payload in payloads))
+        return stamp, usage
+
+    def assert_puddle_activity_projection(self, projection):
+        reader = "Puddle Sources/PuddleCore/FloatiCodexActivityReader.swift"
+        self.assertSetEqual(set(projection), {
+            "schema_version", "kind", "opt_in", "status", "generation", "complete", "observed_at",
+            "valid_until", "bundle_sha256", "launches_sha256", "records",
+        }, reader)
+        self.assertIs(type(projection["schema_version"]), int, reader)
+        self.assertEqual((0, "codex_headless_activity_projection"),
+                         (projection["schema_version"], projection["kind"]), reader)
+        child_absences = {"pending", "missing", "stale", "invalid"}
+        self.assertIn(projection["status"], child_absences | {"ready", "over_budget"}, reader)
+        self.assertIs(projection["opt_in"], True, reader)
+        self.assertIs(projection["complete"], projection["status"] == "ready", reader)
+        if projection["status"] == "over_budget":
+            self.assertEqual([], projection["records"], reader)
+
+        event_fields = {
+            "task_started": ({"turn_id"}, set()),
+            "retry_attempt": (set(), {"turn_id"}),
+            "skill_invoked": (set(), set()),
+            "compact_started": (set(), set()),
+            "compact_completed": (set(), set()),
+            "compact_boundary": (set(), set()),
+            "task_complete": (set(), {"succeeded"}),
+            "token_count": ({"last_token_usage"}, {"total_token_usage"}),
+        }
+        counters = {"input_tokens", "cached_input_tokens", "output_tokens",
+                    "reasoning_output_tokens", "total_tokens"}
+        for child in projection["records"]:
+            self.assertSetEqual(set(child), {"launch_id", "session_id", "status", "started_at", "events"}, reader)
+            self.assertIn(child["status"], child_absences | {"ready"}, reader)
+            if child["status"] != "ready":
+                self.assertFalse(projection["complete"], reader)
+                self.assertIsNone(child["started_at"], reader)
+                self.assertEqual([], child["events"], reader)
+            for event in child["events"]:
+                self.assertIn(event["kind"], event_fields, reader)
+                required, optional = event_fields[event["kind"]]
+                self.assertSetEqual(set(event) - optional, {"kind", "timestamp"} | required, reader)
+                for field in ("last_token_usage", "total_token_usage"):
+                    if field in event:
+                        self.assertSetEqual(set(event[field]), counters, reader)
+
+    def test_confluence_activity_matches_puddle_codex_activity_reader(self):
+        _, _, rollout = self.activity_fixture()
+        self.enable_activity()
+        for status in ("pending", "ready"):
+            with self.subTest(status=status):
+                if status == "ready":
+                    self.activity_rollout(rollout, [
+                        {"type": "retry_attempt"},
+                        {"type": "retry_attempt", "turn_id": self.coordinate["session_id"]},
+                        {"type": "skill_invoked"}, {"type": "compact_started"},
+                        {"type": "compact_boundary"}, {"type": "task_complete"},
+                    ])
+                self.activity_export(status)
+                projection = json.loads(self.activity_sidecar.read_bytes())
+                self.assert_puddle_activity_projection(projection)
+                child, = projection["records"]
+                if status == "ready":
+                    self.assertSetEqual({event["kind"] for event in child["events"]}, {
+                        "task_started", "retry_attempt", "skill_invoked", "compact_started",
+                        "compact_completed", "compact_boundary", "task_complete", "token_count",
+                    }, "Puddle Sources/PuddleCore/FloatiCodexActivityReader.swift")
+
+    def test_confluence_activity_pin_detects_projection_drift(self):
+        _, _, rollout = self.activity_fixture()
+        self.enable_activity()
+        self.activity_rollout(rollout)
+        self.activity_export("ready")
+        projection = json.loads(self.activity_sidecar.read_bytes())
+        self.assert_puddle_activity_projection(projection)
+        child = ("records", 0)
+        token = (*child, "events", 1)
+        for path, field, value in (
+            ((), "extra_header", True),
+            ((), "schema_version", 1),
+            ((), "kind", "future_projection"),
+            ((), "status", "future_projection_status"),
+            (child, "extra_child", True),
+            (child, "status", "future_child_status"),
+            (token, "extra_event", True),
+            (token, "kind", "future_event"),
+            ((*token, "last_token_usage"), "extra_last_counter", 1),
+            ((*token, "total_token_usage"), "extra_total_counter", 1),
+        ):
+            with self.subTest(path=path, field=field, value=value):
+                changed = deepcopy(projection)
+                target = changed
+                for component in path:
+                    target = target[component]
+                target[field] = value
+                with self.assertRaisesRegex(AssertionError, r"FloatiCodexActivityReader\.swift"):
+                    self.assert_puddle_activity_projection(changed)
+
+    def test_confluence_activity_projects_only_measured_fields_and_binds_generation(self):
+        from floati.confluence import ConfluenceGrantLedger, materialize_bundle
+        from tests.schema_validation import validate_json_schema
+
+        launch, slot, rollout = self.activity_fixture()
+        stamp, usage = self.activity_rollout(rollout)
+        self.enable_activity()
+        for name in ("auth.json", "config.toml", "other.jsonl"):
+            for parent in (slot, rollout.parent):
+                (parent / name).write_text("PRIVATE_OTHER")
+        def observe_open(opener):
+            def checked(path, *args, **kwargs):
+                if not isinstance(path, int):
+                    self.assertNotIn(Path(path).name, {"auth.json", "config.toml", "other.jsonl"})
+                    if Path(path).name == rollout.name:
+                        self.assertIsNotNone(kwargs.get("dir_fd"))
+                return opener(path, *args, **kwargs)
+            return checked
+
+        with mock.patch.object(os, "open", observe_open(os.open)),\
+                mock.patch.object(io, "open", observe_open(io.open)),\
+                mock.patch.object(builtins, "open", observe_open(builtins.open)):
+            summary = self.activity_export("ready")
+        data = self.activity_sidecar.read_bytes()
+        self.assertNotIn(b"PRIVATE_", data)
+        self.assertNotIn(b"provider-state", data)
+        projection = json.loads(data)
+        schemas = Path(__file__).resolve().parents[1] / "schemas"
+        validate_json_schema(projection, schemas / "v0/codex-headless-activity-projection.schema.json")
+        self.assertEqual(0, projection["schema_version"])
+        self.assertTrue(projection["complete"])
+        self.assertTrue(projection["opt_in"])
+        self.assertEqual(summary["generation"], projection["generation"])
+        self.assertEqual(sha256(self.activity_output.read_bytes()).hexdigest(), projection["bundle_sha256"])
+        self.assertEqual(sha256((self.base / "codex-launches.json").read_bytes()).hexdigest(),
+                         projection["launches_sha256"])
+        self.assertEqual(0o600, self.activity_sidecar.stat().st_mode & 0o777)
+        self.assertEqual([{
+            "launch_id": launch, "session_id": self.coordinate["session_id"], "status": "ready",
+            "started_at": stamp,
+            "events": [
+                {"kind": "task_started", "timestamp": stamp, "turn_id": self.coordinate["session_id"]},
+                {"kind": "token_count", "timestamp": stamp, "last_token_usage": usage,
+                 "total_token_usage": usage},
+                {"kind": "compact_completed", "timestamp": stamp},
+                {"kind": "task_complete", "timestamp": stamp, "succeeded": True},
+            ],
+        }], projection["records"])
+        next_summary = self.activity_export("ready", version=3)
+        self.assertNotEqual(summary["generation"], next_summary["generation"])
+
+        # Use real receipts from a separate empty fleet for the whole-bundle
+        # schema controls. The existing bundle schemas omit v2 borrowed work.
+        empty_root = FloatiRoot.open_direct_home(self.base / "empty-fleet", create=True)
+        grants = ConfluenceGrantLedger(empty_root)
+        grants.grant("puddle", "empty-receipts")
+        grants.grant("puddle-codex-activity", "empty-activity")
+        for version, schema in ((2, "v0/receipts-read-bundle-v2.schema.json"),
+                                (3, "v3/receipts-read-bundle.schema.json")):
+            with self.subTest(version=version):
+                output = materialize_bundle(empty_root, consumer="puddle",
+                    out=self.base / "empty" / "receipts-read.json", version=version)
+                doc = json.loads(output.read_bytes())
+                validate_json_schema(doc, schemas / schema)
+
+    def test_confluence_activity_is_default_off_and_revocation_retires_sidecar(self):
+        from floati.quiet_window import NativeHost
+
+        _, _, rollout = self.activity_fixture()
+        self.activity_rollout(rollout)
+        with mock.patch.object(NativeHost, "wall", return_value=self.now.timestamp()):
+            self.activity_export("disabled")
+            primary = self.activity_output.read_bytes()
+            self.enable_activity()
+            self.activity_export("ready")
+            self.assertEqual(primary, self.activity_output.read_bytes())
+            self.activity_grants.revoke("puddle-codex-activity", "exclude-codex-activity")
+            self.activity_export("disabled")
+            self.assertEqual(primary, self.activity_output.read_bytes())
+        self.assertFalse(self.activity_sidecar.exists())
+        self.assertTrue((self.base / "codex-launches.json").is_file())
+
+    def test_confluence_activity_refuses_over_budget_without_truncating(self):
+        _, _, rollout = self.activity_fixture()
+        self.activity_rollout(rollout)
+        self.enable_activity()
+        self.activity_export("ready")
+        for bound, ceiling in (("MAX_CHILDREN", 0), ("MAX_INPUT_BYTES", 1), ("MAX_EVENTS", 1)):
+            with self.subTest(bound=bound), mock.patch(f"floati.confluence_codex_activity.{bound}", ceiling):
+                self.activity_export("over_budget")
+                projection = json.loads(self.activity_sidecar.read_bytes())
+                self.assertFalse(projection["complete"])
+                self.assertEqual([], projection["records"])
+
+    def test_confluence_activity_types_absence_and_rejects_unsafe_rollouts(self):
+        _, slot, rollout = self.activity_fixture()
+        self.enable_activity()
+        self.activity_export("pending")
+        with mock.patch("floati.confluence_codex_activity.PENDING_AGE", timedelta(0)):
+            self.activity_export("missing")
+        with mock.patch("floati.confluence_codex_activity.MAX_AGE", timedelta(0)):
+            self.activity_export("stale")
+        outside = self.base / "outside.jsonl"
+        self.activity_rollout(outside)
+        for link in (os.symlink, os.link):
+            with self.subTest(link=link.__name__):
+                link(outside, rollout)
+                self.activity_export("invalid")
+                record, = json.loads(self.activity_sidecar.read_bytes())["records"]
+                self.assertIsNone(record["started_at"])
+                self.assertEqual([], record["events"])
+                rollout.unlink()
+        self.activity_rollout(rollout)
+        real_open = os.open
+
+        def replace_at_open(path, *args, **kwargs):
+            if path == rollout.name:
+                os.replace(outside, rollout)
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(os, "open", replace_at_open):
+            self.activity_export("invalid")
+        sessions = slot / "sessions"
+        sessions.rename(self.base / "escaped-sessions")
+        sessions.symlink_to(self.base / "escaped-sessions")
+        self.activity_export("invalid")
+
     def test_confluence_attributes_only_authenticated_native_launches(self):
         from floati.confluence import ConfluenceGrantLedger, materialize_bundle
         from floati.framing import encode_frame
@@ -588,17 +875,18 @@ class SynchronousNativeThreadProtocolTests(_NativeThreadProtocolFixture, unittes
         sidecar = output.with_name("codex-launches.json")
         self.assertTrue(sidecar.is_file(), "Confluence must publish native launch testimony")
         projection = json.loads(sidecar.read_text())
-        schema = Path(__file__).resolve().parents[1] / "schemas/v0/codex-headless-launch-projection.schema.json"
-        validate_json_schema(projection, schema)
         record, = projection["records"]
         launcher, = [row for row in self.events.event_records()
                      if row["kind"] == "native_dispatch_launcher_record"]
         self.refuses("native_dispatch_launcher_controller_only", lambda: _append_frame(
             self.root.tenant_home / "events.jsonl", encode_frame(launcher)))
+        reader = "Puddle Sources/PuddleCore/HeadlessAttributionMatcher.swift"
+        for value in (projection, record):
+            self.assertIs(type(value["schema_version"]), int, reader)
         self.assertEqual({
             "schema_version": 0, "kind": "codex_headless_launch_projection",
             "complete": True, "records": [record],
-        }, projection)
+        }, projection, reader)
         self.assertEqual({
             "schema_version": 0, "kind": "codex_headless_launch",
             "id": ack["opened_record_id"],
@@ -611,7 +899,9 @@ class SynchronousNativeThreadProtocolTests(_NativeThreadProtocolFixture, unittes
             "cwd": self.profile_record["workspace"],
             "launch_requested_at": self.admitted["timestamp"],
             "launch_observed_at": self.admitted["timestamp"],
-        }, record)
+        }, record, reader)
+        schema = Path(__file__).resolve().parents[1] / "schemas/v0/codex-headless-launch-projection.schema.json"
+        validate_json_schema(projection, schema)
 
     def test_confluence_directory_export_preserves_private_matching_files(self):
         from floati.confluence import ConfluenceGrantLedger, materialize_bundle

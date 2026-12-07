@@ -6,6 +6,7 @@ import os
 import re
 import runpy
 import shlex
+import stat
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,8 @@ from pathlib import Path
 
 if Path(sys.prefix) != Path(sys.argv[1]):
     raise SystemExit("Python is not running in the worktree's own venv")
+if Path(sys._base_executable).resolve(strict=True) != Path(sys.argv[3]):
+    raise SystemExit("The worktree venv uses a different base interpreter")
 for line in Path(sys.argv[2]).read_text().splitlines():
     if line and not line.startswith("#"):
         name, expected = line.split("==")
@@ -73,18 +76,35 @@ def disk_space(root):
 
 
 def owned_venv(root):
+    """Recognize this checkout's completed bootstrap without running its Python."""
     directory = root / ".venv"
-    if not directory.exists() and not directory.is_symlink():
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
         return None
+
+    def owned_file(path):
+        info = path.lstat()
+        return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o022)
+
     marker = directory / ".agent-bootstrap"
-    if (directory.is_symlink() or not marker.is_file() or marker.is_symlink()
-            or marker.read_text() != str(root) + "\n"):
-        raise ValueError(f"Move {directory} aside before bootstrapping this worktree")
-    return directory
+    config = directory / "pyvenv.cfg"
+    try:
+        if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o077
+                and owned_file(marker) and owned_file(config)
+                and marker.read_text() == str(root) + "\n"
+                and "include-system-site-packages = false" in config.read_text().splitlines()):
+            return directory
+    except (OSError, UnicodeError):
+        pass
+    raise ValueError(f"Move {directory} aside before bootstrapping this worktree")
 
 
 def check_venv(directory):
-    probe(directory / "bin/python", "-I", "-B", "-c", LOCK_CHECK, directory, LOCK)
+    probe(directory / "bin/python", "-I", "-B", "-c", LOCK_CHECK, directory, LOCK,
+          Path(sys.executable).resolve(strict=True))
 
 
 def bootstrap():
@@ -217,9 +237,9 @@ def gateway_check(floor):
               "import sys; sys.path.insert(0, sys.argv[1]); import PIL, jsonschema",
               profile["tools"]["python_import_root"])
     except ValueError as error:
-        command = shlex.quote(str(profile["interpreter"]))
         raise ValueError(
-            f"{error}\nOwner fix for the registered import root: {command} -m pip install --user -r {LOCK}"
+            f"{error}\nOwner fix: review the registered interpreter and import root in "
+            f"{gateway['PROFILE_REGISTRY']}. The worktree lock serves the separate tooling venv."
         ) from error
     return "registry pins, worktree binding and test imports verified"
 

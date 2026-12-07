@@ -1,0 +1,137 @@
+{
+  "commands": [
+    {
+      "arguments": [
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "root",
+          "nargs": null,
+          "option_strings": [
+            "--root"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "consumer",
+          "nargs": null,
+          "option_strings": [
+            "--consumer"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "session",
+          "nargs": null,
+          "option_strings": [
+            "--session"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": "NODE",
+          "mutually_exclusive_group": null,
+          "name": "manager",
+          "nargs": null,
+          "option_strings": [
+            "--manager"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "integer",
+          "metavar": "N",
+          "mutually_exclusive_group": null,
+          "name": "authority_epoch",
+          "nargs": null,
+          "option_strings": [
+            "--authority-epoch"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "integer"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": "ID",
+          "mutually_exclusive_group": null,
+          "name": "adoption_id",
+          "nargs": null,
+          "option_strings": [
+            "--adoption-id"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "artifact_schema_version": null,
+      "example_argv": [
+        "confluence",
+        "release",
+        "--root",
+        "\u002fprivate/tmp/floati-contract",
+        "--consumer",
+        "value",
+        "--session",
+        "value",
+        "--manager",
+        "value",
+        "--authority-epoch",
+        "1",
+        "--adoption-id",
+        "value"
+      ],
+      "executable": true,
+      "mcp_exposure": "never",
+      "mcp_omit": [],
+      "mcp_required": [],
+      "mutually_exclusive_groups": [],
+      "path": [
+        "confluence",
+        "release"
+      ],
+      "program": "floati confluence release",
+      "public": true
+    }
+  ],
+  "predecessors": {
+    "confluence release": "{\"arguments\":[{\"choices\":[],\"default\":null,\"item_type\":\"string\",\"metavar\":null,\"mutually_exclusive_group\":null,\"name\":\"root\",\"nargs\":null,\"option_strings\":[\"--root\"],\"positional\":false,\"repeat\":false,\"required\":true,\"type\":\"string\"},{\"choices\":[],\"default\":null,\"item_type\":\"string\",\"metavar\":null,\"mutually_exclusive_group\":null,\"name\":\"consumer\",\"nargs\":null,\"option_strings\":[\"--consumer\"],\"positional\":false,\"repeat\":false,\"required\":true,\"type\":\"string\"},{\"choices\":[],\"default\":null,\"item_type\":\"string\",\"metavar\":null,\"mutually_exclusive_group\":null,\"name\":\"session\",\"nargs\":null,\"option_strings\":[\"--session\"],\"positional\":false,\"repeat\":false,\"required\":true,\"type\":\"string\"},{\"choices\":[],\"default\":null,\"item_type\":\"string\",\"metavar\":\"NODE\",\"mutually_exclusive_group\":null,\"name\":\"manager\",\"nargs\":null,\"option_strings\":[\"--manager\"],\"positional\":false,\"repeat\":false,\"required\":true,\"type\":\"string\"},{\"choices\":[],\"default\":null,\"item_type\":\"integer\",\"metavar\":\"N\",\"mutually_exclusive_group\":null,\"name\":\"authority_epoch\",\"nargs\":null,\"option_strings\":[\"--authority-epoch\"],\"positional\":false,\"repeat\":false,\"required\":true,\"type\":\"integer\"}],\"artifact_schema_version\":null,\"example_argv\":[\"confluence\",\"release\",\"--root\",\"\u002fprivate/tmp/floati-contract\",\"--consumer\",\"value\",\"--session\",\"value\",\"--manager\",\"value\",\"--authority-epoch\",\"1\"],\"executable\":true,\"mcp_exposure\":\"never\",\"mcp_omit\":[],\"mcp_required\":[],\"mutually_exclusive_groups\":[],\"path\":[\"confluence\",\"release\"],\"program\":\"floati confluence release\",\"public\":true}"
+  },
+  "schema_version": 0,
+  "source_commit": "993dc54d5411ac45ec4198e306424631750ea7b9"
+}
