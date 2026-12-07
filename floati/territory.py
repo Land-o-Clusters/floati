@@ -46,9 +46,7 @@ def _now(value: Optional[datetime] = None) -> datetime:
     current = datetime.now(timezone.utc) if value is None else value
     if current.tzinfo is None or current.utcoffset() is None:
         raise _refuse("territory_time_invalid", "territory time must be timezone-aware")
-    # Record timestamps carry milliseconds; evaluate on the same grid.
-    current = current.astimezone(timezone.utc)
-    return current.replace(microsecond=current.microsecond // 1000 * 1000)
+    return current.astimezone(timezone.utc)
 
 
 # ---------------------------------------------------------------- canonical paths

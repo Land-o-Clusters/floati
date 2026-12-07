@@ -5,16 +5,15 @@ measurement named beside it. If a promise cannot be demonstrated, it does not
 belong here — and a promise you find here without its instrument is a defect
 worth reporting.
 
-## Nothing leaves this machine
+## Outbound paths and consent
 
 Floati sends no telemetry and phones no home. Measured (re-measured
-2026-09-02, source audit of `floati/`): sockets are local AF_UNIX pipes,
-including the Claude session inbox doorbell added on 2026-10-28
+2026-09-02, source audit of `floati/`): local AF_UNIX pipes include the Claude session inbox doorbell added on 2026-10-28
 ([transport and native receipt confirmation](../floati/claude_inbox.py)).
 That client sends only a fixed mail-free line, opens no listener and receives
 no credentials. Its session coordinates require existing waiter consent and
 the current unpaused seat claim; a native presentation receipt confirms mail.
-There are exactly four
+There are exactly five
 counted outbound paths:
 
 - the herdr adapter's loopback connection and the t3 adapter's loopback
@@ -30,10 +29,14 @@ counted outbound paths:
   explicit `intake adopt --source github` command. Its closed environment may
   receive non-empty ambient `GH_TOKEN` or `GITHUB_TOKEN`; stored `gh` login
   configuration is hidden. This path does not yet have its own consent receipt.
+- The cross-machine OpenSSH client requires attended opt-in and local transport
+  selection. The installed SSH entry points refuse with
+  `cross_key_store_unavailable` before reading or writing protocol bytes.
 
-Nothing in the product can listen: `tests/test_no_listener_fence.py` pins
-every `bind`/`listen` to the AF_UNIX sequencer, confines network imports to the
-one update module, and derives a census of network-tool subprocess argv. The
+`tests/test_no_listener_fence.py` pins the AF_UNIX sequencer and the LAN
+listener. The LAN bind requires a settled opt-in for the exact address and
+listening requires current endpoint registration. The same fence checks network
+imports and derives a census of network-tool subprocess argv. The
 herdr and t3 paths require explicit target-bound arm receipts; the update path
 requires channel-bound consent. *(Am.1, 2026-09-01: this page previously said
 "one exception"; the t3 adapter and update fetch were live and unlisted. Am.2,

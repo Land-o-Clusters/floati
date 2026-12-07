@@ -1,0 +1,359 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://landoclusters.com/floati/schemas/v2/cross-pair-active-record.schema.json",
+  "title": "Attended pair activation with local transport evidence (semantic body)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "enable_id",
+    "enable_generation",
+    "ceremony_id",
+    "opening_id",
+    "ceremony_token",
+    "pair_id",
+    "role",
+    "label",
+    "local_der_sha256",
+    "peer_der",
+    "peer_sha256",
+    "peer_descriptor",
+    "policy",
+    "allowlist",
+    "wake_list",
+    "transcript_receipt_digest",
+    "human_act",
+    "transport"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "kind": {
+      "const": "cross_pair_active"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^cross-pair-active-[0-9a-f]{32}$"
+    },
+    "enable_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "enable_generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "ceremony_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "opening_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "ceremony_token": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "pair_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "role": {
+      "enum": [
+        "S",
+        "T"
+      ]
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "local_der_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "peer_der": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{2})+$"
+    },
+    "peer_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "peer_descriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "enable_id",
+        "salt",
+        "label_hint",
+        "lan",
+        "ssh_launcher"
+      ],
+      "properties": {
+        "v": {
+          "const": 5
+        },
+        "enable_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "salt": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "label_hint": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "lan": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "maxItems": 16
+        },
+        "ssh_launcher": {
+          "type": "string",
+          "maxLength": 512
+        }
+      }
+    },
+    "policy": {
+      "const": 19
+    },
+    "allowlist": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "wake_list": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "transcript_receipt_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "human_act": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "channel",
+        "rendered_digest"
+      ],
+      "properties": {
+        "channel": {
+          "const": "controlling_terminal"
+        },
+        "rendered_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "transport": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "role": {
+            "const": "S"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "transport": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "address"
+                ],
+                "properties": {
+                  "name": {
+                    "const": "direct"
+                  },
+                  "address": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 261,
+                    "pattern": "^(?:\\[[^\\[\\]]+\\]|[^:\\[\\]]+):[0-9]{1,5}$"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "mode"
+                ],
+                "properties": {
+                  "name": {
+                    "const": "ssh"
+                  },
+                  "mode": {
+                    "const": "relay"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "transport": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "address"
+                ],
+                "properties": {
+                  "name": {
+                    "const": "direct"
+                  },
+                  "address": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 261,
+                    "pattern": "^(?:\\[[^\\[\\]]+\\]|[^:\\[\\]]+):[0-9]{1,5}$"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "user",
+                  "host",
+                  "port",
+                  "launcher",
+                  "mode"
+                ],
+                "properties": {
+                  "name": {
+                    "const": "ssh"
+                  },
+                  "user": {
+                    "type": "string",
+                    "pattern": "^[a-z_][a-z0-9_-]{0,31}$"
+                  },
+                  "host": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "launcher": {
+                    "type": "string",
+                    "pattern": "^/(?:[A-Za-z0-9._-]{1,64}/)*[A-Za-z0-9._-]{1,64}$",
+                    "maxLength": 255
+                  },
+                  "mode": {
+                    "const": "strict"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "user",
+                  "host",
+                  "port",
+                  "launcher",
+                  "mode",
+                  "alias"
+                ],
+                "properties": {
+                  "name": {
+                    "const": "ssh"
+                  },
+                  "user": {
+                    "type": "string",
+                    "pattern": "^[a-z_][a-z0-9_-]{0,31}$"
+                  },
+                  "host": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "launcher": {
+                    "type": "string",
+                    "pattern": "^/(?:[A-Za-z0-9._-]{1,64}/)*[A-Za-z0-9._-]{1,64}$",
+                    "maxLength": 255
+                  },
+                  "mode": {
+                    "const": "delegated"
+                  },
+                  "alias": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

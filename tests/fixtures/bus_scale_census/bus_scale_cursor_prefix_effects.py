@@ -238,7 +238,11 @@ def _checkpoint(cache, name, raw, rows, identity, binding, expected, *, folds=No
         "complete membership directory differs from native map")
     paths = {name + "/nodes/" + format(int(lookup, 2), "064x"): lookup for lookup in expected}
     buckets = {name + "/buckets/" + index: page for index, page in pages.items()}
-    require(set(cache) == {name + "/checkpoint.json", name + "/seal.key", name + "/directory.bin"} | set(paths) | set(buckets),
+    is_mail_cursor = binding["relative"].startswith(("receipts/deliveries/", "receipts/acks/"))
+    health = _events.health_projection_files(name, rows, payload, key) if is_mail_cursor else {}
+    require(all(cache.get(path) == expected for path, expected in health.items()),
+        "Doctor mail projection differs from native history")
+    require(set(cache) == {name + "/checkpoint.json", name + "/seal.key", name + "/directory.bin"} | set(paths) | set(buckets) | set(health),
         "complete native map namespace population differs")
     require(all(cache[path] == page for path, page in buckets.items()), "complete membership bucket differs from native map")
     for path in buckets:
@@ -602,6 +606,7 @@ def verify_delivery_prefix_effect(home, before, after, delta, prefix_input, *, n
     expected_cache[name + "/directory.bin"] = directory
     expected_cache.update({name + "/buckets/" + index: value for index, value in pages.items()})
     expected_cache[name + "/checkpoint.json"] = new_cache[name + "/checkpoint.json"]
+    expected_cache.update(_events.health_projection_files(name, new_rows, new_payload, new_cache[name + "/seal.key"]))
     if cold:
         expected_cache[name + "/seal.key"] = new_cache[name + "/seal.key"]
     require(expected_cache == new_cache, "delivery cache differs from exact native insertion delta")
@@ -727,6 +732,7 @@ def verify_cursor_prefix_effect(home, before, after, delta, prefix_input, *, nod
     expected_cache[name + "/directory.bin"] = directory
     expected_cache.update({name + "/buckets/" + index: value for index, value in pages.items()})
     expected_cache[name + "/checkpoint.json"] = new_cache[name + "/checkpoint.json"]
+    expected_cache.update(_events.health_projection_files(name, new_rows, new_payload, new_cache[name + "/seal.key"]))
     if cold:
         expected_cache[name + "/seal.key"] = new_cache[name + "/seal.key"]
     require(expected_cache == new_cache, "extra, removed or rewritten ACK cache node outside exact native insertion delta")

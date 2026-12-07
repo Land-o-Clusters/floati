@@ -78,6 +78,134 @@ class PairVectorsTests(unittest.TestCase):
 
 
 class PairPanelsTests(unittest.TestCase):
+    def test_ssh_relay_forwards_only_to_the_open_local_window(self):
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from threading import Event
+        from time import monotonic
+        from unittest.mock import patch
+        from floati.cross_endpoint import run_endpoint
+
+        walked = Event()
+        def ceremony_clock():
+            return monotonic() + (61 if walked.is_set() else 0)
+
+        class Provider:
+            @contextmanager
+            def open_pair_window(self):
+                yield window, ceremony_clock() + 180
+
+        local, remote = socket.socketpair()
+        window, showing = socket.socketpair()
+        with local, remote, window, showing, patch("floati.cross_endpoint.monotonic", ceremony_clock),\
+                patch("floati.cross_lan_tls.monotonic", ceremony_clock), ThreadPoolExecutor(1) as worker:
+            showing.settimeout(5)
+            remote.settimeout(5)
+            result = worker.submit(run_endpoint, "relay", Provider, local.fileno(), local.fileno())
+            remote.sendall(b"\x00\xff")
+            self.assertEqual(b"\x00\xff", showing.recv(2, socket.MSG_WAITALL))
+            walked.set()
+            showing.sendall(b"\xff\x00")
+            self.assertEqual(b"\xff\x00", remote.recv(2, socket.MSG_WAITALL))
+            remote.shutdown(socket.SHUT_WR)
+            self.assertEqual(b"", showing.recv(1))
+            showing.shutdown(socket.SHUT_WR)
+            self.assertIsNone(result.result(timeout=5))
+
+    def test_owned_ssh_pipes_are_binary_clean_and_discard_helper_diagnostics(self):
+        from pathlib import Path
+        import sys
+        from tempfile import TemporaryDirectory
+        from time import monotonic
+        from unittest.mock import patch
+        from floati.cross_ssh import SshTarget, SshProcess
+
+        with TemporaryDirectory() as directory:
+            executable = Path(directory) / "fixture-ssh"
+            launcher = Path(directory) / "fixture-floati"
+            target = SshTarget("builder", "desk.example", 22, str(launcher))
+            executable.write_text("#!" + sys.executable + "\nimport os, sys\n"
+                                  "words = sys.argv[sys.argv.index('--') + 2:]\n"
+                                  "os.execv('/bin/sh', ['sh', '-c', ' '.join(words)])\n")
+            executable.chmod(0o700)
+            for marker, classification in (
+                (b"Permission denied (publickey)", "permission_denied"),
+                (b"Host key verification failed", "host_key_verification_failed"),
+                (b"Connection refused", "connection_refused"),
+                (b"Connection timed out", "connection_timed_out"),
+                (b"Could not resolve hostname", "could_not_resolve"),
+                (b"Private helper detail", "other"),
+            ):
+                with self.subTest(classification=classification):
+                    diagnostic_bytes = marker + b" PRIVATE-SENTINEL"
+                    launcher.write_text("#!" + sys.executable + "\nimport os, sys\n"
+                                        "assert sys.argv[1:] == ['cross', 'endpoint', '--stdio']\n"
+                                        f"os.write(2, {diagnostic_bytes!r})\n"
+                                        "os.write(1, os.read(0, 32))\n"
+                                        "raise SystemExit(255)\n")
+                    launcher.chmod(0o700)
+                    with patch("floati.cross_ssh._SSH_EXECUTABLE", str(executable)), SshProcess(target, bootstrap=False) as process:
+                        process.stream.settimeout(10)
+                        process.stream.sendall(bytes((0, 255)))
+                        with process.stream.makefile("rb") as output:
+                            self.assertEqual(bytes((0, 255)), output.read(2))
+                            self.assertEqual(b"", output.read(1))
+                        diagnostic = process.outcome(monotonic() + 10)
+                    self.assertEqual({"class": classification, "signal": None, "exit_status": 255}, diagnostic.record())
+
+            launcher.write_text("#!" + sys.executable + "\nimport os\n"
+                                "with os.fdopen(2, 'wb') as errors:\n"
+                                "    errors.write(b'x' * 65537)\n"
+                                "os.read(0, 1)\n")
+            with patch("floati.cross_ssh._SSH_EXECUTABLE", str(executable)), SshProcess(target, bootstrap=True) as process:
+                process.stream.settimeout(10)
+                self.assertEqual(b"", process.stream.recv(1))
+            self.assertEqual("other", process.outcome(monotonic() + 10).record()["class"])
+
+    def test_person_selected_ssh_command_survives_the_remote_shell_join(self):
+        from floati.cross_ssh import SshTarget
+        import shlex
+
+        launcher = "/opt/my-tools/bin/floati"
+        for alias in (None, "my.studio-1"):
+            target = SshTarget("builder", "desk.example", 2202, launcher, alias)
+            for bootstrap in (True, False):
+                with self.subTest(alias=alias, bootstrap=bootstrap):
+                    argv = target.argv(bootstrap=bootstrap)
+                    host_pos = argv.index("--") + 1
+                    self.assertEqual(alias or "desk.example", argv[host_pos])
+                    command = ["cross", "pair", "relay"] if bootstrap else ["cross", "endpoint", "--stdio"]
+                    self.assertEqual([launcher, *command], shlex.split(" ".join(argv[host_pos + 1:])))
+                    self.assertEqual(alias is None, "-F" in argv)
+                    for setting in ("CheckHostIP=no", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
+                                    "BatchMode=yes", "ClearAllForwardings=yes", "ControlMaster=no"):
+                        self.assertIn(setting, argv)
+                    if alias is None:
+                        self.assertEqual("none", argv[argv.index("-F") + 1])
+                        self.assertEqual("2202", argv[argv.index("-p") + 1])
+                        self.assertEqual("builder", argv[argv.index("-l") + 1])
+                    else:
+                        self.assertNotIn("desk.example", argv)
+                        self.assertNotIn("-p", argv)
+                        self.assertNotIn("-l", argv)
+
+    def test_invalid_ssh_selection_cannot_produce_a_command(self):
+        from floati.cross_ssh import SshTarget
+
+        selected = dict(user="builder", host="desk.example", port=22, launcher="/opt/bin/floati", alias=None)
+        for field, values in {
+            "user": ("-option", "root\n", "a b"),
+            "host": ("bad-.example", "x..y", "a" * 64, "[::1] ", "-x", "::1", "x\ny", "[fe80::1%a b]"),
+            "port": (0, 65536, True, "22"),
+            "launcher": ("/a//b", "/a/../b", "/a/./b", "/x/", "/a;b", "/a b", "/a'b", "/a`b", "/$(x)", "/b\n"),
+            "alias": ("", "-oBad", "host\n", "host;h", "hé"),
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaises(ProtocolRefusal) as caught:
+                    SshTarget(**dict(selected, **{field: value})).argv(bootstrap=False)
+                self.assertEqual("cross_ssh_input_invalid", caught.exception.code)
+
     def test_diagnostics_depend_only_on_closed_outcome(self):
         from floati.cross_pair import Diagnostic
 
@@ -101,10 +229,11 @@ class PairPanelsTests(unittest.TestCase):
                 backend = FixturePairBackend("S", None, Path(path))
                 surface = FixtureSurface(Queue(), Queue(), "success", "S")
 
-                def connect(deadline):
+                def connect(selected, deadline):
                     raise TransportFailure(supplied)
 
-                result = Pairing(backend).run("S", surface, connect, label="peer", address="fixture", label_hint="local")
+                result = Pairing(backend).run("S", surface, connect, label="peer", address="fixture", label_hint="local",
+                                              transport={"name": "ssh", "mode": "relay"})
                 expected = {"class": "other", "exit_status": None, "signal": 9 if type(supplied) is Diagnostic else None}
                 self.assertEqual(expected, result.diagnostic.record())
                 self.assertNotIn("D0NT", repr(result) + repr(surface.captured))
@@ -144,6 +273,61 @@ class PairGateTests(unittest.TestCase):
 
 
 class PairCeremonyTests(unittest.TestCase):
+    def test_each_machine_receipts_its_own_attended_route_and_keeps_the_alias_off_wire(self):
+        from tests.cross_pair_fixtures import run_pair
+        from floati.cross_dial import TransportGrant
+        from floati.cross_pair_codes import grant_panel_digest
+
+        receipt = "7e3174fa540286e6ed42a34bd63b3a0a9a7472b15c6250181910c41f8efe2ba4"
+        self.assertEqual("0511e15e07ac476594b5a2fdb186cd378b42a1d4683dbe09dcf8c89d8a26a947",
+                         grant_panel_digest("S", receipt, ["builder-a"], []))
+        self.assertEqual("56d142605eebb2d654d312074c4cdbb9c07ad2ef6c3618ac1425ad9c4cbf7782",
+                         grant_panel_digest("T", receipt, ["builder-b"], []))
+
+        show, join = run_pair("transport")
+        self.assertEqual(("seen", "reported"), (show.result.state, join.result.state))
+        self.assertEqual({"name": "ssh", "mode": "relay"}, show.active["transport"])
+        self.assertEqual("private-studio", TransportGrant.from_activation(join.active).target.alias)
+        self.assertEqual(show.active["transcript_receipt_digest"], join.active["transcript_receipt_digest"])
+        for end in (show, join):
+            self.assertEqual(2, end.active["schema_version"])
+            self.assertNotIn(b"private-studio", b"".join(end.channel.transport_frames))
+        self.assertNotIn("private-studio", repr(show.active))
+
+    def test_direct_pair_keeps_each_selected_address_local(self):
+        import socket
+        from time import monotonic
+        from types import SimpleNamespace
+        from floati.cross_dial import selected_target
+        from floati.cross_lan import join_channel
+        from floati.cross_lan_tls import LanPairChannel
+        from tests.cross_pair_fixtures import run_pair
+
+        # This exchange covers only the public bootstrap frame before TLS possession.
+        runtime = SimpleNamespace(require=lambda: None)
+        deadline = monotonic() + 5
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as window:
+            window.settimeout(5)
+            window.bind(("127.0.0.1", 0))
+            window.listen(1)
+            host, port = window.getsockname()
+            selected = selected_target({"name": "direct", "address": f"{host}:{port}"}, "T")
+            client = join_channel(selected, deadline, cert=None, key=None, runtime=runtime)
+            self.addCleanup(client.close)
+            server, _ = window.accept()
+            with server:
+                showing = LanPairChannel(server, "S", None, None, runtime)
+                self.assertEqual({"host": host, "port": port}, showing.accepted_local_address())
+                showing.send(b"public fixture commitment", deadline)
+                self.assertEqual(b"public fixture commitment", client.receive(deadline))
+        show, join = run_pair("direct_transport")
+        self.assertEqual(("seen", "reported"), (show.result.state, join.result.state))
+        self.assertEqual({"host": "127.0.0.1", "port": 4321}, show.surface.accepted_address)
+        self.assertIsNone(join.surface.accepted_address)
+        for end, address in ((show, "127.0.0.1:0"), (join, "Fixture.Example:04321")):
+            self.assertEqual({"name": "direct", "address": address}, end.active["transport"])
+            self.assertNotIn(address.split(":")[0].encode(), b"".join(end.channel.transport_frames))
+
     def test_published_activation_cannot_recover_with_changed_pair_material(self):
         from tests.cross_pair_fixtures import run_pair
 
@@ -562,3 +746,428 @@ class PairActivationTests(unittest.TestCase):
         value = panel_field("\U0001f680" * 160)
         self.assertLessEqual(len(value), 160)
         self.assertNotIn("\U0001f680", value)
+
+
+class InstalledPairAdapterTests(unittest.TestCase):
+    def test_terminal_output_requires_this_process_controlling_route(self):
+        import os
+        import pty
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+
+        def draw():
+            from floati.cross_pair_surface import TerminalSurface
+            TerminalSurface(slave, lambda: True).draw("pairing panel")
+
+        with self.assertRaisesRegex(ProtocolRefusal, "controlling terminal"):
+            draw()
+
+    def test_relay_acquires_only_the_live_unix_window_and_uses_its_absolute_deadline(self):
+        import socket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from time import monotonic
+
+        with TemporaryDirectory() as temp, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            path = Path(temp).resolve() / "pair.sock"
+            listener.bind(str(path))
+            path.chmod(0o600)
+            listener.listen(1)
+            expires = monotonic() + 5
+
+            from floati.cross_pair_adapter import PairWindow, open_pair_window
+
+            window = PairWindow.capture(path, expires)
+
+            def verify(candidate, stream):
+                return listener.fileno() >= 0 and candidate == window and (
+                    stream is None or stream.getpeername() == listener.getsockname())
+
+            def acquire():
+                return open_pair_window(lambda: window, verify)
+
+            with acquire() as (stream, deadline), listener.accept()[0] as accepted:
+                self.assertEqual(expires, deadline)
+                self.assertEqual(socket.AF_UNIX, stream.family)
+                stream.sendall(b"window")
+                self.assertEqual(b"window", accepted.recv(6))
+            path.chmod(0o755)
+            with self.assertRaises(ProtocolRefusal) as exposed:
+                with acquire():
+                    self.fail("the relay opened a nonprivate window")
+            self.assertEqual("cross_endpoint_unproved", exposed.exception.code)
+            path.unlink()
+            with self.assertRaises(ProtocolRefusal) as stale:
+                with acquire():
+                    self.fail("a stale listening descriptor did not prove a window")
+            self.assertEqual("cross_endpoint_unproved", stale.exception.code)
+
+    def test_pairing_open_checks_current_owned_inventory_before_network(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from floati import cross_optin
+        from floati.cli import main
+        from floati.cross_keystore import FixtureStore
+        from floati.root import FloatiRoot
+        from tests.test_cross_optin import Inventory
+
+        with TemporaryDirectory() as temp:
+            path = Path(temp).resolve() / "fleet"
+            path.mkdir(mode=0o700)
+            store, effects = FixtureStore(), Inventory()
+            with patch.object(cross_optin, "open_backend", return_value=(store, effects)),\
+                 patch.object(cross_optin, "confirm", return_value=True), redirect_stdout(StringIO()):
+                self.assertEqual(0, main(["cross", "enable", "--root", str(path)]))
+            root = FloatiRoot.open_direct_home(str(path))
+            journal, _ = cross_optin._journal(root, store, effects, approve=lambda phase, body: False)
+
+            from contextlib import nullcontext
+            from floati.cross_pair_storage import AttendedBackend
+
+            class Resources:
+                exclusive = staticmethod(nullcontext)
+
+                @staticmethod
+                def discard_staged(opening):
+                    return "confirmed_absent"
+
+            backend = AttendedBackend(journal, Resources())
+            with backend.exclusive():
+                opening = backend.open("S")
+                self.assertEqual(str(root.path), next(row["plan"]["root"] for row in
+                                 journal.read_committed(require_settled=True).records
+                                 if row.get("phase") == "enable_started"))
+                self.assertEqual("absent", backend.finish(opening).state)
+            before = journal.read_committed(require_settled=True)
+            del effects.items["gate"]
+            with backend.exclusive(), self.assertRaises(ProtocolRefusal):
+                backend.open("S")
+            self.assertEqual(before, journal.read_committed(require_settled=True))
+
+    def test_installed_show_and_join_refuse_before_attendance_or_transport(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from floati.cli import main
+
+        with TemporaryDirectory() as temp:
+            # The direct-home basename is a tenant identifier.
+            root = Path(temp).resolve() / "fleet"
+            root.mkdir(mode=0o700)
+            for role in ("show", "join"):
+                with self.subTest(role=role), redirect_stdout(StringIO()) as stdout, patch(
+                    "floati.cross_pair_adapter._terminal", side_effect=AssertionError("terminal acquired")
+                ):
+                    self.assertEqual(20, main(["cross", "pair", role, "--root", str(root),
+                                              "--address", "127.0.0.1:47210"]))
+                    self.assertEqual("cross_key_store_unavailable", json.loads(stdout.getvalue())["evidence"]["code"])
+                    self.assertEqual([], list(root.iterdir()))
+
+    def test_direct_ceremony_publishes_exact_local_routes_through_attended_writer(self):
+        import shutil
+        import socket
+        import ssl
+        import stat
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager, nullcontext, redirect_stdout
+        from io import StringIO
+        from pathlib import Path
+        from queue import Queue
+        from tempfile import TemporaryDirectory
+        from threading import Lock
+        from time import monotonic
+        from unittest.mock import patch
+
+        from floati import cross_optin
+        from floati.cli import main
+        from floati.cross_gate import GateImage
+        from floati.cross_journal import CHECKPOINT, CrossJournal, Storage, parse_checkpoint
+        from floati.cross_keystore import FixtureStore
+        from floati.cross_lan_tls import TlsRuntime
+        from floati.cross_pair import Pairing
+        from floati.cross_pair_adapter import PairConnection, open_pair_window
+        from floati.cross_pair_storage import AttendedBackend, PairEffects, PairFiles, PairGate, StagedLeaf
+        from floati.root import FloatiRoot
+        from tests.cross_pair_fixtures import FixtureSurface
+        from tests.test_cross_lan import _leaf
+        from tests.test_cross_optin import Inventory
+
+        runtime = TlsRuntime.current()
+        supported = True
+        try:
+            runtime.require()
+        except ProtocolRefusal as exc:
+            self.assertEqual("cross_runtime_unsupported", exc.code)
+            supported = False
+
+        class Resources:
+            def __init__(self, root, leaf):
+                self.root, self.leaf = root, leaf
+                self.lock = Lock()
+                self.item = None
+                self.owner = None
+
+            def exclusive(self):
+                return self.lock
+
+            def stage(self, opening):
+                self.staging = self.root / opening.token
+                self.staging.mkdir(mode=0o700)
+                cert, key, der = self.leaf
+                self.cert, self.key = self.staging / cert.name, self.staging / key.name
+                shutil.copyfile(cert, self.cert)
+                shutil.copyfile(key, self.key)
+                return StagedLeaf(der, self.cert, self.key)
+
+            def sync_staging(self, owner, local_der):
+                self_test.assertEqual(self.staging.name, owner.ceremony_token)
+                self_test.assertEqual(local_der, ssl.PEM_cert_to_DER_cert(self.cert.read_text()))
+
+            def create_item(self, item):
+                self_test.assertIsNone(self.item)
+                self.item = item
+
+            def promote(self, owner):
+                self.owned = self.staging.rename(self.root / owner.pair_id)
+                self.owner = owner
+
+            def read_item(self, owner):
+                return self.item if self.item is not None and self.item.binding.owner == owner else None
+
+            def read_files(self, owner):
+                if owner != self.owner:
+                    return None
+                cert = self.owned / self.cert.name
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.load_cert_chain(str(cert), str(self.owned / self.key.name))
+                fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+                return PairFiles(owner, fingerprint, fingerprint)
+
+            def discard_staged(self, opening):
+                shutil.rmtree(self.root / opening.token, ignore_errors=True)
+                return "confirmed_absent" if not (self.root / opening.token).exists() else "unproved"
+
+        class GateInventory(Inventory):
+            def __init__(self, storage):
+                super().__init__()
+                self.storage = storage
+
+            def create(self, item, start):
+                if item == "gate":
+                    journal_id = parse_checkpoint(self.storage.read(CHECKPOINT))["journal_id"]
+                    self.storage.create("gate-state", GateImage.empty(journal_id).encoded())
+                super().create(item, start)
+
+            def read(self, item, start, proof=None):
+                if item == "gate" and "gate" in self.items and self.storage.read("gate-state") is None:
+                    return "safe_absent", None
+                return super().read(item, start, proof)
+
+        class Surface(FixtureSurface):
+            def require_selection(self, role, choice):
+                self_test.assertEqual((self.role, self.transport), (role, choice))
+
+            def show_wait(self, bound, deadline):
+                address.put(bound)
+
+        class Services:
+            tls_runtime = runtime
+
+            def window_path(self, opening):
+                self.require_opening(opening)
+                return self.path
+
+            @contextmanager
+            def publish_window(self, opening, window, listener):
+                self.require_opening(opening)
+                self_test.assertEqual(socket.AF_UNIX, listener.family)
+                self_test.assertEqual(0o600, stat.S_IMODE(window.path.stat().st_mode))
+                self.window, self.window_opening = window, opening
+                yield
+
+            def require_relay(self, opening, stream):
+                self.require_opening(opening)
+                self_test.assertEqual(socket.AF_UNIX, stream.family)
+
+            def verify_window(self, candidate, stream):
+                self.require_opening(self.window_opening)
+                return candidate == self.window and (stream is None or stream.family == socket.AF_UNIX)
+
+            def __init__(self, backend):
+                self.backend = backend
+                self.carriers = set()
+
+            def require_opening(self, opening):
+                self.backend.require_live(opening)
+
+            @contextmanager
+            def own_pair_carrier(self, opening, stream):
+                self.require_opening(opening)
+                self.carriers.add(stream)
+                try:
+                    yield
+                finally:
+                    self.carriers.remove(stream)
+
+        address = Queue()
+        codes = (Queue(), Queue())
+        self_test = self
+        with TemporaryDirectory() as temp, ThreadPoolExecutor(max_workers=1) as workers:
+            directory = Path(temp).resolve()
+            (directory / "openssl.cnf").write_text(
+                "[req]\ndistinguished_name=dn\n[dn]\n[leaf]\n"
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                "extendedKeyUsage=serverAuth,clientAuth\nsubjectKeyIdentifier=hash\n",
+                encoding="ascii",
+            )
+            backends, surfaces = {}, {}
+            for index, role in enumerate(("S", "T")):
+                path = directory / f"fleet-{role.lower()}"
+                path.mkdir()
+                root = FloatiRoot.open_direct_home(str(path))
+                disk = CrossJournal.for_root(root)
+                store, inventory = FixtureStore(), GateInventory(disk.storage)
+                with patch.object(cross_optin, "open_backend", return_value=(store, inventory)),\
+                     patch.object(cross_optin, "confirm", return_value=True), redirect_stdout(StringIO()):
+                    self.assertEqual(0, main(["cross", "enable", "--root", str(path)]))
+                resources = Resources(path, _leaf(directory, role))
+                journal, _ = cross_optin._journal(root, store, inventory, approve=lambda phase, body: False)
+                effects = PairEffects(PairGate(journal.storage), resources)
+
+                def prove(record, *, phase, effects=effects, storage=journal.storage):
+                    journal_id = parse_checkpoint(storage.read(CHECKPOINT))["journal_id"]
+                    return bool(effects.require_record(journal_id, record))
+
+                journal._prove_pair_material = prove
+                backends[role] = AttendedBackend(journal, resources)
+                surfaces[role] = Surface(codes[index], codes[1-index], "direct", role)
+
+            def operate(role, selection):
+                backend, surface = backends[role], surfaces[role]
+                services = Services(backend)
+                backend.verify_terminal = lambda: surface.require_selection(role, selection)
+                expires = monotonic() + 8
+                connection = PairConnection(backend, surface, services, role, selection, expires)
+                result = Pairing(backend).run(role, surface, connection.connect, label="peer", address="",
+                                              label_hint="local", transport=selection, expires=expires)
+                self.assertEqual(set(), services.carriers)
+                return result
+
+            show = {"name": "direct", "address": "127.0.0.1:00000"}
+            if not supported:
+                with patch("floati.cross_pair_adapter.socket.socket", side_effect=AssertionError("socket allocated")):
+                    self.assertEqual("absent", operate("S", show).state)
+                return
+            showing = workers.submit(operate, "S", show)
+            host, port = address.get(timeout=8)
+            join = {"name": "direct", "address": f"{host}:{port:05d}"}
+            joined = operate("T", join)
+            shown = showing.result(timeout=8)
+            self.assertEqual(("seen", "reported"), (shown.state, joined.state))
+            self.assertEqual(shown.pair_id, joined.pair_id)
+            self.assertEqual({"host": host, "port": port}, surfaces["S"].accepted_address)
+            for role, selection in (("S", show), ("T", join)):
+                record = backends[role].journal.lookup_pair(shown.pair_id)["activation"]
+                self.assertEqual(2, record["schema_version"])
+                self.assertEqual(selection, record["transport"])
+
+            # Drive the adapter's second, Unix-only showing route as well.
+            # The relay drops the connection after its first protocol byte,
+            # before it can supply a comparison or activate anything.
+            backend, surface = backends["S"], surfaces["S"]
+            services = Services(backend)
+            private = directory / "relay"
+            private.mkdir(mode=0o700)
+            services.path = private / "window.sock"
+            relay_choice = {"name": "ssh", "mode": "relay"}
+            expires = monotonic() + 8
+            connection = PairConnection(backend, surface, services, "S", relay_choice, expires)
+            showing = workers.submit(Pairing(backend).run, "S", surface, connection.connect,
+                                     label="relay-peer", address="", label_hint="local",
+                                     transport=relay_choice, expires=expires)
+            self.assertIsNone(address.get(timeout=8))
+            with open_pair_window(lambda: services.window, services.verify_window) as (stream, deadline):
+                self.assertEqual(expires, deadline)
+                self.assertEqual(b"\0", stream.recv(1))
+            self.assertEqual("absent", showing.result(timeout=8).state)
+            self.assertFalse(services.path.exists())
+            self.assertEqual(set(), services.carriers)
+
+    def test_current_terminal_shows_accepted_endpoint_and_both_complete_grants(self):
+        import os
+        import pty
+        import select
+        import sys
+        from time import monotonic
+
+        script = """
+import fcntl
+import os
+import struct
+import termios
+from time import monotonic
+from floati.cross_pair_surface import TerminalSurface
+
+fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+surface = TerminalSurface(fd, lambda: True)
+choice = dict(name="direct", address="127.0.0.1:00000")
+deadline = monotonic() + 6
+assert surface.confirm_transport("S", choice, deadline)
+surface.draw_transport_comparison(
+    "S", "000G", "3SGC-18K5", "other", choice, ("none", "builder-a"), (),
+    accepted_address={"host": "127.0.0.1", "port": 41327},
+)
+assert surface.read_code(deadline) == "RHFK"
+surface.draw("entry accepted")
+"""
+        pid, master = pty.fork()
+        if pid == 0:
+            os.execv(sys.executable, [sys.executable, "-B", "-c", script])
+
+        def read_through(marker):
+            deadline = monotonic() + 8
+            visible = bytearray()
+            while marker not in visible:
+                delay = deadline - monotonic()
+                if delay <= 0 or not select.select([master], [], [], delay)[0]:
+                    self.fail("the attended terminal did not show the expected step")
+                try:
+                    data = os.read(master, 8192)
+                except OSError as exc:
+                    raise AssertionError(visible.decode("utf-8", errors="replace")) from exc
+                self.assertTrue(data)
+                visible.extend(data)
+            return visible
+
+        try:
+            read_through(b"Press Enter")
+            os.write(master, b"\n")
+            compare = read_through(b"4-character return code from Step 2:")
+            self.assertIn(b"This machine accepted the connection at 127.0.0.1:41327.", compare)
+            self.assertIn(b'Send messages here to: "builder-a", "none"', compare)
+            self.assertIn(b"Wake these nodes here: none", compare)
+            self.assertNotIn(b"127.0.0.1:00000", compare)
+            os.write(master, b"!\n")
+            read_through(b"Enter the complete code")
+            os.write(master, b"RHFK\n")
+            read_through(b"entry accepted")
+            # Keep the controlling PTY alive until the child exits, even
+            # after its last output. Closing it first can deliver SIGHUP.
+            _, status = os.waitpid(pid, 0)
+        except BaseException:
+            os.close(master)
+            os.waitpid(pid, 0)
+            raise
+        else:
+            os.close(master)
+        self.assertEqual(0, status)

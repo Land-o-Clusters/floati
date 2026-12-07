@@ -1,6 +1,6 @@
 """Local T3 dispatch grants and readouts."""
 import argparse
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -74,7 +74,8 @@ def _route(args, read_inventory, at):
             or not all(coordinate(provider) for provider in args.provider)):
         raise ProtocolRefusal("t3_route_targets_invalid", "Supply an environment and distinct provider instance IDs.")
     return candidate_quota(FloatiRoot.open_direct_home(Path(args.root)), args.puddle_quota_snapshot,
-                           args.environment, args.provider, read_inventory, at=at or _utc(utc_now()))
+                           args.environment, args.provider, read_inventory,
+                           at=at if at is not None else datetime.now(timezone.utc))
 
 
 def main(argv=None, *, read_inventory=None, at=None):
@@ -98,16 +99,36 @@ def main(argv=None, *, read_inventory=None, at=None):
     route.add_argument("--environment", required=True)
     route.add_argument("--provider", action="append", required=True)
     route.add_argument("--puddle-quota-snapshot")
+    for verb in ("work-bind", "work-gate", "work-link"):
+        command = commands.add_parser(verb)
+        command.add_argument("--root", required=True)
+        command.add_argument("--dispatch-key", required=True)
+        if verb == "work-bind":
+            command.add_argument("--child-thread-id", required=True)
+            command.add_argument("--work-item-id", required=True)
+        elif verb == "work-gate":
+            command.add_argument("--verdict", required=True)
+            command.add_argument("--repository", required=True)
+            command.add_argument("--commit", required=True)
     args = parser.parse_args(argv)
     try:
         if args.verb == "grant":
             evidence = _grant(args)
         elif args.verb == "route":
             evidence = _route(args, read_inventory, at)
-        else:
+        elif args.verb == "board":
             from .t3_shared_base import board as shared_base_board
             evidence = shared_base_board(FloatiRoot.open_direct_home(Path(args.root)),
                                          args.repository, args.base_ref, args.bindings, args.producer_tip)
+        else:
+            from .t3_work_link import bind_work, read_work_link, record_work_gate
+            root = FloatiRoot.open_direct_home(Path(args.root))
+            if args.verb == "work-bind":
+                evidence = bind_work(root, args.dispatch_key, args.child_thread_id, args.work_item_id)
+            elif args.verb == "work-gate":
+                evidence = record_work_gate(root, args.dispatch_key, args.verdict, args.repository, args.commit)
+            else:
+                evidence = read_work_link(root, args.dispatch_key)
         status, exit_code = "ok", 0
     except ProtocolRefusal as exc:
         evidence, status, exit_code = {"code": exc.code, "detail": exc.detail}, "refused", 20
@@ -118,6 +139,9 @@ def main(argv=None, *, read_inventory=None, at=None):
             "grant": "t3_grant_write_failed",
             "board": "t3_board_read_failed",
             "route": "t3_route_read_failed",
+            "work-bind": "t3_work_binding_write_failed",
+            "work-gate": "t3_work_gate_write_failed",
+            "work-link": "t3_work_link_read_failed",
         }[args.verb]
         evidence, status, exit_code = {"code": failure}, "degraded", 35
     print(json.dumps({"artifact_version": 0, "command": f"t3 {args.verb}", "status": status,

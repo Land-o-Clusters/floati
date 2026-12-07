@@ -583,13 +583,49 @@ class ReleaseSpellingCheckTests(unittest.TestCase):
         findings = [f for f in check_release(root) if f.startswith("readme_claim_unlinked:")]
         self.assertEqual(1, len(findings), "the omitted trailing verdict still needs evidence")
 
+    def test_zcode_matrix_requires_replayed_native_bus_and_work(self) -> None:
+        root = self._tree(version="0.1.0", heading="## [0.1.0] — Unreleased")
+        receipt_path = root / "zcode.json"
+        fixture = REPOSITORY_ROOT / "tests/fixtures/zcode-conformance-fake-2026-10-26.json"
+        receipt = json.loads(fixture.read_text())
+        (root / "README.md").write_text(
+            "| Harness | Bus | Work |\n| --- | --- | --- |\n"
+            "| zcode | [live](zcode.json) | [live](zcode.json) |\n",
+            encoding="utf-8",
+        )
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertEqual([False, False], [row["linked"] for row in readme_claim_census(root)])
+
+        command = ["/opt/homebrew/bin/node", "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"]
+        home = "\x2fprivate/tmp/floati-zcode-conformance-test/home"
+        receipt["mode"] = "owner-live"
+        receipt["invocation"].update(home=home, argv=[*command, "--json", "--no-color", "--prompt", "test"])
+        receipt["owner_signin"] = {
+            "actor": "owner", "home_kind": "scratch", "flow": "native_login_zai",
+            "state": "ready", "credential_copy": "none", "path_validation": "canonical_metadata_only",
+            "home": home, "argv": [*command, "login", "zai", "--no-browser", "--json"],
+            "ended_at": receipt["invocation"]["started_at"], "credential_paths": [home + "/credentials"],
+        }
+        receipt["cleanup"]["credential_material"] = {"state": "removed", "home": home}
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertEqual([], check_release(root))
+
+        for coordinate in ("bus", "work"):
+            with self.subTest(coordinate=coordinate):
+                invalid = dict(receipt, **{coordinate: {}})
+                receipt_path.write_text(json.dumps(invalid), encoding="utf-8")
+                claims = readme_claim_census(root)
+                self.assertEqual([False, False], [row["linked"] for row in claims])
+                self.assertTrue(all(row["requires_replay"] for row in claims))
+                self.assertEqual(2, sum(f.startswith("readme_claim_unlinked:") for f in check_release(root)))
+
     def test_worker_teardown_verdict_replays_both_native_arms(self) -> None:
         root = self._tree(version="0.1.0", heading="## [0.1.0] — Unreleased")
         receipt = root / "docs/evidence/conformance/worker-teardown.json"
         receipt.parent.mkdir(parents=True)
         link = receipt.relative_to(root).as_posix()
 
-        def arm(previous, successor):
+        def arm(previous, successor, harness):
             consent = "consent-" + successor
             return {
                 "previous_session": previous,
@@ -600,7 +636,7 @@ class ReleaseSpellingCheckTests(unittest.TestCase):
                     "hook_active": False, "pending_mail": ["msg-probe"],
                 },
                 "boot": {"status": "ok", "evidence": {
-                    "node_id": "worker", "acting_session_id": successor, "harness": "cursor",
+                    "node_id": "worker", "acting_session_id": successor, "harness": harness,
                     "board": {"step": "completed", "item_ids": ["msg-probe"], "node_id": "worker",
                               "acting_session_id": successor, "id": "board-" + successor,
                               "arm_receipt_id": "arm-" + successor,
@@ -608,21 +644,21 @@ class ReleaseSpellingCheckTests(unittest.TestCase):
                     "consent_receipt_id": consent,
                     "hook": {"state": "verified"},
                     "first_hold": {"id": "hold-" + successor, "phase": "start", "node_id": "worker",
-                                   "harness": "cursor", "acting_session_id": successor,
+                                   "harness": harness, "acting_session_id": successor,
                                    "consent_receipt_id": consent},
                 }},
             }
 
-        def pair():
-            control = arm("control-old", "control-new")
+        def pair(harness="cursor"):
+            control = arm("control-old", "control-new", harness)
             control["teardown"] = {"status": "ok", "evidence": {
-                "node_id": "worker", "acting_session_id": "control-old", "harness": "cursor",
+                "node_id": "worker", "acting_session_id": "control-old", "harness": harness,
                 "teardown": {"id": "teardown-control", "step": "completed"},
                 "activation": {"state": "disarmed", "consent_receipt_id": "consent-disarmed"},
             }}
             return {
-                "source_sha": "a" * 40, "native_version": "1.0", "harness": "cursor",
-                "node": "worker", "omission": arm("omit-old", "omit-new"), "control": control,
+                "source_sha": "a" * 40, "native_version": "1.0", "harness": harness,
+                "node": "worker", "omission": arm("omit-old", "omit-new", harness), "control": control,
             }
 
         def blocked(data):
@@ -634,7 +670,6 @@ class ReleaseSpellingCheckTests(unittest.TestCase):
             }
             return data
 
-        required = blocked(pair())
         wrong_reason = blocked(pair())
         wrong_reason["omission"]["boot"]["evidence"]["code"] = "node_boot_workspace_unrooted"
         reused_session = pair()
@@ -647,9 +682,15 @@ class ReleaseSpellingCheckTests(unittest.TestCase):
         stale_consent["omission"]["after_close"]["consent_armed"] = True
         unrelated_claim = blocked(pair())
         unrelated_claim["omission"]["after_close"]["claim_session"] = "other-session"
-        for harness, label, data, passed in (
-            ("cursor", "No teardown needed", pair(), True),
-            ("cursor", "Teardown required", required, True),
+        passing = [
+            case
+            for harness in ("codex", "claude", "cursor", "zcode")
+            for case in (
+                (harness, "No teardown needed", pair(harness), True),
+                (harness, "Teardown required", blocked(pair(harness)), True),
+            )
+        ]
+        for harness, label, data, passed in (*passing,
             ("cursor", "No teardown needed", {}, False),
             ("cursor", "No teardown needed", missing_control, False),
             ("cursor", "No teardown needed", reused_session, False),
@@ -657,7 +698,7 @@ class ReleaseSpellingCheckTests(unittest.TestCase):
             ("cursor", "No teardown needed", stale_consent, False),
             ("cursor", "Teardown required", unrelated_claim, False),
             ("cursor", "Teardown required", wrong_reason, False),
-            ("cursor", "No teardown needed", required, False),
+            ("cursor", "No teardown needed", blocked(pair()), False),
             ("claude", "No teardown needed", pair(), False),
         ):
             with self.subTest(harness=harness, label=label, passed=passed):

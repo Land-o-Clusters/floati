@@ -7,17 +7,25 @@ their sealed trie root, and recover from the native ledger on any miss.
 from __future__ import annotations
 
 import hashlib
+from itertools import accumulate
 import os
 import stat
+import struct
 import uuid
 
 from . import jsonl
-from .send_prefix import CacheMiss, _FIELDS
+from .send_prefix import BankDigestMismatch, CacheMiss, _FIELDS
 
 
-MAGIC = b"FLOATI-SEND-BANK\x00\x01"
+LEGACY_MAGIC = b"FLOATI-SEND-BANK\x00\x01"
+MAGIC = b"FLOATI-SEND-BANK\x00\x02"
 HEADER_BYTES = len(MAGIC) + 8
 ENTRY_BYTES = 44
+# The fixed table indexes adjacent ranges of sorted digests. A lookup reads
+# two offsets and searches only that range, then authenticates the node.
+_ROUTE_BITS = 14
+_ROUTE_SLOTS = 1 << _ROUTE_BITS
+_ROUTE_BYTES = 4 * (_ROUTE_SLOTS + 1)
 
 
 def _open(path):
@@ -50,22 +58,32 @@ def _range(descriptor, offset, size):
     return b"".join(parts)
 
 
+def _route(digest):
+    return int.from_bytes(digest[:2], "big") >> (16 - _ROUTE_BITS)
+
+
 def read(path, digest):
     """Locate a node without loading the history-sized directory or bank."""
     descriptor, before = _open(path)
     try:
         header = _range(descriptor, 0, HEADER_BYTES)
-        if not header.startswith(MAGIC):
+        version = header[:len(MAGIC)]
+        if version not in (LEGACY_MAGIC, MAGIC):
             raise CacheMiss()
         count = int.from_bytes(header[len(MAGIC):], "big")
-        directory_end = HEADER_BYTES + count * ENTRY_BYTES
+        directory = HEADER_BYTES + (_ROUTE_BYTES if version == MAGIC else 0)
+        directory_end = directory + count * ENTRY_BYTES
         if directory_end > before.st_size:
             raise CacheMiss()
         wanted = bytes.fromhex(digest)
         low, high = 0, count
+        if version == MAGIC:
+            low, high = struct.unpack(">II", _range(descriptor, HEADER_BYTES + 4 * _route(wanted), 8))
+            if not low <= high <= count:
+                raise CacheMiss()
         while low < high:
             middle = (low + high) // 2
-            entry = _range(descriptor, HEADER_BYTES + middle * ENTRY_BYTES, ENTRY_BYTES)
+            entry = _range(descriptor, directory + middle * ENTRY_BYTES, ENTRY_BYTES)
             if entry[:32] < wanted:
                 low = middle + 1
             elif entry[:32] > wanted:
@@ -77,8 +95,10 @@ def read(path, digest):
                         or size > before.st_size - offset):
                     raise CacheMiss()
                 data = _range(descriptor, offset, size)
-                if hashlib.sha256(data).digest() != wanted or not _same(before, os.fstat(descriptor)):
+                if not _same(before, os.fstat(descriptor)):
                     raise CacheMiss()
+                if hashlib.sha256(data).digest() != wanted:
+                    raise BankDigestMismatch()
                 return data
         # In particular, an incomplete or unsorted directory cannot turn a
         # missing historical proof into an authenticated negative answer.
@@ -93,13 +113,17 @@ def publish(path, nodes):
     The checkpoint is published separately only after native validation and
     source identity checks. This file is a cache, not a durability barrier.
     """
-    items = sorted(nodes.items())
+    items = [(bytes.fromhex(digest), data) for digest, data in sorted(nodes.items())]
+    counts = [0] * _ROUTE_SLOTS
+    for digest, _data in items:
+        counts[_route(digest)] += 1
     directory = bytearray(MAGIC + len(items).to_bytes(8, "big"))
-    offset = HEADER_BYTES + len(items) * ENTRY_BYTES
+    directory.extend(struct.pack(f">{_ROUTE_SLOTS + 1}I", 0, *accumulate(counts)))
+    offset = len(directory) + len(items) * ENTRY_BYTES
     for digest, data in items:
         if not 0 < len(data) <= 5 * jsonl.MAX_RECORD_BYTES:
             raise CacheMiss()
-        directory.extend(bytes.fromhex(digest) + offset.to_bytes(8, "big") + len(data).to_bytes(4, "big"))
+        directory.extend(digest + offset.to_bytes(8, "big") + len(data).to_bytes(4, "big"))
         offset += len(data)
 
     def chunks():

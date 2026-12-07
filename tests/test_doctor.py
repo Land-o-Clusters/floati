@@ -256,6 +256,7 @@ class DoctorContractTests(unittest.TestCase):
         codex_config: Path | None = None,
         codex_gateway_host: Path | None = None,
         no_sandbox: bool = False,
+        deep: bool = False,
     ):
         self.assertIsNotNone(Doctor, "typed doctor implementation must exist")
         return Doctor(
@@ -269,6 +270,7 @@ class DoctorContractTests(unittest.TestCase):
             codex_config=codex_config,
             codex_gateway_host=codex_gateway_host,
             no_sandbox=no_sandbox,
+            deep=deep,
         )
 
     def test_workspace_layout_findings_are_wired_and_read_only(self) -> None:
@@ -1775,7 +1777,13 @@ class DoctorContractTests(unittest.TestCase):
         return path
 
     def test_healthy_artifact_reports_every_named_diagnostic_family(self) -> None:
-        artifact, rc = self.doctor().artifact()
+        artifact, rc = self.doctor(deep=True).artifact()
+        default, default_rc = self.doctor().artifact()
+        self.assertEqual(rc, default_rc)
+        default_codes = [finding["code"] for finding in default["findings"]]
+        self.assertIn("cache_commitments_unavailable", default_codes)
+        default_codes.remove("cache_commitments_unavailable")
+        self.assertEqual([finding["code"] for finding in artifact["findings"]], default_codes)
 
         self.assertEqual(0, rc)
         self.assertEqual("healthy", artifact["state"])
@@ -1888,6 +1896,62 @@ class DoctorContractTests(unittest.TestCase):
             check=False, capture_output=True, text=True,
         )
         self._assert_typed_launcher_doctor_outcome(result)
+
+    def test_doctor_evidence_keys_match_puddle_fleet_doctor_reader(self) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from floati.cli import _emit
+        from floati.doctor_package import installed_doctor
+        from floati.fleet_presence import set_presence
+
+        reader = "Puddle Sources/PuddleFleetObservation/FleetDoctorReader.swift"
+        legacy_keys = {
+            "diagnostic_version", "findings", "fleet_update", "ref", "root",
+            "schema_version", "source", "state", "unrecognized_kinds",
+        }
+        hooks = self.base / "absent-hooks.json"
+        for variant, produce, expected in (
+            ("legacy", self.doctor(self.base / "missing", codex_hooks=hooks).artifact,
+             legacy_keys),
+            ("source checkout", self.doctor(codex_hooks=hooks).artifact,
+             legacy_keys | {"archive_retention", "fleet_presence"}),
+            ("installed wheel", lambda: installed_doctor(self.home, codex_hooks=hooks),
+             legacy_keys | {"installed_distribution"}),
+        ):
+            with self.subTest(variant=variant):
+                evidence, exit_code = produce()
+                output = StringIO()
+                with redirect_stdout(output):
+                    _emit("doctor", evidence["state"], evidence, exit_code)
+                document = json.loads(output.getvalue())
+                self.assertSetEqual(set(document), {"artifact_version", "command", "status", "evidence"},
+                                    reader)
+                self.assertEqual((0, "doctor"), (document["artifact_version"], document["command"]),
+                                 reader)
+                self.assertIs(type(document["artifact_version"]), int, reader)
+                evidence = document["evidence"]
+                self.assertSetEqual(set(evidence), expected, reader)
+                self.assertEqual((1, "0"), (evidence["schema_version"], evidence["diagnostic_version"]),
+                                 reader)
+                self.assertIs(type(evidence["schema_version"]), int, reader)
+                if variant == "source checkout":
+                    self.assertSetEqual(set(evidence["archive_retention"]),
+                        {"retained", "expired", "keep_forever", "survivor_checkpoint_bytes"}, reader)
+                    self.assertEqual({"mode": "UNDECLARED"}, evidence["fleet_presence"], reader)
+                elif variant == "installed wheel":
+                    self.assertSetEqual(set(evidence["installed_distribution"]),
+                                        {"version", "entry_point"}, reader)
+
+        set_presence(self.root, self.node, "AWAY", "doctor-puddle-pin")
+        evidence, _ = self.doctor(codex_hooks=hooks).artifact()
+        presence = evidence["fleet_presence"]
+        self.assertSetEqual(set(presence), {
+            "schema_version", "kind", "id", "tenant_id", "timestamp", "actor", "mode", "since",
+            "away_since", "predecessor_receipt_id", "idempotency_key",
+        }, reader)
+        self.assertEqual((1, "fleet_presence_receipt", "AWAY"),
+                         (presence["schema_version"], presence["kind"], presence["mode"]), reader)
 
     def test_explicit_gateway_config_is_checked_without_discovery_or_activation(self) -> None:
         config = self._gateway_config()

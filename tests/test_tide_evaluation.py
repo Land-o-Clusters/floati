@@ -4,6 +4,7 @@ from floati import fixture_ids as public_ids
 
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -113,7 +114,9 @@ class TideEvaluationTests(unittest.TestCase):
         self.policy("direct")
         reader = _Reader("0.8")
         evaluator = self.evaluator(reader)
-        crossed = evaluator.evaluate(public_ids.builder('codex'), self.binding)
+        # Exercise the stale-flush boundary without changing the host clock.
+        with mock.patch("floati.tide.utc_now", return_value="2099-01-02T00:00:00.000Z"):
+            crossed = evaluator.evaluate(public_ids.builder('codex'), self.binding)
         envelope = [row for row in EventLog(self.root).records() if row["recipient"] == public_ids.builder('codex')][0]
         self.assertIn("TURNOVER DIRECTIVE", envelope["note"])
         self.assertIn("prep-clear", envelope["note"])
@@ -125,11 +128,13 @@ class TideEvaluationTests(unittest.TestCase):
             1,
             len([row for row in EventLog(self.root).records() if row["recipient"] == public_ids.builder('codex')]),
         )
+        directed_at = datetime.fromisoformat(crossed["receipt"]["timestamp"].replace("Z", "+00:00"))
+        flushed_at = directed_at + timedelta(seconds=1)
         flush = {
             "schema_version": 0,
             "id": "node-state-flush-018f7e9b3c147abc8def0123456789ab",
             "tenant_id": self.root.tenant_id,
-            "timestamp": "2099-01-01T00:00:00.000Z",
+            "timestamp": flushed_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "kind": "node_state_flush_receipt",
             "node_id": public_ids.builder('codex'),
             "state_file": str(self.root.path / public_ids.compose('nodes/', public_ids.builder('codex'), '/STATE.md')),

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import select
 import socket
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from hmac import compare_digest
@@ -15,11 +17,13 @@ from typing import ContextManager, Mapping, Protocol
 
 from .cross_authority import Capability
 from .cross_coordinates import MAX_INTEGER
+from .cross_dial import DIAL_FAILURES, DirectTarget, TransportGrant, missing_grant
+from .cross_ssh import SshTarget
 from .cross_gate import GateImage, GateOwner, replace_gate
-from .cross_journal import AuthenticatedOpen, LocalDial, Storage
+from .cross_journal import AuthenticatedOpen, GateProjection, LocalDial, Storage
 from .cross_lan_tls import (
     LanPairChannel as LanPairChannel, SilentClose, TlsIdentity as TlsIdentity,
-    TlsRuntime as TlsRuntime, TlsStream, raw_receive, raw_send, read_exact, remaining,
+    TlsRuntime as TlsRuntime, StdioStream, TlsStream, raw_receive, raw_send, read_exact, remaining,
 )
 from .cross_pair_codes import direction_key, gate_prefix
 from .cross_pair_storage import require_gate_owner
@@ -52,6 +56,7 @@ class GatePair:
     target: LanAddress | None
     inbound_max: int
     outbound_min_next: int
+    grant: TransportGrant | None = field(default=None, repr=False)
     inbound_key: bytes = field(init=False, repr=False)
     outbound_key: bytes = field(init=False, repr=False)
 
@@ -115,16 +120,22 @@ class LanAuthority(Protocol):
     def begin_local_dial(self, capability: Capability, record_id: str, sender: str) -> LocalDial: ...
     def dial_current(self, dial: LocalDial) -> bool: ...
     def discard_local_dial(self, dial: LocalDial) -> None: ...
+    def finish_local_dial(self, dial, code, diagnostic=None) -> str: ...
     def open_authenticated(self, proof: Mapping[str, object], stream: object,
                            *, dial: LocalDial | None = None) -> AuthenticatedOpen: ...
     def close_authenticated(self, opened: AuthenticatedOpen) -> None: ...
 
 
-def dial_target(pair: GatePair) -> LanAddress:
-    target = pair.target
-    if target is None or target.host == "any" or not target.port:
-        raise ProtocolRefusal("cross_lan_address_invalid", "Choose an explicit LAN address and port.")
-    return target
+def dial_target(pair: GatePair) -> LanAddress | SshTarget:
+    grant = pair.grant
+    if not isinstance(grant, TransportGrant) or not grant.matches(pair):
+        raise missing_grant()
+    if grant.name == "ssh" and isinstance(grant.target, SshTarget):
+        return grant.target
+    if grant.name == "direct" and isinstance(grant.target, DirectTarget):
+        host = grant.target.host
+        return LanAddress(host[1:-1] if host.startswith("[") else host, grant.target.port)
+    raise missing_grant()
 
 
 def _tcp_address(address: LanAddress):
@@ -161,24 +172,52 @@ class _Live:
 class LanTransport:
     """One local lifecycle owner for a cross root. Construction opens no sockets."""
 
-    def __init__(self, authority: LanAuthority, runtime: TlsRuntime):
+    def __init__(self, authority: LanAuthority, runtime: TlsRuntime, *, ssh_runtime=None, pair_material=None):
         self._authority, self._runtime = authority, runtime
+        self._ssh_runtime = ssh_runtime
+        self._pair_material = pair_material
         self._dummy = tuple(token_bytes(32) for _ in range(64))
         self._unauthenticated = BoundedSemaphore(16)
         self._authenticated = BoundedSemaphore(8)
         self._live: dict[TlsStream, _Live] = {}
+        self._carriers = {}
         self._guard = Lock()
+
+    def _gate_state(self, view):
+        if isinstance(view, GateState):
+            return view
+        if not isinstance(view, GateProjection) or self._pair_material is None:
+            raise _gate_unproved()
+        pairs = []
+        for entry in view.pairs:
+            grant = TransportGrant.from_activation(entry.activation)
+            root, identity = self._pair_material(entry.owner, entry.activation)
+            if (not isinstance(identity, TlsIdentity)
+                or sha256(identity.local_der).hexdigest() != entry.activation["local_der_sha256"]
+                or not compare_digest(identity.peer_der.hex(), entry.activation["peer_der"])):
+                raise _gate_unproved()
+            outbound = "S-to-T" if grant.role == "S" else "T-to-S"
+            inbound = "T-to-S" if grant.role == "S" else "S-to-T"
+            pairs.append(GatePair(entry.owner, grant.role, root, identity, None,
+                                  entry.counters[inbound].max_session,
+                                  entry.counters[outbound].outbound_min_next, grant))
+        return GateState(view.storage, tuple(pairs))
+
+    @contextmanager
+    def _gate_transaction(self):
+        with self._authority.gate_transaction() as view:
+            yield self._gate_state(view)
 
     def listen(self, address: LanAddress) -> LanListener:
         self._runtime.require()
-        with self._authority.gate_transaction() as gate:
+        with self._gate_transaction() as gate:
             gate.image()
             self._require_bind(address)
         if address.host == "any":
             family, target = socket.AF_INET6, ("::", address.port)
         else:
             family, target = _tcp_address(address)
-        with self._authority.gate_transaction() as gate:
+        with self._gate_transaction() as gate:
             gate.image()
             self._require_bind(address)
             stream = socket.socket(family, socket.SOCK_STREAM)
@@ -193,9 +232,9 @@ class LanTransport:
             bound = _bound_address(stream)
             endpoint = self._authority.register_listener(address, bound)
             listener = LanListener(self, stream, address, endpoint, bound)
-            with self._authority.gate_transaction() as gate:
+            with self._gate_transaction() as gate:
                 gate.image()
-                if not listener.current():
+                if listener.current() is not True:
                     raise _gate_unproved()
                 stream.listen(16)
                 stream.setblocking(False)
@@ -213,8 +252,8 @@ class LanTransport:
         try:
             prefix = read_exact(lambda size, expiry: raw_receive(raw, size, expiry), 64,
                                 min(deadline, accepted_at + 5))
-            with self._authority.gate_transaction() as gate:
-                if not listener.current():
+            with self._gate_transaction() as gate:
+                if listener.current() is not True:
                     return None
                 event = self._match_prefix(gate, prefix, listener)
             if event is None:
@@ -239,6 +278,9 @@ class LanTransport:
         if len(matches) != 1 or matches[0] is None:
             return None
         pair = matches[0]
+        if (pair.grant is None or not pair.grant.matches(pair)
+            or (pair.grant.name == "ssh") != isinstance(listener, StdioEndpoint)):
+            return None
         image = gate.image()
         _, high_water, _ = require_gate_owner(image, pair.owner, pair.inbound)
         if high_water == MAX_INTEGER or counter <= high_water:
@@ -248,24 +290,32 @@ class LanTransport:
         return _GateEvent(pair, "listener", counter, listener.endpoint, listener)
 
     def dial(self, capability: Capability, record_id: str, sender: str, deadline: float) -> LanSession:
-        self._runtime.require()
         jump_from = None
         for _ in range(2):
             remaining(deadline)
             attempt = self._authority.begin_local_dial(capability, record_id, sender)
             try:
+                self._runtime.require()
                 event, target = self._reserve(attempt, jump_from)
                 return self._connect(event, target, attempt, deadline)
             except SilentClose:
+                receipt = self._authority.finish_local_dial(attempt, "cross_peer_silent_close")
                 jump_from = event.counter
+            except ProtocolRefusal as exc:
+                if exc.code in DIAL_FAILURES:
+                    receipt = self._authority.finish_local_dial(attempt, exc.code, getattr(exc, "ssh_diagnostic", None))
+                    exc.refusal_detail = {"receipt_id": receipt, "outcome": "UNKNOWN"}
+                raise
             finally:
                 self._authority.discard_local_dial(attempt)
-        raise ProtocolRefusal("cross_peer_silent_close", "The peer closed before sending TLS bytes.")
+        refusal = ProtocolRefusal("cross_peer_silent_close", "The peer closed before sending TLS bytes.")
+        refusal.refusal_detail = {"outcome": "UNKNOWN", "receipt_id": receipt}
+        raise refusal
 
     def _reserve(self, attempt: LocalDial, jump_from: int | None) -> tuple[_GateEvent, LanAddress]:
         source, = decode_frames(attempt.outbound_frame)
         record, = decode_frames(attempt.attempt_frame)
-        with self._authority.gate_transaction() as gate:
+        with self._gate_transaction() as gate:
             if self._authority.dial_current(attempt) is not True:
                 raise _gate_unproved()
             image = gate.image()
@@ -285,29 +335,67 @@ class LanTransport:
         return _GateEvent(pair, "dialler", counter, record["id"]), target
 
     def _connect(self, event, target, attempt, deadline):
-        try:
-            family, address = _tcp_address(target)
-            raw = socket.socket(family, socket.SOCK_STREAM)
-            stream_id = token_hex(16)
-        except OSError as exc:
-            raise _unreachable() from exc
+        process = raw = None
         handed_off = False
         try:
-            raw.settimeout(remaining(deadline))
-            raw.connect(address)
+            tcp = None if isinstance(target, SshTarget) else _tcp_address(target)
+            with self._gate_transaction() as gate:
+                current = next((pair for pair in gate.pairs if pair.owner == event.pair.owner), None)
+                if current is None or self._authority.dial_current(attempt) is not True or dial_target(current) != target:
+                    raise _gate_unproved()
+                if tcp is None:
+                    if self._ssh_runtime is None:
+                        raise ProtocolRefusal("cross_runtime_unsupported", "The selected SSH client has not been qualified.")
+                    process = self._ssh_runtime.open(target, bootstrap=False)
+                    raw = process.stream
+                else:
+                    family, address = tcp
+                    raw = socket.socket(family, socket.SOCK_STREAM)
+                    raw.setblocking(False)
+                    result = raw.connect_ex(address)
+                    if result not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EINTR):
+                        raise _unreachable()
+                with self._guard:
+                    self._carriers[raw] = process or raw
+            if tcp is not None:
+                if not select.select([], [raw], [], remaining(deadline))[1] or raw.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    raise _unreachable()
             try:
                 raw_send(raw, gate_prefix(event.pair.outbound_key, event.counter), deadline)
             except (ConnectionResetError, BrokenPipeError) as exc:
                 raise SilentClose from exc
             tls = TlsStream(raw, event.pair.identity, server=False, deadline=min(deadline, monotonic() + 10))
-            session = self._publish(raw, tls, event, stream_id, dial=attempt)
+            session = self._publish(raw, tls, event, token_hex(16), dial=attempt)
             handed_off = True
             return session
-        except OSError as exc:
-            raise _unreachable() from exc
+        except (SilentClose, OSError, ValueError) as exc:
+            if process is not None:
+                result = process.outcome(min(deadline, monotonic() + 1))
+                if result.exit_status != 0:
+                    refusal = ProtocolRefusal("cross_transport_ssh_failed", "The selected SSH connection ended.")
+                    refusal.ssh_diagnostic = result
+                    raise refusal from None
+            if isinstance(exc, SilentClose):
+                raise
+            raise _unreachable() from None
         finally:
             if not handed_off:
-                raw.close()
+                if raw is not None:
+                    self._close_carrier(raw)
+
+    def _close_carrier(self, raw):
+        with self._guard:
+            owner = self._carriers.get(raw, raw)
+        owner.close()
+        with self._guard:
+            self._carriers.pop(raw, None)
+
+    def stop_outgoing(self):
+        """Teardown effect after the journal fences new dials, including handshakes in flight."""
+        with self._guard:
+            streams = tuple(self._carriers)
+        for stream in streams:
+            self._close_carrier(stream)
 
     def _publish(self, raw, tls, event, stream_id, *, dial=None):
         if not self._authenticated.acquire(blocking=False):
@@ -323,10 +411,14 @@ class LanTransport:
             live = _Live(raw, event, body)
             with self._guard:
                 self._live[tls] = live
-            opened = self._authority.open_authenticated(body.copy(), tls, dial=dial)
+            session = LanSession(self, raw, tls)
+            tls.permit_local_output = session._permit_local_output
+            tls.enqueue_local_output = session._enqueue_local_output
+            tls.check_local_output_inventory = session._check_local_output_inventory
+            session.opened = self._authority.open_authenticated(body.copy(), tls, dial=dial)
             with self._guard:
                 live.published = True
-            return LanSession(self, raw, tls, opened)
+            return session
         except BaseException:
             self._forget(tls)
             raise
@@ -347,13 +439,13 @@ class LanTransport:
         if live is None or live.body != proof or live.raw.fileno() < 0:
             return False
         event = live.event
-        if event.listener is not None and not event.listener.current():
+        if event.listener is not None and event.listener.current() is not True:
             return False
         try:
-            gate = self._authority.current_gate(existing_open=live.published)
+            gate = self._gate_state(self._authority.current_gate(existing_open=live.published))
             image = gate.image()
             pair = next((pair for pair in gate.pairs if pair.owner == event.pair.owner), None)
-            if (pair is None or pair.role != event.pair.role or pair.target != event.pair.target
+            if (pair is None or pair.role != event.pair.role or pair.grant != event.pair.grant
                 or not compare_digest(pair.root, event.pair.root)
                 or not compare_digest(pair.identity.local_der, event.pair.identity.local_der)
                 or not compare_digest(pair.identity.peer_der, stream.peer_der() or b"")):
@@ -374,6 +466,35 @@ def _bound_address(stream: socket.socket) -> LanAddress:
     if len(bound) == 4 and bound[3] and "%" not in host:
         host = f"{host}%{bound[3]}"
     return LanAddress(host, bound[1])
+
+
+class StdioEndpoint:
+    """The stdio process registers independently before the first protocol byte."""
+
+    def __init__(self, transport, journal, start_token, *, owner):
+        self._transport, self._journal, self._owner = transport, journal, owner
+        self.endpoint = journal.register_stdio(Capability("I", verb="endpoint_start"), start_token, owner=owner)
+
+    def current(self):
+        return self._journal.stdio_current(self.endpoint, owner=self._owner)
+
+    def accept_pipes(self, reader, writer, deadline):
+        stream = StdioStream(reader, writer)
+        session = None
+        try:
+            session = self.accept(stream, deadline)
+            return session
+        finally:
+            if session is None:
+                stream.close()
+
+    def accept(self, stream, deadline):
+        self._transport._runtime.require()
+        with self._transport._gate_transaction() as gate:
+            gate.image()
+            if self.current() is not True:
+                raise _gate_unproved()
+        return self._transport._accept(self, stream, token_hex(16), monotonic(), deadline)
 
 
 class LanListener:
@@ -420,9 +541,12 @@ class LanSession:
     transport does not interpret or dispatch frames.
     """
 
-    def __init__(self, transport, raw, stream, opened):
+    def __init__(self, transport, raw, stream):
         self._transport, self._raw, self._stream = transport, raw, stream
-        self.opened, self.tls = opened, stream.evidence
+        self.tls = stream.evidence
+        self._output_direction = None
+        self._output_frame = None
+        self._output_inventory = None
         now = monotonic()
         self._ends = now + 1800
         self._idle = now + 60
@@ -432,6 +556,26 @@ class LanSession:
 
     def __exit__(self, *args):
         self.close()
+
+    def _permit_local_output(self, direction: str) -> bool:
+        return self._output_direction == direction and self._output_frame is None
+
+    def _check_local_output_inventory(self, journal_id, records) -> bool:
+        return self._output_inventory is not None and self._output_inventory(journal_id, records)
+
+    def _enqueue_local_output(self, frame: bytes) -> bool:
+        size = int.from_bytes(frame[:4], "big")
+        if self._output_direction is None or self._output_frame is not None or not 0 < size <= _MAX_FRAME:
+            return False
+        if len(frame) != size + 4:
+            return False
+        self._output_frame = frame[4:]
+        return True
+
+    def _flush_local_output(self, deadline: float) -> None:
+        frame = self._output_frame
+        self._output_frame = self._output_direction = self._output_inventory = None
+        self._send_frame(frame, deadline)
 
     def _deadline(self, deadline: float) -> float:
         return min(deadline, self._ends, self._idle, monotonic() + 10)
@@ -459,6 +603,34 @@ class LanSession:
             raise
 
     def close(self) -> None:
-        self._raw.close()
-        if self._transport._forget(self._stream):
-            self._transport._authority.close_authenticated(self.opened)
+        self._output_frame = self._output_direction = self._output_inventory = None
+        try:
+            self._transport._close_carrier(self._raw)
+        finally:
+            if self._transport._forget(self._stream):
+                self._transport._authority.close_authenticated(self.opened)
+
+
+def join_channel(target, deadline, *, cert, key, runtime, ssh_runtime=None, password=None):
+    """Open the joining role's bootstrap stream for its just-attended local choice."""
+    from .cross_lan_tls import SshPairChannel
+
+    runtime.require()
+    remaining(deadline)
+    if type(target) is SshTarget:
+        if ssh_runtime is None:
+            raise ProtocolRefusal("cross_runtime_unsupported", "The selected SSH client has not been qualified.")
+        process = ssh_runtime.open(target, bootstrap=True)
+        return SshPairChannel(process, cert, key, runtime, password=password)
+    if type(target) is not DirectTarget:
+        raise missing_grant()
+    host = target.host[1:-1] if target.host.startswith("[") else target.host
+    family, address = _tcp_address(LanAddress(host, target.port))
+    stream = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        stream.settimeout(remaining(deadline))
+        stream.connect(address)
+        return LanPairChannel(stream, "T", cert, key, runtime, password=password)
+    except BaseException:
+        stream.close()
+        raise

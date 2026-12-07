@@ -61,6 +61,18 @@ class ReplaySnapshotTests(unittest.TestCase):
 
         self.assertEqual(expected, actual)
 
+    def test_materialized_events_keep_the_summary_read_boundary(self) -> None:
+        first = self.append_denial(0, "2026-08-01T12:00:00.000Z")
+        ReplayTimeline.from_root(self.root)
+        warm = ReplayTimeline.from_root(self.root).artifact()
+
+        self.append_denial(1, "2026-08-01T12:01:00.000Z")
+        artifact = warm.materialized()
+
+        self.assertEqual(artifact["counts"]["denial"], 1)
+        self.assertEqual(artifact["duration_ms"], 0)
+        self.assertEqual([first["id"]], [event["record_id"] for event in artifact["events"]])
+
     def test_last_source_tail_appends_under_ordinal_not_hostile_time(self) -> None:
         first = self.append_denial(0, "2036-01-01T00:00:00.000Z")
         before = render_replay_plain(ReplayTimeline.from_root(self.root).artifact())
@@ -70,7 +82,8 @@ class ReplaySnapshotTests(unittest.TestCase):
             "floati.replay._read_full_timeline",
             side_effect=AssertionError("denial tail performed a full scan"),
         ):
-            artifact = ReplayTimeline.from_root(self.root).artifact()
+            timeline = ReplayTimeline.from_root(self.root)
+            artifact = timeline.artifact()
             after = render_replay_plain(artifact)
 
         self.assertGreater(len(after), len(before))
@@ -81,6 +94,10 @@ class ReplaySnapshotTests(unittest.TestCase):
             [event["record_id"] for event in events],
         )
         self.assertEqual([1, 2], [event["source_ordinal"] for event in events])
+        from floati.replay import _read_full_timeline
+
+        self.assertEqual(timeline.source_ordinals, _read_full_timeline(self.root).source_ordinals)
+        self.assertEqual(timeline.source_ordinals["receipts/denials.jsonl"], 2)
         self.assertEqual(sorted(event["elapsed_ms"] for event in events), [event["elapsed_ms"] for event in events])
 
 

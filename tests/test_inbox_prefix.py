@@ -81,6 +81,176 @@ class InboxPrefixTests(StableSourceFixture, unittest.TestCase):
         shown, _receipt = self.observed_present()
         self.assertEqual([first["id"], second["id"]], [row["id"] for row in shown])
 
+    def test_warm_send_reads_bounded_event_bytes_with_two_rolled_archives(self):
+        from floati import inbox_prefix, send_prefix
+        from floati.bus_epoch import LEDGER_POLICY_RELATIVE
+        from floati.epoch_rotation import maintenance
+        from floati.framing import encode_frame
+        from floati.ids import uuid7_hex
+        from floati.snapshot import epoch_history
+        from types import SimpleNamespace
+
+        self.send()
+        envelope, readiness = self.log.strict_event_records()
+
+        def fill(start, stop):
+            with self.log.path.open("ab") as stream:
+                for number in range(start, stop):
+                    key = "history-" + str(number)
+                    message_id = "msg-" + uuid7_hex()
+                    stream.write(encode_frame(dict(envelope, id=message_id, idempotency_key=key)))
+                    stream.write(encode_frame(dict(readiness, id="send-readiness-" + uuid7_hex(),
+                        envelope_id=message_id, idempotency_key=key)))
+
+        def roll(carry):
+            def plan(_root, payloads):
+                source = next(raw for path, _plane, raw in payloads if path == "events.jsonl")
+                tail = b"".join(source.splitlines(keepends=True)[-2 * carry:]) if carry else b""
+                return SimpleNamespace(live_payloads=(("events.jsonl", "events", tail),))
+
+            # Select the fixture's carry in one batch. The native maintenance,
+            # archive receipts and source identities are measured normally.
+            policy = self.root.resolve_relative(LEDGER_POLICY_RELATIVE)
+            policy.parent.mkdir(exist_ok=True)
+            policy.write_text(json.dumps({"schema_version": 0, "max_bytes": 1, "max_age_days": 7}))
+            try:
+                with patch("floati.epoch_carry.build_carry_plan", side_effect=plan):
+                    result = maintenance(self.root, actor="sender", trigger="send")
+                self.assertEqual("rotated", result["action"])
+            finally:
+                policy.unlink()
+
+        def measure():
+            # The send index has its own explicit preparation contract.
+            self.assertIsNotNone(send_prefix.warm(self.root))
+            with self.log.path.open("rb") as stream:
+                age_anchor = len(stream.readline())
+            reads = []
+            for _ in range(2):
+                with IOProbe(self.root.tenant_home) as probe:
+                    receipt = self.send()
+                probe.assert_complete()
+                self.assertEqual("message_envelope", receipt["message"]["kind"])
+                reads.append(sum(size for path, size in probe.read_bytes_by_path.items()
+                    if path == "events.jsonl" or path.startswith("archive-")))
+            return reads, age_anchor
+
+        fill(1, 600)
+        self.assertIsNotNone(inbox_prefix.warm(self.root))
+        base_reads, base_anchor = measure()
+        fill(600, 3600)
+        roll(0)
+        fill(3600, 9198)
+        self.assertIsNotNone(inbox_prefix.warm(self.root))
+        roll(1900)
+        self.assertEqual(2, len(epoch_history(self.root)))
+        rolled_reads, rolled_anchor = measure()
+        print("warm send event bytes", base_reads, rolled_reads,
+            "age anchor bytes", base_anchor, rolled_anchor)
+        self.assertLessEqual(max(base_reads), base_anchor)
+        self.assertLessEqual(max(rolled_reads), rolled_anchor)
+
+    def roll(self, key):
+        from datetime import datetime, timezone
+
+        from floati.bus_epoch import ROLL_AUTHORITY_SUBJECT, roll_bus_epoch
+        from floati.planes import AuthorityGrantStore
+
+        if key == "first":
+            AuthorityGrantStore(self.root).grant_exact(
+                ROLL_AUTHORITY_SUBJECT, "sender", 1, datetime.now(timezone.utc))
+        return roll_bus_epoch(self.root, actor="sender", idempotency_key=key)["receipt"]
+
+    def test_mutated_or_truncated_archive_invalidates_the_warm_prefix(self):
+        from floati import inbox_prefix
+
+        self.send()
+        self.assertIsNotNone(inbox_prefix.warm(self.root))
+        archive = Path(self.roll("first")["archive_path"]) / "events.jsonl"
+        pending = self.send()
+        exact = archive.read_bytes()
+        prior = archive.stat()
+        changed = exact.replace(b"recipient index property", b"recipient index propertY", 1)
+        self.assertNotEqual(exact, changed)
+        for mutation, contents in (("same-size mutation", changed), ("truncation", exact[:-1])):
+            with self.subTest(mutation=mutation):
+                self.assertIsNotNone(inbox_prefix.warm(self.root))
+                archive.write_bytes(contents)
+                os.utime(archive, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+                with IOProbe(self.root.tenant_home) as probe:
+                    self.assertIsNone(inbox_prefix.warm(self.root))
+                probe.assert_complete()
+                self.assertGreaterEqual(probe.read_bytes_by_path.get("events.jsonl", 0),
+                    self.log.path.stat().st_size)
+                self.assertEqual([pending["id"]], self.log.unacked_ids("recipient"))
+                archive.write_bytes(exact)
+        self.assertIsNotNone(inbox_prefix.warm(self.root))
+        replacement = archive.with_suffix(".replacement")
+        replacement.write_bytes(exact)
+        os.utime(replacement, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+        os.replace(replacement, archive)
+        with IOProbe(self.root.tenant_home) as probe:
+            self.assertIsNotNone(inbox_prefix.warm(self.root))
+        probe.assert_complete()
+        self.assertGreaterEqual(probe.read_bytes_by_path.get("events.jsonl", 0),
+            self.log.path.stat().st_size)
+
+    def test_native_roll_invalidates_prior_membership_and_seals_new_event_cut(self):
+        from floati import inbox_prefix
+
+        archived = self.send()
+        self.assertIsNotNone(inbox_prefix.warm(self.root))
+        first = self.roll("first")
+        live = self.send()
+        bank = inbox_prefix.InboxPrefix(self.root, read_only=True)
+        bank.load()
+        self.assertEqual(first["id"], bank.get("first", inbox_prefix.FIRST)["id"])
+        self.assertIsNone(bank.get("message", archived["id"]))
+        self.assertEqual(live["id"], bank.get("message", live["id"])["id"])
+
+        second = self.roll("second")
+        with self.assertRaises(inbox_prefix.send_prefix.CacheMiss):
+            bank._assert_current()
+        self.assertIsNotNone(inbox_prefix.warm(self.root))
+        current = inbox_prefix.InboxPrefix(self.root, read_only=True)
+        current.load()
+        self.assertEqual(second["id"], current.get("first", inbox_prefix.FIRST)["id"])
+        self.assertIsNone(current.get("message", live["id"]))
+        self.assertEqual([], self.log.unacked_ids("recipient"))
+
+    def test_first_frame_from_generic_append_cannot_certify_unchecked_archive(self):
+        from floati import inbox_prefix, jsonl
+        from floati.events import EVENT_KINDS
+
+        self.send()
+        roll = self.roll("first")
+        self.log.path.write_bytes(b"")
+        self.assertIsNotNone(inbox_prefix.warm(self.root))
+        jsonl.transact(self.root, self.log.relative_path, lambda _rows: (None, roll),
+            allowed_kinds=EVENT_KINDS)
+        archive = Path(roll["archive_path"]) / "events.jsonl"
+        archive.write_bytes(archive.read_bytes()[:-1])
+        self.assertIsNone(inbox_prefix.warm(self.root))
+
+    def test_corrupt_rolled_checkpoint_requires_a_full_rebuild(self):
+        from floati import inbox_prefix
+
+        self.send()
+        self.assertIsNotNone(inbox_prefix.warm(self.root))
+        self.roll("first")
+        pending = self.send()
+        checkpoint = self.root.tenant_home / inbox_prefix.CACHE_NAME / "checkpoint.json"
+        checkpoint.write_bytes(checkpoint.read_bytes()[:20])
+        with IOProbe(self.root.tenant_home) as probe:
+            shown, _receipt = self.log.present("recipient")
+            self.assertEqual([pending["id"]], [row["id"] for row in shown])
+        probe.assert_complete()
+        self.assertGreaterEqual(probe.read_bytes_by_path.get("events.jsonl", 0),
+            self.log.path.stat().st_size)
+        bank = inbox_prefix.InboxPrefix(self.root, read_only=True)
+        bank.load()
+        self.assertEqual(pending["id"], bank.get("message", pending["id"])["id"])
+
     def test_unacked_ids_uses_the_verified_recipient_prefix_across_mail_planes(self):
         acknowledged = self.send()
         self.log.present("recipient")

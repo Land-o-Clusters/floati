@@ -17,7 +17,7 @@ def help_for(arguments: Sequence[str]) -> Optional[str]:
     if '--help' not in arguments:
         return None
     import argparse
-    from .cli import _parser
+    from .cli import _package_install, _runtime_parser
     from .errors import ProtocolRefusal
 
     class Requested(Exception):
@@ -30,7 +30,7 @@ def help_for(arguments: Sequence[str]) -> Optional[str]:
 
     # Use argparse's own token roles: ancestor option values and leaf positional
     # arguments cannot masquerade as child command names. Handlers are never run.
-    parser = _parser()
+    parser = _runtime_parser()
     def attach(current, topic):
         current.add_argument('--help', action=HelpAction, nargs=0, const=topic)
         for action in current._actions:
@@ -42,6 +42,10 @@ def help_for(arguments: Sequence[str]) -> Optional[str]:
     try:
         parser.parse_args(list(arguments))
     except Requested as requested:
+        if _package_install() and requested.topic == "doctor":
+            from .command_codegen import help_pages
+
+            return help_pages(_runtime_parser())["doctor"]
         return HELP.get(requested.topic)
     except ProtocolRefusal:
         return None

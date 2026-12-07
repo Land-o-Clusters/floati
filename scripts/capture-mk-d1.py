@@ -121,7 +121,8 @@ def _pin_capture_clock(moment: datetime, id_factory) -> None:
     the shared capture id scope does not list, so it is pinned here too.
     """
 
-    stamp = moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    def frozen_utc_now(*, timespec="milliseconds"):
+        return moment.isoformat(timespec=timespec).replace("+00:00", "Z")
 
     class FrozenDatetime(datetime):
         @classmethod
@@ -131,8 +132,8 @@ def _pin_capture_clock(moment: datetime, id_factory) -> None:
             return cls.fromtimestamp(moment.timestamp())
 
     pins = (
-        (events_module, "utc_now", lambda: stamp),
-        (registry_module, "utc_now", lambda: stamp),
+        (events_module, "utc_now", frozen_utc_now),
+        (registry_module, "utc_now", frozen_utc_now),
         (cursor_module, "datetime", FrozenDatetime),
         (cursor_module, "uuid7_hex", id_factory),
     )

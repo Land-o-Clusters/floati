@@ -85,8 +85,40 @@ REQUIRED_ROUTINE = frozenset([
     "confluence bundle",
     "intake scan",
     "intake show",
-    "intake preview"
+    "intake preview",
+    "who",
+    "needs show",
+    "needs file",
+    "needs close",
+    "needs admission",
+    "quiet show",
+    "quiet status",
+    "checkout-liveness",
+    "dispatch show",
+    "work handoff show",
+    "ask",
+    "dispatch brief",
+    "hold inbound show",
+    "replay",
 ])
+REVIEWED_OUT = frozenset({
+    "dispatch close",
+    "dispatch record",
+    "dispatch return",
+    "hold inbound start",
+    "needs budget",
+    "needs observe",
+    "needs read",
+    "needs release",
+    "overlap observe",
+    "quiet release",
+    "quiet run",
+    "territory declare",
+    "territory preview",
+    "territory release",
+    "territory show",
+    "work handoff record",
+})
 NONROUTINE = frozenset([
     "work notify",
     "hook relay",
@@ -147,24 +179,24 @@ class BusScaleRefreshPopulationTests(unittest.TestCase):
         changed = {**scope["inventory"], "work add": dict(work_add, public=False)}
         self.assertIn("work add", commands.classify_contract(changed)["unknown"])
         # The stopped-intent resolution grammar is frozen by its own amendment
-        # and the command keeps its pending workload disposition.
+        # and the command carries its reviewed OUT disposition.
         quiet = {option for arg in scope["inventory"]["quiet release"]["arguments"]
                  for option in arg["option_strings"]}
         self.assertTrue({"--resolve-pid", "--start-token"} <= quiet)
-        self.assertTrue(scope["excluded"]["quiet release"].startswith("Native workload pending. "))
+        self.assertTrue(scope["excluded"]["quiet release"].startswith("Out of bus-scale scope:"))
         amendment = json.loads(commands._TRAIN_AMENDMENT.read_bytes())
-        pending = {" ".join(row["path"]) for row in amendment["commands"]} - {"work add"}
-        self.assertEqual(EXECUTABLE_COUNT + 8 + len(pending), len(scope["inventory"]))
+        amended_paths = {" ".join(row["path"]) for row in amendment["commands"]} - {"work add"}
+        pairing_admin = {"cross pair show", "cross pair join"}
+        self.assertEqual(EXECUTABLE_COUNT + 10 + len(amended_paths) + len(pairing_admin), len(scope["inventory"]))
         admin = commands.classify_contract(scope["inventory"])["administration"]
-        self.assertEqual(ADMINISTRATION_COUNT + 6, len(admin))
-        self.assertTrue({"cross enable", "cross disable"} <= set(admin))
+        self.assertEqual(ADMINISTRATION_COUNT + 8 + len(pairing_admin), len(admin))
+        self.assertTrue({"cross enable", "cross disable", "cross endpoint", "cross pair relay"}
+                        | pairing_admin <= set(admin))
         self.assertIn("setup", admin)
         self.assertIn("seat retire", admin)
-        self.assertEqual(NONROUTINE | pending | set(admin) | {"ask", "replay", "who"},
-                         set(scope["excluded"]))
-        for path in ("ask", "replay"):
-            with self.subTest(path=path):
-                self.assertTrue(scope["excluded"][path].startswith("Native workload pending. "))
+        self.assertEqual(NONROUTINE | REVIEWED_OUT | set(admin), set(scope["excluded"]))
+        self.assertEqual(set(), {path for path, reason in scope["excluded"].items()
+                                 if reason.startswith("Native workload pending. ")})
         self.assertFalse(REQUIRED_ROUTINE & set(scope["excluded"]))
         self.assertEqual(set(scope["inventory"]), REQUIRED_ROUTINE | {"wake daemon serve"} | set(scope["excluded"]))
 
@@ -176,6 +208,35 @@ class BusScaleRefreshPopulationTests(unittest.TestCase):
 
 
 class BusScaleAm7PopulationTests(unittest.TestCase):
+    def test_served_tools_all_bind_native_workloads(self):
+        parser = _parser()
+        expected = {
+            tool["name"] for tool in project_mcp_surface(parser)["tools"]
+        }
+        try:
+            bindings = workloads.mcp_tool_bindings(parser)
+        except ValueError as error:
+            self.fail(str(error))
+        self.assertEqual(expected, {binding["tool"] for binding in bindings["tools"]})
+
+    def test_reviewed_out_paths_do_not_have_mcp_bindings(self):
+        parser = _parser()
+        served = {
+            " ".join(tool["_meta"]["floati"]["commandPath"])
+            for tool in project_mcp_surface(parser)["tools"]
+        }
+        self.assertEqual(set(), served & REVIEWED_OUT, "OUT paths cannot be served through MCP")
+        scope = workloads.scope_contract(parser)
+        out = {path for path, reason in scope["excluded"].items()
+               if reason.startswith("Out of bus-scale scope:")}
+        self.assertEqual(REVIEWED_OUT, out)
+        path = "quiet release"
+        self.assertIn(path, out)
+        tool = {"_meta": {"floati": {"commandPath": path.split()}}}
+        with patch.object(workloads, "project_mcp_surface", return_value={"tools": [tool]}):
+            with self.assertRaisesRegex(ValueError, r"OUT path is served through MCP: quiet release$"):
+                workloads.mcp_tool_bindings(parser)
+
     def test_per_wake_callback_has_an_actual_native_command_case(self):
         self.assertIn("wake-callback", {row["command"] for row in workloads._CASES.values()})
 
@@ -187,26 +248,11 @@ class BusScaleAm7PopulationTests(unittest.TestCase):
         parser = _parser()
         native_paths = {row["command"] for row in workloads._CASES.values()}
         tools = project_mcp_surface(parser)["tools"]
-        def command(tool):
-            return " ".join(tool["_meta"]["floati"]["commandPath"])
-
-        pending = {command(tool) for tool in tools if command(tool) not in native_paths}
-        self.assertEqual({
-            "ask", "who",
-            "checkout-liveness", "dispatch show", "needs admission", "needs close",
-            "needs file", "needs show", "quiet show", "quiet status", "work handoff show",
-        }, pending)
-        with self.assertRaisesRegex(ValueError, "served MCP tool has no measured native implementation"):
-            workloads.mcp_tool_bindings(parser)
-        # Another unmeasured tool must not produce the refusal on ask's behalf.
-        ask_tools = [tool for tool in tools if command(tool) == "ask"]
-        with patch.object(workloads, "project_mcp_surface", return_value={"tools": ask_tools}):
-            with self.assertRaisesRegex(ValueError, r"implementation: ask$"):
+        tool = {"_meta": {"floati": {"commandPath": ["work", "notify"]}}}
+        with patch.object(workloads, "project_mcp_surface", return_value={"tools": [tool]}):
+            with self.assertRaisesRegex(ValueError, r"implementation: work notify$"):
                 workloads.mcp_tool_bindings(parser)
-        # The previously covered tools still bind their actual native handlers.
-        tools = [tool for tool in tools if command(tool) not in pending]
-        with patch.object(workloads, "project_mcp_surface", return_value={"tools": tools}):
-            bindings = workloads.mcp_tool_bindings(parser)
+        bindings = workloads.mcp_tool_bindings(parser)
         self.assertEqual(CURRENT_SOURCE, bindings["source_sha"])
         self.assertEqual({tool["name"] for tool in tools}, {row["tool"] for row in bindings["tools"]})
         self.assertEqual(len(tools), len(bindings["tools"]))

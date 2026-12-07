@@ -39,6 +39,7 @@ import subprocess
 
 from .headless_template import HarnessProfile, HeadlessProfileAdapter
 from ..errors import ProtocolRefusal
+from ..zcode_conformance_receipt import DEFAULT_COMMAND as _DEFAULT_COMMAND
 
 
 def _packaged_resources(entry: Path):
@@ -183,10 +184,6 @@ def zcode_launch_environment(entry: Path):
     return environment
 
 
-_DEFAULT_COMMAND = (
-    '/opt/homebrew/bin/node',
-    '/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs',
-)
 _PROFILE = HarnessProfile(
     name="zcode",
     command=_DEFAULT_COMMAND,

@@ -89,11 +89,9 @@ class SendReceipt(dict):
         return isinstance(message, Mapping) and message == other
 
 
-def _send_observed_at(now: Optional[datetime]) -> str:
+def _send_observed_at(now: datetime) -> str:
     """Use one valid operation instant for leased sends and their envelope."""
 
-    if now is None:
-        return utc_now()
     if (
         not isinstance(now, datetime)
         or now.tzinfo is None
@@ -107,13 +105,12 @@ def _send_observed_at(now: Optional[datetime]) -> str:
     )
 
 
-def _parse_receipt_time(stamp: str) -> datetime:
-    """Parse one registry UTC-milliseconds stamp back into an aware instant."""
-
-    parsed = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ProtocolRefusal("time_invalid", "receipt stamps must be aware")
-    return parsed.astimezone(timezone.utc)
+def _receipt_observation() -> tuple[datetime, str]:
+    """Sample an exact clock and derive a timestamp for the durable receipt."""
+    stamp = utc_now(timespec="microseconds")
+    current = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    formatted = _send_observed_at(current)
+    return current, formatted if "." in stamp else stamp
 
 
 def _validate_ask_event(
@@ -812,9 +809,10 @@ class EventLog:
                     durable, saved_readiness = replay
                 else:
                     if observed_at is None:
-                        observed_at = _send_observed_at(None)
+                        operation_now, observed_at = _receipt_observation()
+                    else:
+                        operation_now = now
                     envelope["timestamp"] = observed_at
-                    operation_now = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
                     self.registry.require_protocol_lease(sender, now=operation_now, act="send by sender")
                     self.registry.require_protocol_lease(
                         recipient, now=operation_now, act="send to recipient"
@@ -824,7 +822,7 @@ class EventLog:
                         if launcher is not None:
                             launcher_tail = (launcher,)
                     readiness = RecipientReadiness._observe_already_guarded(
-                        self.root, recipient, observed_at=observed_at,
+                        self.root, recipient, observed_at=observed_at, now=operation_now,
                     ).artifact()
                     observation = {
                         "schema_version": 1,
@@ -1253,11 +1251,11 @@ class EventLog:
             # This private bridge query has not flushed its output.  Return
             # the real messages and no receipt; a pending batch is not one.
             return None
-        stamp = utc_now()
+        current, stamp = _receipt_observation()
         from .presenter_liveness import presenter_evidence
 
         evidence = {"shown": True} if proof is not None else presenter_evidence(
-            self.root, recipient, now=_parse_receipt_time(stamp)
+            self.root, recipient, now=current
         )
         from .claude_inbox import delivery_fallbacks
         diagnostic = delivery_fallbacks(self.root, recipient,

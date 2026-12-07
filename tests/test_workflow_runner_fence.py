@@ -10,6 +10,10 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import os
+import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,6 +30,11 @@ from tests.private_artifacts import require_private_artifact
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ".github/workflows/probe.yml"
+MODERN_SELFTEST_TRIGGERS = {
+    "schedule": [{"cron": "17 6 * * *"}],
+    "push": {"tags": ["v*"]},
+    "workflow_dispatch": None,
+}
 
 
 def harbor_runner_label():
@@ -238,7 +247,7 @@ HARBOR_MAC_PARALLEL_LIVE = (
     "        run: |\n"
     "          set -euo pipefail\n"
     "          output=\"$(realpath \"$RUNNER_TEMP\")/floati-selftest-parallel\"\n"
-    "          python3 -m floati.selftest --workers 8 --output \"$output\"\n"
+    "          python3 -m floati.selftest --workers 4 --output \"$output\"\n"
 )
 
 # (from-481afae4, to-live, what it is) — the whole substitution set, in one
@@ -638,6 +647,74 @@ class WorkflowRunnerFenceTests(unittest.TestCase):
         self.assertEqual([], scan_workflow_source(relative, text))
         self.assertIn("AUTHORED ON THE HARBOR", text)
         self.assertIn("github.repository == 'Land-o-Clusters/floati'", text)
+        modern = ".github/workflows/selftest-modern.yml"
+        modern_text = (REPOSITORY_ROOT / modern).read_text(encoding="utf-8")
+        self.assertEqual([], scan_workflow_source(modern, modern_text))
+        workflow = load_workflow(modern_text)
+        self.assertEqual(MODERN_SELFTEST_TRIGGERS, workflow["on"])
+        self.assertEqual(
+            "github.repository == 'Land-o-Clusters/floati'",
+            workflow["jobs"]["full-selftest"]["if"],
+        )
+
+    def test_pypi_workflow_has_only_hosted_linux_and_tag_pushes(self) -> None:
+        relative = ".github/workflows/publish-pypi.yml"
+        path = REPOSITORY_ROOT / relative
+        self.assertTrue(path.is_file(), "The reviewed PyPI workflow must exist.")
+        source = path.read_text(encoding="utf-8")
+        self.assertEqual([], scan_workflow_source(relative, source))
+        workflow = load_workflow(source)
+        self.assertEqual({"push": {"tags": ["v*"]}}, workflow["on"])
+        self.assertEqual({"contents": "read"}, workflow["permissions"])
+        build, publish = (workflow["jobs"][job] for job in ("build", "publish"))
+        self.assertNotIn("permissions", build)
+        self.assertEqual("build", publish["needs"])
+        self.assertEqual("pypi", publish["environment"]["name"])
+        self.assertEqual({"id-token": "write"}, publish["permissions"])
+        for job in workflow["jobs"].values():
+            self.assertIn(job["runs-on"], ALLOWED_RUNNER_LABELS)
+            for step in job["steps"]:
+                if "uses" in step:
+                    self.assertRegex(step["uses"], r"^[^@]+@[0-9a-f]{40}$")
+
+    def test_pypi_workflow_rejects_a_tag_that_disagrees_with_the_package(self) -> None:
+        path = REPOSITORY_ROOT / ".github/workflows/publish-pypi.yml"
+        self.assertTrue(path.is_file(), "The tag check must run in the PyPI workflow.")
+        steps = load_workflow(path.read_text(encoding="utf-8"))["jobs"]["build"]["steps"]
+        first_shell_step = next(step for step in steps if "run" in step)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "floati"\nversion = "7.8.9"\n', encoding="utf-8"
+            )
+            python = root / "python"
+            python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+            python.chmod(0o700)
+            for tag, expected_exit in (("v7.8.9", 0), ("v7.8.8", 1)):
+                with self.subTest(tag=tag):
+                    result = subprocess.run(
+                        ["/bin/bash", "-eo", "pipefail", "-c", first_shell_step["run"]],
+                        cwd=root,
+                        env=dict(os.environ, GITHUB_REF_NAME=tag, PATH=f"{root}:/usr/bin:/bin",
+                                 PYTHONPATH=str(REPOSITORY_ROOT)),
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(expected_exit, result.returncode, result.stderr)
+                    if expected_exit:
+                        self.assertIn("v7.8.9", result.stderr)
+                        self.assertIn(tag, result.stderr)
+
+    def test_pypi_workflow_installs_exact_build_tool_versions(self) -> None:
+        path = REPOSITORY_ROOT / ".github/workflows/publish-pypi.yml"
+        steps = load_workflow(path.read_text(encoding="utf-8"))["jobs"]["build"]["steps"]
+        install, = [
+            line for step in steps for line in step.get("run", "").splitlines()
+            if "pip install" in line
+        ]
+        self.assertRegex(
+            install,
+            r"^python -m pip install build==[0-9]+\.[0-9]+\.[0-9]+ twine==[0-9]+\.[0-9]+\.[0-9]+$",
+        )
 
     def test_every_workflow_in_this_tree_passes_or_is_private(self) -> None:
         """The harbor's own tree is scanned, so a new unhosted workflow reds here."""
@@ -692,6 +769,12 @@ class WorkflowRunnerFenceTests(unittest.TestCase):
             hashlib.sha256(diff.encode()).hexdigest(),
             "harbor workflow moved beyond the reviewed hosted Linux changes",
         )
+        modern = REPOSITORY_ROOT / ".github/workflows/harbor-selftest-modern.yml"
+        self.assertEqual(
+            "9748805ef11900dfc78e5a0e1f243171c1754e35fdcaeced1e234e58692d4839",
+            hashlib.sha256(modern.read_bytes()).hexdigest(),
+            "modern Harbor workflow moved beyond the reviewed standalone definition",
+        )
 
     def test_hosted_linux_shards_and_verdict_are_reserved_for_main_pushes(self) -> None:
         relative = ".github/workflows/harbor-selftest.yml"
@@ -704,7 +787,7 @@ class WorkflowRunnerFenceTests(unittest.TestCase):
         expected_matrix = "${{ fromJSON((" + main_push + ") && '[1,2,3,4,5,6]' || '[0]') }}"
         expected_verdict = "${{ !cancelled() && (" + main_push + ") }}"
         with self.subTest(route="linux matrix"):
-            self.assertEqual(expected_matrix, linux["strategy"]["matrix"]["shard"])
+            self.assertEqual({"shard": expected_matrix}, linux["strategy"]["matrix"])
         with self.subTest(route="runner selection"):
             labels = json.dumps(["self-hosted", "Linux", "X64", harbor_runner_label()],
                                 separators=(",", ":"))
@@ -719,6 +802,24 @@ class WorkflowRunnerFenceTests(unittest.TestCase):
         with self.subTest(route="single-runner receipt"):
             step, = [step for step in linux["steps"] if step.get("if") == "matrix.shard == 0"]
             self.assertIn("scripts/verify-ci-shards.py --shards 1", step["run"])
+
+        modern_path = REPOSITORY_ROOT / ".github/workflows/harbor-selftest-modern.yml"
+        modern = load_workflow(modern_path.read_text(encoding="utf-8"))
+        with self.subTest(route="modern trigger excludes branch pushes"):
+            self.assertEqual(MODERN_SELFTEST_TRIGGERS, modern["on"])
+        modern_linux = modern["jobs"]["linux-selftest"]
+        modern_verdict = modern["jobs"]["linux-selftest-verdict"]
+        self.assertEqual("ubuntu-24.04", modern_linux["runs-on"])
+        self.assertEqual("ubuntu-24.04", modern_verdict["runs-on"])
+        self.assertEqual(
+            {"shard": [1, 2, 3, 4, 5, 6], "python": ["3.12.13", "3.13.18"]},
+            modern_linux["strategy"]["matrix"],
+        )
+        self.assertEqual(
+            {"python": ["3.12.13", "3.13.18"]}, modern_verdict["strategy"]["matrix"]
+        )
+        self.assertEqual("linux-selftest", modern_verdict["needs"])
+        self.assertEqual("${{ !cancelled() }}", modern_verdict["if"])
 
     def test_harbor_selftest_legs_pass_worker_counts_on_the_same_runners(self) -> None:
         """Both artifact legs call the parallel selftest; hosted macOS stays refused.
@@ -761,7 +862,7 @@ class WorkflowRunnerFenceTests(unittest.TestCase):
             linux_step.index("-gt 8"),
             linux_step.index("python3 -m floati.selftest"),
         )
-        self.assertRegex(mac_step, r"--workers\s+8\b")
+        self.assertRegex(mac_step, r"--workers\s+4\b")
         self.assertNotIn("nproc", mac_step)
 
 

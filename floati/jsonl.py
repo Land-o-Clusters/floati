@@ -865,6 +865,54 @@ def _transact_worker_receipt(authority, record, prepare):
     return record
 
 
+def _transact_ask_records(authority, decide, *, question_id, keys, digest_required, before_append):
+    """Append ask records from a certified live selection, or leave it to native replay."""
+    from .cut_prefix import prepare_append as prepare_cut, advance as advance_cut
+    from .inbox_prefix import select_ask, advance as advance_inbox
+    from .records import ASK_RECORD_KINDS
+    from .send_prefix import _CACHE_ERRORS
+
+    relative = Path("events.jsonl")
+    path, tenant = _resolve(authority, relative, write=True)
+    lock, coordinate = _lock_beside(path, relative)
+    with _epoch_writer_guard(authority, relative, path=path):
+        selection = select_ask(authority, question_id=question_id, keys=keys, digest_required=digest_required)
+        if selection is None:
+            return None
+        prefix, prior, digest = selection
+        with _locked_path(lock, exclusive=True, relative=coordinate):
+            try:
+                prefix.check_sources()
+                prefix._assert_current()
+            except _CACHE_ERRORS:
+                return None
+            result, batch = decide(prior, digest)
+            if not batch:
+                return (result,)
+            if prefix.payload["count"] + len(batch) > MAX_LEDGER_RECORDS:
+                raise ProtocolRefusal("ledger_record_limit",
+                    f"ledger maximum is {MAX_LEDGER_RECORDS} records")
+            encoded = [_encode_record(row, tenant, ASK_RECORD_KINDS) for row in batch]
+            try:
+                ids = [row["id"] for row in batch]
+                if len(set(ids)) != len(batch):
+                    raise ProtocolRefusal("duplicate_record_id", "record batch repeats an id")
+                for identity in ids:
+                    if prefix.get("ask-id", identity) is not None:
+                        raise ProtocolRefusal("duplicate_record_id", f"record id {identity} already exists")
+                prefix.prepare(batch)
+            except _CACHE_ERRORS:
+                return None
+            cut = prepare_cut(authority, relative, prefix.kinds, MAX_RECORD_BYTES, batch)
+            if before_append is not None:
+                before_append(batch[0])
+            identity = _append_frame(path, b"".join(encoded))
+            advance_inbox(prefix, batch, encoded, identity)
+            advance_cut(cut, batch, encoded, identity)
+            publish_ledger_hints(authority, relative, batch)
+            return (result,)
+
+
 def transact_records(
     authority: FloatiRoot,
     relative: Union[Path, str],

@@ -21,8 +21,8 @@ def _unknown(reason):
             "age_seconds": None, "reason": reason}
 
 
-def _stamp(value):
-    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+def _stamp(value, *, timespec="milliseconds"):
+    return value.isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 def _archive_bytes(path):
@@ -125,9 +125,9 @@ def project_fleet_state(root: FloatiRoot, now: datetime | None = None):
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("fleet observation time must be aware")
     now = now.astimezone(timezone.utc)
-    # Use the exported precision for every age and deadline derived from it.
-    now = now.replace(microsecond=now.microsecond // 1000 * 1000)
-    state = {"observed_at": _stamp(now), "archive_retention": _archives(root, now),
+    # The roster reuses this exported instant. Keep the precision used to
+    # judge whether an observation has arrived or expired.
+    state = {"observed_at": _stamp(now, timespec="microseconds"), "archive_retention": _archives(root, now),
              "waiters": [{"node_id": node, "mode": project_waiter_mode(root, node, now),
                           "last_wake": _last_wake(root, node, now),
                           "idle_cpu": _unknown("idle_cpu_not_measured")}
@@ -143,6 +143,6 @@ def project_fleet_state(root: FloatiRoot, now: datetime | None = None):
                 "schema_version": 1,
                 "state": "active" if active else "none",
                 "observed_at": state["observed_at"],
-                "valid_until": _stamp(valid_until),
+                "valid_until": _stamp(valid_until, timespec="microseconds"),
             }
     return state

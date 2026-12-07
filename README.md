@@ -23,7 +23,7 @@
 With [uv](https://docs.astral.sh/uv/getting-started/installation/) on your PATH:
 
 ```sh
-uv tool install git+https://github.com/Land-o-Clusters/floati@v0.2.2
+uv tool install git+https://github.com/Land-o-Clusters/floati@v0.2.3
 ```
 
 [Wheel install and setup check](scripts/check-pypi-package.py) ·
@@ -80,6 +80,11 @@ record can show that the receiving session acted on the handoff.
 floati receipts codex --root "$HOME/floati-demo"
 ```
 
+For a Python package install, run `floati doctor` to check the installed
+version, launcher, home directory and hook state. Add `--root "$HOME/floati-demo"`
+to check the demo fleet, or `--json` for machine-readable results.
+[Wheel Doctor check](scripts/check-pypi-package.py)
+
 ### Install from a source checkout
 
 Floati is one Python package with no third-party runtime dependencies.
@@ -88,9 +93,9 @@ Clone it and let it install itself into a directory you choose:
 
 ```bash
 git clone https://github.com/Land-o-Clusters/floati.git /absolute/floati
-git -C /absolute/floati checkout v0.2.2
+git -C /absolute/floati checkout v0.2.3
 cd /absolute/floati
-python3 -B -m floati install --source /absolute/floati --destination /absolute/install --ref v0.2.2
+python3 -B -m floati install --source /absolute/floati --destination /absolute/install --ref v0.2.3
 ```
 
 `/absolute/install/scripts/floati` is the installed launcher. To use
@@ -234,8 +239,8 @@ on this machine; `floati watch` streams the board's changes as text.
 
 
 **A doctor that reports absence, not guesses.** "The node went quiet"
-is not a diagnosis. `floati doctor` states per-node undelivered
-counts, oldest-message age and last drain. `doctor --probe` sends a
+is not a diagnosis. `floati doctor --source PATH` states per-node undelivered
+counts, oldest-message age and last drain. With `--source PATH`, `doctor --probe` sends a
 self-addressed envelope through each node's own delivery path and
 reports PASS or DEAF per node. A node with no waiter armed is
 DEAF by definition; the probe reports the fact and does not know
@@ -414,16 +419,15 @@ a grant with a holder, a subject, an epoch and an expiry, and a
 detached signature verifies exact artifact bytes. Refusals and degraded
 results print on stdout with a typed code, a detail and a `remedy`.
 
-**Data boundaries.** No telemetry, ever. Floati's own sockets are local
-pipes between its own processes, and a test refuses any `bind` or
-`listen` outside one. The outbound paths are counted, and there are
-exactly four: two client-only loopback dials for the herdr and t3
-adapters, one HTTPS fetch for updates, and `intake adopt --source
-github`, which runs the
-`gh` executable you name to read one issue. The first three run only
-behind an explicit consent receipt; the fourth runs only when you type
-it, and it has no consent receipt of its own yet. The installed child harnesses own their own provider traffic and
-credentials.
+**Data boundaries.** No telemetry, ever. The outbound paths are counted, and there are
+exactly five. The herdr and t3 loopback clients and the HTTPS fetch for updates require
+explicit consent receipts. GitHub issue intake runs the `gh` executable you name
+to read one issue when you type `intake adopt --source github` and has no
+consent receipt of its own. The cross-machine OpenSSH client is gated by attended
+opt-in and local transport selection. Installed cross-machine commands still
+refuse until their key store qualifies. The listener fence covers the local
+sequencer socket and the opt-in LAN listener. The installed child harnesses own
+their provider traffic and credentials.
 
 **What it costs.** Floati makes no model calls of its own; each agent
 keeps its own provider cost. Almost nothing stays resident: a send, a

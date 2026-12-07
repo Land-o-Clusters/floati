@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import zlib
 from datetime import datetime, timezone
 
 from floati import jsonl, send_prefix
@@ -243,17 +244,24 @@ def _head(raw):
 
 def _bank_nodes(raw):
     """Decode every compact-bank byte independently of the selected reader."""
-    magic = b"FLOATI-SEND-BANK\x00\x01"
-    header = len(magic) + 8
-    require(type(raw) is bytes and len(raw) >= header and raw.startswith(magic),
+    magics = (b"FLOATI-SEND-BANK\x00\x01", b"FLOATI-SEND-BANK\x00\x02")
+    header = len(magics[0]) + 8
+    require(type(raw) is bytes and len(raw) >= header and raw[:header - 8] in magics,
         "compact bank header differs")
-    count = int.from_bytes(raw[len(magic):header], "big")
-    require(count <= (len(raw) - header) // 44, "compact bank directory exceeds its bytes")
-    offset = header + count * 44
+    count = int.from_bytes(raw[header - 8:header], "big")
+    routed = raw[:header - 8] == magics[1]
+    route_count = 16384
+    directory = header + (4 * (route_count + 1) if routed else 0)
+    require(directory <= len(raw) and count <= (len(raw) - directory) // 44,
+        "compact bank directory exceeds its bytes")
+    offset = directory + count * 44
+    routes = [0] * route_count if routed else None
     nodes, previous = {}, None
     for index in range(count):
-        start = header + index * 44
+        start = directory + index * 44
         digest = raw[start:start + 32]
+        if routed:
+            routes[int.from_bytes(digest[:2], "big") >> 2] += 1
         selected_offset = int.from_bytes(raw[start + 32:start + 40], "big")
         length = int.from_bytes(raw[start + 40:start + 44], "big")
         require(previous is None or previous < digest, "compact bank digests are not strictly sorted")
@@ -264,8 +272,42 @@ def _bank_nodes(raw):
         nodes[digest.hex()] = _object(data)
         offset += length
         previous = digest
+    if routed:
+        position = 0
+        for bucket in range(route_count + 1):
+            start = header + 4 * bucket
+            require(int.from_bytes(raw[start:start + 4], "big") == position,
+                    "compact bank routing differs from its sorted members")
+            if bucket < route_count:
+                position += routes[bucket]
     require(offset == len(raw), "compact bank has unexplained trailing bytes")
     return nodes
+
+
+def health_projection_files(name, rows, checkpoint, key, *, bank_size=None):
+    """Independently reconstruct every expected compact input and seal."""
+    def encode(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+    if bank_size is None:
+        entries = [[row["kind"], row["timestamp"], row["item_ids"]] for row in rows]
+    else:
+        entries = [[row["id"], row["timestamp"], row["recipient"], row.get("worker_session_id")]
+                   if row["kind"] == "message_envelope" else None for row in rows]
+    pack = bytearray()
+    tail_offset = 0
+    chain = bytes(32)
+    for offset in range(0, len(entries), 64):
+        compact = zlib.compress(encode(entries[offset:offset + 64]))
+        frame = chain + len(compact).to_bytes(4, "big") + compact
+        tail_offset = len(pack)
+        pack.extend(frame)
+        chain = hashlib.sha256(frame).digest()
+    body = {"source": {"generation": checkpoint["generation"], "count": len(rows),
+                       "head": checkpoint["head"]}, "tail": chain.hex(), "bank_size": bank_size,
+            "size": len(pack), "tail_offset": tail_offset}
+    sealed = encode({"body": body, "seal": hmac.new(key, encode(body), hashlib.sha256).hexdigest()})
+    return {name + "/doctor-mail.bin": bytes(pack), name + "/doctor-mail.json": sealed}
 
 
 def _checkpoint(root, cache, raw, rows, known, identity):
@@ -304,8 +346,11 @@ def _checkpoint(root, cache, raw, rows, known, identity):
     expected = _entries(rows, known, base_count=payload["mail_base_count"])
     require(payload["trie"] == _canonical_root(expected), "checkpoint does not commit the complete native map")
     nodes = _bank_nodes(cache[CACHE + "/bank.bin"])
+    health = health_projection_files(CACHE, rows, payload, secret, bank_size=len(cache[CACHE + "/bank.bin"]))
+    require(all(cache.get(path) == expected for path, expected in health.items()),
+        "Doctor mail projection differs from native history")
     for path, data in cache.items():
-        if path in {CACHE + "/checkpoint.json", CACHE + "/seal.key", CACHE + "/bank.bin"}:
+        if path in {CACHE + "/checkpoint.json", CACHE + "/seal.key", CACHE + "/bank.bin"} or path in health:
             continue
         relative = Path(path).relative_to(CACHE)
         require(len(relative.parts) == 2 and relative.parts[0] == "nodes"
@@ -371,9 +416,14 @@ def _complete_warm_mail(root, raw, rows, *, cursor_preflights=None):
             locks.update((ack.as_posix() + ".lock", delivery.as_posix() + ".lock"))
             consumed = Path("receipts/consumed").joinpath(*ack.relative_to("receipts/acks").parts)
             if consumed.as_posix() in raw:
-                consumed_proof.verify_complete_consumed_bank(root.tenant_home, raw,
-                    node=node, worker_session_id=plane)
-                cache_names.add(consumed_proof.cache_name(consumed))
+                name = consumed_proof.cache_name(consumed)
+                if name + "/checkpoint.json" in raw:
+                    consumed_proof.verify_complete_consumed_bank(root.tenant_home, raw,
+                        node=node, worker_session_id=plane)
+                    cache_names.add(name)
+                else:
+                    consumed_proof.verify_consumed_roll_fallback(root, raw,
+                        node=node, worker_session_id=plane)
                 locks.add(consumed.as_posix() + ".lock")
     return cache_names, locks
 
@@ -452,9 +502,18 @@ def verify_warmed_clone(home, expected_seed, *, full_mail=False, cursor_prefligh
         if old_key is not None:
             require(actual.get(name + "/seal.key") == old_key, "warm clone changed its retained sealing key")
     identity = send_prefix._identity(root.tenant_home / "events.jsonl")
+    reachable_nodes = _verify_rebuilt_index(root, cache, raw, rows, known, identity, expected_seed)
+    if cursor_preflights is not None:
+        cursor_preflights.extend(issued)
+    return {"kind": "complete_native_warm_clone", "event_records": len(rows),
+        "ledger_identity": identity, "reachable_nodes": reachable_nodes, "added_empty_locks": added_locks,
+        "cut_warm_proof": cut_proof}
+
+
+def _verify_rebuilt_index(root, cache, raw, rows, known, identity, before):
     payload, nodes = _checkpoint(root, cache, raw, rows, known, identity)
     try:
-        old_payload = _object(expected_seed.get(CACHE + "/checkpoint.json", b""))["payload"]
+        old_payload = _object(before.get(CACHE + "/checkpoint.json", b""))["payload"]
     except (ValueError, TypeError, KeyError):
         old_payload = {}
     if type(old_payload) is not dict:
@@ -481,11 +540,37 @@ def verify_warmed_clone(home, expected_seed, *, full_mail=False, cursor_prefligh
     require(set(nodes) == reachable, "warm cache contains an unexplained unreachable node")
     require(send_prefix._identity(root.tenant_home / "events.jsonl") == identity,
         "warm event identity changed during admission proof")
-    if cursor_preflights is not None:
-        cursor_preflights.extend(issued)
-    return {"kind": "complete_native_warm_clone", "event_records": len(rows),
-        "ledger_identity": identity, "reachable_nodes": len(reachable), "added_empty_locks": added_locks,
-        "cut_warm_proof": cut_proof}
+    return len(reachable)
+
+
+def verify_readonly_prefix_rebuild(home, before, after, prefix_input):
+    """Bind wake-record's optional cache recovery to its unchanged events."""
+    events = Path(home) / "events.jsonl"
+    raw = events.read_bytes()
+    require(before.get("events.jsonl") == after.get("events.jsonl") == raw,
+        "wake-record rewrote authoritative events.jsonl")
+    require(prefix_input == capture_prefix_input(home, before),
+        "wake-record changed authoritative events.jsonl identity or input testimony")
+    old_cache, new_cache = _cache(before), _cache(after)
+    changed = sorted(path for path in set(old_cache) | set(new_cache)
+                     if old_cache.get(path) != new_cache.get(path))
+    if not changed:
+        return changed
+    # Verify the rebuilt cache against the live native ledger. The lifecycle
+    # witness separately proves the exact receipt and every non-cache delta.
+    try:
+        root = FloatiRoot.open_direct_home(Path(home))
+        metadata = _proof_module("bus_scale_receipt_prefix_effects.py")
+        metadata._check_metadata(metadata._metadata(root.tenant_home, CACHE), new_cache, CACHE)
+        require(old_cache.get(CACHE + "/seal.key") == new_cache.get(CACHE + "/seal.key"),
+            "native rebuild changed its retained sealing key")
+        rows, known = _transcript(root, raw)
+        _verify_rebuilt_index(root, new_cache, raw, rows, known, prefix_input["ledger_identity"], before)
+        require(all((root.tenant_home / path).read_bytes() == value for path, value in new_cache.items()),
+            "validated cache differs from the retained post-state")
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        raise ValueError("wake-record .send-prefix cache replacement invalid: " + str(error)) from error
+    return changed
 
 
 class _MemoryInsert(send_prefix.Prefix):
@@ -545,12 +630,15 @@ def verify_prefix_effect(home, before, after, delta, prefix_input):
     expected_cache = dict(old_cache)
     expected_cache.update({CACHE + "/nodes/" + digest: raw for digest, raw in replay.written.items()})
     expected_cache[CACHE + "/checkpoint.json"] = new_cache[CACHE + "/checkpoint.json"]
+    expected_cache.update(health_projection_files(CACHE, new_rows, new_payload,
+        new_cache[CACHE + "/seal.key"], bank_size=len(new_cache[CACHE + "/bank.bin"])))
     require(expected_cache == new_cache, "extra, removed or rewritten cache node outside the exact native insertion delta")
     paths = {path for path in set(old_cache) | set(new_cache) if old_cache.get(path) != new_cache.get(path)}
     require(paths == {path for path in delta if path == CACHE or path.startswith(CACHE + "/")}, "cache delta population differs")
     for path in paths:
         old, new = old_cache.get(path, b""), new_cache[path]
-        operation = "replace" if path.endswith(".json") else "append"
+        projection_pack = path == CACHE + "/doctor-mail.bin"
+        operation = "replace" if path.endswith(".json") or projection_pack and not new.startswith(old) else "append"
         payload = new if operation == "replace" else new[len(old):]
         expected = {"operation": operation, "before_sha256": sha(old), "after_sha256": sha(new),
             "before_bytes": len(old), "after_bytes": len(new), "payload_base64": base64.b64encode(payload).decode()}

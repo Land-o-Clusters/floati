@@ -36,6 +36,16 @@ def _formatter():
     return argparse.HelpFormatter('floati', width=10000)
 
 
+def _invocation(action):
+    formatter = _formatter()
+    if len(action.option_strings) < 2 or action.nargs == 0:
+        return formatter._format_action_invocation(action)
+    # Keep the declared operand attached to every alias in published help.
+    metavar = formatter._get_default_metavar_for_optional(action)
+    arguments = formatter._format_args(action, metavar)
+    return ', '.join(f'{option} {arguments}' for option in action.option_strings)
+
+
 def _arguments(parser):
     return [a for a in parser._actions if not isinstance(a, argparse._SubParsersAction)]
 
@@ -88,7 +98,7 @@ def help_pages(parser):
             raise ValueError('help metadata has unregistered options for ' + topic + ': ' + ', '.join(sorted(stale_options)))
         details = []
         for action in actions:
-            invocation = _formatter()._format_action_invocation(action)
+            invocation = _invocation(action)
             qualifiers = []
             if action.required:
                 qualifiers.append('required')

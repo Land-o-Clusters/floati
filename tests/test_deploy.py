@@ -7,8 +7,10 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -1136,6 +1138,116 @@ class ReadmeQuickstartTests(unittest.TestCase):
         for kind in ("deliveries", "acks"):
             self.assertEqual([[sent["id"]]], [row["item_ids"] for row in history[kind]])
         self.assertEqual([], history["consumptions"])
+
+    def test_changelog_source_upgrade_preserves_022_install_and_records(self) -> None:
+        # The published v0.2.2 deployable tree, archived from
+        # b9b920150bed0252df2ab4e3d3fb6dffd11e6517 by its own manifest.
+        fixture = REPOSITORY_ROOT / "tests/fixtures/deploy/floati-v0.2.2-deployable.tar.xz"
+        self.assertEqual(
+            "0fd783248af9d68e644b5854365871ea15285150d7640153f585b9a172a22253",
+            hashlib.sha256(fixture.read_bytes()).hexdigest(),
+        )
+        old_source = self.home / "release-source"
+        old_source.mkdir()
+        with tarfile.open(fixture) as archive:
+            archive.extractall(old_source)
+        destination = self.home / "upgrade-install"
+        launcher = destination / "scripts/floati"
+        root = self.home / "fleet"
+        env = dict(
+            self.env, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+            GIT_ALLOW_PROTOCOL="file",
+        )
+
+        def run(*args, cwd=self.home, exit_code=0):
+            result = subprocess.run(
+                args, cwd=cwd, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(exit_code, result.returncode, result.stdout + result.stderr)
+            return result.stdout
+
+        def manifest(directory, path):
+            return json.loads((directory / path).read_bytes())["files"]
+
+        def tree_digest():
+            rows = []
+            for path in [destination, *sorted(destination.rglob("*"))]:
+                mode = path.lstat().st_mode
+                if stat.S_ISREG(mode):
+                    payload = hashlib.sha256(path.read_bytes()).hexdigest()
+                elif stat.S_ISLNK(mode):
+                    payload = os.readlink(path)
+                else:
+                    self.assertTrue(stat.S_ISDIR(mode), (path, mode))
+                    payload = None
+                rows.append((path.relative_to(destination).as_posix(), mode, payload))
+            return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+        git = (self.git, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", old_source)
+        run(*git, "init", "--quiet", "--template=")
+        run(*git, "add", "--all")
+        run(
+            *git, "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--quiet", "-m", "Restore the released deployable tree",
+        )
+        installer = (sys.executable, "-B", "-m", "floati", "install")
+        install_args = ("--destination", destination)
+        run(*installer, "--source", old_source, *install_args, "--ref", "HEAD", cwd=old_source)
+        installed_manifest = ".floati-install/manifest.v0.json"
+        old_entries = manifest(destination, installed_manifest)
+        self.assertEqual(4064, len(old_entries))
+
+        before = tree_digest()
+        result = json.loads(run(
+            launcher, "update", "--source", self.source, *install_args, exit_code=33,
+        ))
+        self.assertEqual(before, tree_digest())
+        self.assertEqual("malformed_evidence", result["status"])
+        self.assertEqual("deployment_manifest_invalid", result["evidence"]["code"])
+        detail = result["evidence"]["detail"]
+        self.assertIn("manifest_path_outside_deployable_class:bundle/ledger_contract_reader.py", detail)
+        self.assertIn("tracked_set_mismatch", detail)
+
+        run(launcher, "init", "--root", root, "--solo", "me", "--harness", "Codex")
+        record = json.loads(run(
+            launcher, "work", "add", "--root", root, "--title", "Before the compact upgrade",
+        ))["evidence"]
+        show = (launcher, "work", "show", "--root", root)
+        old_show = json.loads(run(*show))
+        self.assertIn(record["id"], [item["id"] for item in old_show["evidence"]["items"]])
+
+        run(*installer, "--source", self.source, *install_args, cwd=self.source)
+        new_entries = manifest(destination, installed_manifest)
+        self.assertEqual(
+            [row["path"] for row in manifest(self.source, "bundle-manifest.v0.json")],
+            [row["path"] for row in new_entries],
+        )
+        self.assertLess(len(new_entries), len(old_entries))
+        env["PATH"] = str(launcher.parent) + os.pathsep + env["PATH"]
+        doctor = json.loads(run(
+            launcher, "doctor", "--root", root, "--source", self.source, *install_args,
+        ))
+        self.assertEqual("healthy", doctor["status"])
+        self.assertEqual(old_show, json.loads(run(*show)))
+        record.pop("findings")
+        run(
+            sys.executable, "-I", "-B", "-c", """
+import json
+from pathlib import Path
+import runpy
+import sys
+
+install, validator = map(Path, sys.argv[1:3])
+sys.path.insert(0, str(install))
+from bundle.ledger_contract_reader import load_contract, read_cut_schema
+
+cut = load_contract(install, "c7.30")
+schema = Path("work-item-record.schema.json")
+schema.write_bytes(read_cut_schema(install, cut, "schemas/v0/work-item-record.schema.json"))
+validate = runpy.run_path(str(validator))["validate_json_schema"]
+validate(json.loads(sys.argv[3]), schema)
+""", destination, REPOSITORY_ROOT / "tests/schema_validation.py", json.dumps(record),
+        )
 
 
 if __name__ == "__main__":

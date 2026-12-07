@@ -31,9 +31,10 @@ class RecipientReadiness:
                 return cls._observe_already_guarded(root, node_id, observed_at=observed_at)
 
     @classmethod
-    def _observe_already_guarded(cls, root, node_id: str, *, observed_at: str) -> "RecipientReadiness":
+    def _observe_already_guarded(cls, root, node_id: str, *, observed_at: str,
+                                 now: Optional[datetime] = None) -> "RecipientReadiness":
         from .recipient_mechanisms import observe_mechanisms
-        facts = observe_mechanisms(root, node_id, observed_at=observed_at)
+        facts = observe_mechanisms(root, node_id, observed_at=now.isoformat() if now is not None else observed_at)
         reasons = ("active_lease", "stop_hook", "seat_board")
         for reason, fact in zip(reasons, facts):
             if fact["state"] == "arranged":

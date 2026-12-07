@@ -440,6 +440,10 @@ def _is_built_argv_node(node: ast.AST) -> bool:
 def _built_argv_tree_egress_sites(tree: ast.AST) -> set[str]:
     """Derive the built-argv site identities in one source-only AST."""
     sites = set()
+    # Keep the serialized empty fields that the existing site pins cover.
+    dump_options = {}
+    if "show_empty" in (getattr(ast.dump, "__kwdefaults__", None) or {}):
+        dump_options["show_empty"] = True
     resolve = _egress_call_resolver(tree)
     for node in ast.walk(tree):
         call = resolve(node)
@@ -449,7 +453,7 @@ def _built_argv_tree_egress_sites(tree: ast.AST) -> set[str]:
         if argvs and any(_is_built_argv_node(piece)
                          for argv in argvs for piece in ast.walk(argv)):
             payload = ast.dump(ast.Module(body=list(argvs), type_ignores=[]),
-                               annotate_fields=False)
+                               annotate_fields=False, **dump_options)
             sites.add(hashlib.sha256(f"{identity}|{payload}".encode("utf-8")).hexdigest()[:16])
     return sites
 
@@ -725,7 +729,9 @@ def counted_outbound_paths(
         for module in sorted(modules):
             paths.append((f"{relative}:{module}", "channel_bound_consent"))
     for relative, function, signature in sorted(net_subs):
-        paths.append((f"{relative}:{function}:{signature}", "typed_no_receipt"))
+        consent = ("attended_opt_in" if (relative, function, signature) ==
+                   ("floati/cross_ssh.py", "__init__", "ssh") else "typed_no_receipt")
+        paths.append((f"{relative}:{function}:{signature}", consent))
     return tuple(paths)
 
 
@@ -736,6 +742,9 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
 
     def test_network_capable_imports_and_subprocesses_are_fully_counted(self) -> None:
         allowed_socket_imports = {
+            "floati/cross_pair_adapter.py",  # One attended TCP or Unix pairing window.
+            "floati/cross_endpoint.py",  # Receives one connected AF_UNIX pairing window.
+            "floati/cross_ssh.py",  # Private socketpair for the selected SSH child's stdin/stdout.
             "floati/adapters/herdr.py",
             "floati/adapters/herdr_host.py",
             "floati/adapters/t3.py",
@@ -753,6 +762,7 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
             "floati/update_transport.py": {"http.client"},
         }
         allowed_network_subprocesses = {
+            ("floati/cross_ssh.py", "__init__", "ssh"),
             ("floati/gh_process.py", "read_github_issue", "gh issue view"),
         }
         seen_socket_imports, seen_network_imports, seen_network_subprocesses = (
@@ -774,6 +784,47 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
         self.assertEqual(allowed_network_imports, seen_network_imports)
         self.assertEqual(allowed_network_subprocesses, seen_network_subprocesses)
         self.assertEqual([], violations)
+
+        # X1 lists these exact installed helpers. The two store executables
+        # share one spawn site. OpenSSL is fixture-only in this tree.
+        root = self.repository_root
+        ssh = _parse_file(root / "floati/cross_ssh.py")
+        store = _parse_file(root / "floati/cross_keystore.py")
+
+        def method(tree, owner_name, name):
+            owner, = (node for node in tree.body
+                      if isinstance(node, ast.ClassDef) and node.name == owner_name)
+            function, = (node for node in owner.body
+                         if isinstance(node, ast.FunctionDef) and node.name == name)
+            return function
+
+        ssh_spawn = method(ssh, "SshProcess", "__init__")
+        store_spawn = method(store, "_PlatformStore", "_run")
+        for tree, function, callee, argv in (
+            (ssh, ssh_spawn, "subprocess.Popen", "argv"),
+            (store, store_spawn, "subprocess.run", "(str(self.helper), *args)"),
+        ):
+            sites = [node for node in ast.walk(tree)
+                     if isinstance(node, ast.Call) and ast.unparse(node.func) == callee]
+            call, = sites
+            self.assertIn(call, list(ast.walk(function)))
+            self.assertEqual(argv, ast.unparse(call.args[0]))
+        ssh_argv = [ast.unparse(node) for node in ast.walk(ssh_spawn)
+                    if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == "argv"
+                            for target in node.targets)]
+        self.assertEqual(["argv = [_SSH_EXECUTABLE, *target.arguments(bootstrap=bootstrap)]"], ssh_argv)
+        executable, = (node.value for node in ssh.body if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id == "_SSH_EXECUTABLE"
+                               for target in node.targets))
+        self.assertEqual("/usr/bin/ssh", ast.literal_eval(executable))
+        for owner, executable in (("KeychainStore", "/usr/bin/security"),
+                                  ("SecretServiceStore", "/usr/bin/secret-tool")):
+            probe = method(store, owner, "probe")
+            helper, = (node.value for node in ast.walk(probe) if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id == "helper"
+                               for target in node.targets))
+            self.assertEqual(f"Path({executable!r})", ast.unparse(helper))
 
     def test_subprocess_population_is_pinned(self) -> None:
         """NET-FENCE-1: the whole population the fence must cover, pinned.
@@ -843,7 +894,8 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
             # Cross opt-in adds _PlatformStore._run. KeychainStore.probe
             # and SecretServiceStore.probe select security and secret-tool
             # for the ruled attended enable and disable store operations.
-            {"Popen": 18, "os-family": 3, "run": 63, "run_child": 1},
+            # NET-TRANSPORT adds SshProcess.__init__'s qualified local SSH child.
+            {"Popen": 19, "os-family": 3, "run": 63, "run_child": 1},
             dict(kinds),
             "the subprocess-family population moved; re-measure and re-pin",
         )
@@ -878,7 +930,8 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
             # The ask replay site uses argv returned by fixed_git_command.
             # T3's argv selects the confirmed launcher or local recovery Python.
             # The cross store argv uses its selected helper and operation.
-            {"all-literal-list": 1, "dynamic": 35, "mixed": 49},
+            # SSH passes the argv assembled from the fixed executable and the local selection.
+            {"all-literal-list": 1, "dynamic": 36, "mixed": 49},
             dict(argv_classes),
             "the argv-shape distribution moved; re-measure and re-pin",
         )
@@ -1193,6 +1246,19 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
                                 and node.func.attr in {"bind", "listen"}]
                 self.assertCountEqual(["stream.bind(target)", "stream.listen(16)"], socket_calls)
                 self.assertEqual(2, len(pattern.findall(source)))
+            elif relative == "floati/cross_pair_adapter.py":
+                tree = _parsed_source(path, source)
+                transport, = (node for node in tree.body
+                              if isinstance(node, ast.ClassDef) and node.name == "PairConnection")
+                for name, bind in (("_accept_direct", "listener.bind(address)"),
+                                   ("_accept_window", "listener.bind(str(path))")):
+                    owner, = (node for node in transport.body
+                              if isinstance(node, ast.FunctionDef) and node.name == name)
+                    socket_calls = [ast.unparse(node) for node in ast.walk(owner)
+                                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                                    and node.func.attr in {"bind", "listen"}]
+                    self.assertCountEqual([bind, "listener.listen(1)"], socket_calls)
+                self.assertEqual(4, len(pattern.findall(source)))
             elif pattern.search(source):
                 calls.append(relative)
         self.assertEqual(["floati/sequencer.py"], calls)

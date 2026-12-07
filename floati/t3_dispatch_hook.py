@@ -36,6 +36,10 @@ def coordinate(value):
     return value if isinstance(value, str) and re.fullmatch(IDENTIFIER, value) else None
 
 
+def dispatch_key(parent, call):
+    return hashlib.sha256(json.dumps([parent, call]).encode()).hexdigest()
+
+
 def _object(value):
     return value if isinstance(value, dict) else {}
 
@@ -71,9 +75,11 @@ def _facts(payload, gates):
     gated = any(provider == gate["provider_instance"]
                 and (gate["model"] is None or model is None or gate["model"] == model)
                 for gate in gates)
-    parent = coordinate(os.environ.get("T3CODE_THREAD_ID"))
+    raw_parent = os.environ.get("T3CODE_THREAD_ID")
+    parent = coordinate(raw_parent)
     use_id = coordinate(payload.get("tool_use_id"))
-    key = json.dumps([parent, use_id]) if parent and use_id else uuid.uuid4().hex
+    key = (dispatch_key(raw_parent, use_id) if raw_parent is not None and use_id
+           else hashlib.sha256(uuid.uuid4().hex.encode()).hexdigest())
     task = call.get("task")
     encoded = task.encode("utf-8", "surrogatepass") if isinstance(task, str) else None
     briefs = set(re.findall(BRIEF, task)) if encoded else set()
@@ -91,7 +97,7 @@ def _facts(payload, gates):
              and (target.get("providerInstanceId") is None or provider is not None)
              and (target.get("model") is None or model is not None))
     return {
-        "dispatch_key": hashlib.sha256(key.encode()).hexdigest(),
+        "dispatch_key": key,
         "parent_thread_id": parent,
         "provider_instance": provider,
         "requested_model": model,

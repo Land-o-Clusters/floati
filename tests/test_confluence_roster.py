@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -25,6 +26,17 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "schemas/v0/receipts-read-bundle-v2.schema.json"
 FIXTURES = ROOT / "tests/fixtures/confluence/roster"
 CELLS = {"owner", "harness", "repository_branch", "activity", "current_action", "liveness"}
+RECEIPTS_READER = "Puddle Sources/PuddleFleetObservation/FleetReceiptsReader.swift"
+RECORD_IDENTITY = {"schema_version", "kind", "id", "tenant_id", "timestamp"}
+ACK_LEASE_FIELDS = {"node_lease_id", "node_lease_state_at_ack", "node_lease_expires_at"}
+SKIPPED_KINDS = {
+    "delivered_unpresented": "delivery",
+    "work_item": "work",
+    "work_transition": "transition",
+    "denial_receipt": "denial",
+    "worker_receipt": "worker-receipt",
+    "worker_refusal": "worker-refusal",
+}
 
 
 class ConfluenceRosterTests(unittest.TestCase):
@@ -45,6 +57,9 @@ class ConfluenceRosterTests(unittest.TestCase):
         return json.loads(output.read_text(encoding="utf-8"))
 
     def cli(self, *arguments, expected_code=0):
+        return self.cli_artifact(*arguments, expected_code=expected_code)["evidence"]
+
+    def cli_artifact(self, *arguments, expected_code=0):
         from floati.cli import main
 
         output = io.StringIO()
@@ -52,7 +67,7 @@ class ConfluenceRosterTests(unittest.TestCase):
             code = main([*arguments, "--root", str(self.root.path)])
         artifact = json.loads(output.getvalue())
         self.assertEqual(expected_code, code, artifact)
-        return artifact["evidence"]
+        return artifact
 
     def assign_builder_role(self):
         return self.cli("node", "role", "--node", "builder-a", "--template", "builder",
@@ -100,7 +115,17 @@ class ConfluenceRosterTests(unittest.TestCase):
         add = ("net", "route", "add", *endpoints, "--idempotency-key", "add-route")
         remove = ("net", "route", "remove", *endpoints, "--idempotency-key", "remove-route")
         added = self.cli(*add)["receipt"]
-        self.assertEqual([added], self.cli("net", "route", "list")["routes"])
+        route_list = self.cli_artifact("net", "route", "list")
+        reader = "Puddle App/FleetDesignView.swift (net route list stdout)"
+        self.assertIs(type(route_list["artifact_version"]), int, reader)
+        self.assertEqual((0, "net"), (route_list["artifact_version"], route_list["command"]), reader)
+        routes = route_list["evidence"]["routes"]
+        self.assertEqual(1, len(routes), reader)
+        route, = routes
+        self.assertIs(type(route["schema_version"]), int, reader)
+        self.assertEqual((1, "declared_route_receipt"), (route["schema_version"], route["kind"]),
+                         reader)
+        self.assertEqual([added], routes)
         refused = self.cli("net", "route", "remove", *endpoints,
                            "--idempotency-key", "add-route", expected_code=20)
         self.assertEqual("idempotency_conflict", refused["code"])
@@ -136,6 +161,265 @@ class ConfluenceRosterTests(unittest.TestCase):
             self.assertEqual("UNKNOWN", row["owner"]["stamp"])
             self.assertIsNone(row["owner"]["age_seconds"])
         validate_json_schema(document, SCHEMA)
+
+    def test_written_receipt_records_match_puddle_reader(self):
+        from floati.addressing import recipient_preview
+        from floati.codex_wait_contract import CodexWaitConsentLedger, resolve_participant
+        from floati.cursor import SparseCursor
+        from floati.errors import ProtocolRefusal
+        from floati.events import EventLog
+        from floati.ids import uuid7_hex
+        from floati.jsonl import append_record
+        from floati.persons import Persons
+        from floati.planes import AuthorityGrantStore
+        from floati.stop_hold import StopHoldLedger
+        from floati.work import WorkLog
+        from floati.workers import WorkerReceipts, WorkerRefusals
+        from tests.cursor_invocation_fixture import CursorInvocationFixture
+
+        reader = RECEIPTS_READER
+        sender, recipient = "builder-b", "builder-a"
+        fixture = CursorInvocationFixture(self, root=self.root, node=recipient, harness="Codex")
+        binding = resolve_participant(self.root.path, fixture.workspace).binding
+        consent = CodexWaitConsentLedger(self.root).require_armed(binding)
+        now = datetime.now(timezone.utc)
+        hold = StopHoldLedger(self.root).start(binding, consent, fixture.session,
+            started_at=now.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            deadline_seconds=consent["wait_deadline_seconds"])
+
+        events = EventLog(self.root)
+        coordinates = (sender, recipient, "floati", "a" * 40, "docs/x.md")
+        message = events.send(*coordinates, "present", idempotency_key="puddle-present")
+        peer_reader = "Puddle Sources/PuddleCore/FloatiDispatchReader.swift (events.jsonl)"
+        peer, = (row for row in events.event_records() if row["id"] == message["id"])
+        self.assertIs(type(peer["schema_version"]), int, peer_reader)
+        self.assertEqual((0, "message_envelope"),
+                         (peer["schema_version"], peer["kind"]), peer_reader)
+        _, delivery = events.present(recipient)
+        self.assertEqual("delivery_receipt", delivery["kind"], reader)
+        ack = SparseCursor(self.root).ack(recipient, [message["id"]], acting_session_id=fixture.session)
+        # The current writer always emits v1. Replay a legacy ACK through the real
+        # ledger writer and export using the current receipt's identity and payload.
+        legacy_ack = {key: value for key, value in ack.items()
+                      if key not in ACK_LEASE_FIELDS | {"acting_session_id"}}
+        legacy_ack.update(schema_version=0, id="ack-" + uuid7_hex())
+        append_record(self.root, f"receipts/acks/{recipient}.jsonl", legacy_ack,
+                      allowed_kinds={"ack_receipt"})
+        StopHoldLedger(self.root).close(hold, timestamp=datetime.now(timezone.utc).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z"))
+        with self.assertRaisesRegex(ProtocolRefusal, "idempotency_conflict"):
+            events.send(*coordinates, "conflicting", idempotency_key="puddle-present")
+
+        Persons(self.root).record(recipient, "reviewer")
+        for address in ("everyone", "person:reviewer"):
+            events.send(*coordinates, address, message_class="fyi",
+                address_preview=recipient_preview(self.root, sender, address))
+        _, unpresented = events.present(recipient)
+        self.assertEqual("delivered_unpresented", unpresented["kind"], reader)
+        self.publish_bridge_deliveries(events, sender, recipient)
+
+        session = "worker-" + uuid7_hex()
+        retracted = events.send(*coordinates, "retract", worker_session_id=session)
+        events.retract(retracted["id"], worker_session_id=session, reason="sent_in_error", author=sender)
+        work = WorkLog(self.root)
+        artifact = {"repo": "floati", "sha": "a" * 40, "doc": "docs/x.md"}
+        item = work.add("puddle receipt fixture", recipient, [artifact], now=now)
+        AuthorityGrantStore(self.root).grant_exact("work-claims", recipient, 1, now)
+        work.claim(item["id"], recipient, "work-claims", 1, now=now)
+        WorkerReceipts(self.root).append(session, item["id"], recipient, "codex", "claim", None, [], now=now)
+        WorkerRefusals(self.root).append(sender, "codex", None, "worker_adapter_absent", now=now)
+
+        consumed = {("delivery_receipt", 0), ("delivery_receipt", 1), ("ack_receipt", 0),
+                    ("ack_receipt", 1), ("message_envelope", 0), ("message_retracted", 0)}
+        for version in (1, 2, 3):
+            with self.subTest(bundle_version=version):
+                bundle = self.bundle(version)
+                self.assertEqual(("receipts_read_bundle", version),
+                                 (bundle["kind"], bundle["schema_version"]), reader)
+                observed = set()
+                skipped = set()
+                delivery_shapes = set()
+                preview_addresses = set()
+                for entry in bundle["entries"]:
+                    self.assertSetEqual(set(entry), {"sequence", "source", "source_ordinal", "record"},
+                                        reader)
+                    record = entry["record"]
+                    coordinate = record["kind"], record["schema_version"]
+                    with self.subTest(record=coordinate):
+                        self.assert_puddle_receipt_record(record, bundle["tenant_id"], version)
+                        if record["kind"] in SKIPPED_KINDS:
+                            skipped.add(record["kind"])
+                        else:
+                            observed.add(coordinate)
+                        if record["kind"] == "delivery_receipt":
+                            delivery_shapes.add((record["schema_version"], "bridge_publication" in record))
+                        if "address_preview" in record:
+                            self.assertEqual("fyi", record["message_class"], reader)
+                            preview_addresses.add(record["address_preview"]["address"])
+                expected = consumed
+                if version == 1:
+                    expected = expected - {("message_envelope", 0), ("message_retracted", 0)}
+                self.assertSetEqual(observed, expected, reader)
+                self.assertSetEqual(skipped, set(SKIPPED_KINDS), reader)
+                self.assertSetEqual(delivery_shapes, {(0, False), (0, True), (1, True)}, reader)
+                self.assertSetEqual(preview_addresses, set() if version == 1 else {"everyone", "person:reviewer"}, reader)
+                if version == 2:
+                    self.assert_puddle_receipt_drift_is_detected(bundle)
+
+    def publish_bridge_deliveries(self, events, recipient, sender):
+        from floati.bridge_publication import BridgePublication
+        from floati.claude_inbox import capture_session
+        from floati.cursor import SparseCursor
+        from tests.cursor_invocation_fixture import CursorInvocationFixture
+
+        fixture = CursorInvocationFixture(self, root=self.root, node=recipient, harness="Claude")
+        previous = Path.cwd()
+        try:
+            os.chdir(fixture.workspace)
+            for version in (0, 1):
+                if version == 1:
+                    with mock.patch.dict(os.environ, {"CLAUDE_CODE_MESSAGING_SOCKET": ""}):
+                        capture_session(self.root.path, recipient, fixture.workspace, fixture.session,
+                                        {"hook_event_name": "SessionStart"})
+                message = events.send(sender, recipient, "floati", "a" * 40, "docs/x.md",
+                                      "publish", idempotency_key=f"bridge-{version}")
+                bridge = BridgePublication(self.root.path, recipient, fixture.workspace, fixture.session)
+                with bridge.capture():
+                    messages, pending_receipt = events.present(recipient)
+                self.assertIsNone(pending_receipt, RECEIPTS_READER)
+                output = json.dumps({"decision": "block", "reason": message["id"]})
+                receipt = bridge.publish(messages, output, io.StringIO())
+                self.assertEqual(version, receipt["schema_version"], RECEIPTS_READER)
+                SparseCursor(self.root).ack(recipient, [message["id"]], acting_session_id=fixture.session)
+        finally:
+            os.chdir(previous)
+
+    def assert_puddle_receipt_record(self, record, tenant, bundle_version):
+        reader = RECEIPTS_READER
+        kind, version = record["kind"], record["schema_version"]
+        self.assertIs(type(version), int, reader)
+        self.assertGreaterEqual(version, 0, reader)
+        self.assertEqual(tenant, record["tenant_id"], reader)
+        if kind in SKIPPED_KINDS:
+            # Counted kinds admit future versions and payloads with valid common identity.
+            self.assertRegex(record["id"], rf"^{SKIPPED_KINDS[kind]}-[0-9a-f]{{12}}7[0-9a-f]{{3}}[89ab][0-9a-f]{{15}}$", reader)
+            self.assertRegex(record["timestamp"],
+                             r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$", reader)
+            datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+            return
+
+        fields = {
+            ("message_envelope", 0): "sender recipient repo sha doc note idempotency_key",
+            ("message_retracted", 0): "retracted_message_id worker_session_id reason author",
+            ("delivery_receipt", 0): "recipient item_ids presentation_count",
+            ("delivery_receipt", 1): "recipient item_ids presentation_count claude_inbox",
+            ("ack_receipt", 0): "recipient item_ids",
+            ("ack_receipt", 1): "recipient acting_session_id item_ids",
+        }
+        self.assertIn((kind, version), fields, reader)
+        required = RECORD_IDENTITY | set(fields[kind, version].split())
+        optional = set()
+        if kind == "message_envelope":
+            optional = {"reply_to", "worker_session_id", "attempt_binding", "message_class", "address_preview"}
+        elif kind == "delivery_receipt":
+            optional = {"bridge_publication"}
+        elif (kind, version) == ("ack_receipt", 1):
+            if bundle_version == 1 or ACK_LEASE_FIELDS.intersection(record):
+                required |= ACK_LEASE_FIELDS
+        self.assertSetEqual(set(record) - optional, required, reader)
+
+        if "message_class" in record:
+            self.assertIn(record["message_class"], {"normal", "fyi"}, reader)
+        if "address_preview" in record:
+            preview = record["address_preview"]
+            keys = {"preview_version", "tenant_id", "sender", "address", "recipients", "digest"}
+            if preview["address"].startswith("person:"):
+                keys.add("person_source_digest")
+            self.assertSetEqual(set(preview), keys, reader)
+            self.assertIs(type(preview["preview_version"]), int, reader)
+            self.assertEqual(1, preview["preview_version"], reader)
+        binding = record.get("attempt_binding")
+        if isinstance(binding, dict):
+            self.assertSetEqual(set(binding), {"attempt_id", "claim_id", "lease_id", "worker_session_id"}, reader)
+        if "bridge_publication" in record:
+            proof = record["bridge_publication"]
+            self.assertSetEqual(set(proof), {"invocation_id", "acting_session_id", "workspace", "output_digest"}, reader)
+        if "claude_inbox" in record:
+            diagnostic = record["claude_inbox"]
+            self.assertSetEqual(set(diagnostic), {"acting_session_id", "policy_source", "fallbacks"}, reader)
+            self.assertEqual("readable_settings_files", diagnostic["policy_source"], reader)
+            if "bridge_publication" in record:
+                self.assertEqual(record["bridge_publication"]["acting_session_id"], diagnostic["acting_session_id"], reader)
+            self.assertTrue(diagnostic["fallbacks"], reader)
+            for fallback in diagnostic["fallbacks"]:
+                self.assertSetEqual(set(fallback), {"item_id", "code"}, reader)
+                self.assertIn(fallback["code"], {
+                    "claude_inbox_unavailable", "claude_inbox_held", "claude_inbox_refused",
+                    "claude_inbox_unverified_version", "claude_inbox_unconfirmed",
+                }, reader)
+
+    def assert_puddle_receipt_drift_is_detected(self, bundle):
+        tenant, version = bundle["tenant_id"], bundle["schema_version"]
+        for entry in bundle["entries"]:
+            record = entry["record"]
+            kind = record["kind"]
+            if kind in SKIPPED_KINDS:
+                tolerant = {**record, "schema_version": 12, "extra_payload": True}
+                self.assert_puddle_receipt_record(tolerant, tenant, version)
+                mutations = [((), "tenant_id", "foreign-tenant"), ((), "id", "wrong-prefix"),
+                             ((), "timestamp", "not-a-timestamp"), ((), "schema_version", -1),
+                             ((), "kind", "new_producer_kind")]
+            else:
+                mutations = [((), "extra_record_key", True)]
+            if "address_preview" in record:
+                mutations.extend([
+                    ((), "message_class", "future_message_class"),
+                    (("address_preview",), "extra_preview_key", True),
+                    (("address_preview",), "preview_version", 2),
+                ])
+            if "bridge_publication" in record:
+                mutations.append((("bridge_publication",), "extra_bridge_key", True))
+            if "claude_inbox" in record:
+                mutations.extend([
+                    (("claude_inbox",), "extra_inbox_key", True),
+                    (("claude_inbox", "fallbacks", 0), "extra_fallback_key", True),
+                ])
+            for path, field, value in mutations:
+                with self.subTest(kind=kind, record_version=record["schema_version"], path=path, field=field):
+                    changed = copy.deepcopy(record)
+                    target = changed
+                    for component in path:
+                        target = target[component]
+                    target[field] = value
+                    with self.assertRaisesRegex(AssertionError, r"FleetReceiptsReader\.swift"):
+                        self.assert_puddle_receipt_record(changed, tenant, version)
+
+    def test_written_roster_and_load_hold_shapes_match_puddle_reader(self):
+        reader = "Puddle Sources/PuddleFleetObservation/FleetReceiptsReader.swift"
+        cells = {"owner", "harness", "repository_branch", "activity", "current_action", "liveness"}
+        cell_fields = {"stamp", "value", "observed_at", "age_seconds"}
+        reported = datetime.now(timezone.utc) - timedelta(seconds=300)
+        PresenceService(self.root).report_self("builder-a", ttl_seconds=60, now=reported)
+        for version in (2, 3):
+            with self.subTest(bundle_version=version):
+                bundle = self.bundle(version=version)
+                with self.subTest(object="load_hold"):
+                    hold = bundle["fleet_state"]["load_hold"]
+                    self.assertSetEqual(set(hold),
+                        {"schema_version", "state", "observed_at", "valid_until"}, reader)
+                    self.assertIs(type(hold["schema_version"]), int, reader)
+                    self.assertEqual(1, hold["schema_version"], reader)
+                    self.assertIn(hold["state"], {"none", "active"}, reader)
+                self.assertEqual(["builder-a", "builder-b"], [row["node_id"] for row in bundle["roster"]])
+                for row in bundle["roster"]:
+                    row_fields = cells | ({"node_id", "role"} if version == 3 else {"node_id"})
+                    self.assertSetEqual(set(row), row_fields, reader)
+                    for name in cells:
+                        expected = cell_fields
+                        if (row["node_id"], name) == ("builder-a", "liveness"):
+                            expected = cell_fields | {"named_time"}
+                            self.assertEqual("no_report_since", row[name]["value"], reader)
+                        self.assertSetEqual(set(row[name]), expected, f"{reader} (roster.{name})")
 
     def test_expired_presence_keeps_named_time_and_never_infers_idle(self):
         reported = datetime.now(timezone.utc) - timedelta(seconds=300)
@@ -252,18 +536,38 @@ class ConfluenceRosterTests(unittest.TestCase):
         validate_json_schema(document, SCHEMA)
 
     def test_bundle_preserves_the_observed_waiter_backend_stamp_and_expiry(self):
+        from floati.quiet_window import NativeHost
         from floati.waiter_state import write_waiter_observation
 
-        now = datetime.now(timezone.utc)
+        now = datetime(2026, 11, 29, 12, 0, 0, 123400, tzinfo=timezone.utc)
+        expires = now + timedelta(seconds=120)
         self.assertTrue(write_waiter_observation(self.root, "builder-a", "blocking",
-                        now + timedelta(seconds=120), observed_at=now))
-        document = self.bundle()
-        cell = document["fleet_state"]["waiters"][0]["mode"]
-        self.assertEqual("MEASURED", cell["stamp"])
-        self.assertEqual("blocking", cell["value"])
-        self.assertEqual(now.isoformat(), cell["observed_at"])
-        self.assertEqual((now + timedelta(seconds=120)).isoformat(), cell["valid_until"])
-        validate_json_schema(document, SCHEMA)
+                        expires, observed_at=now))
+        for instant, reason in (
+            (now - timedelta(microseconds=100), "waiter_observation_in_future"),
+            (now + timedelta(microseconds=100), None),
+            (now + timedelta(microseconds=700), None),
+            (expires - timedelta(microseconds=100), None),
+            (expires, "waiter_observation_expired"),
+            (expires + timedelta(microseconds=100), "waiter_observation_expired"),
+        ):
+            with self.subTest(instant=instant), mock.patch.object(
+                NativeHost, "wall", return_value=instant.timestamp()
+            ):
+                document = self.bundle()
+                cell = document["fleet_state"]["waiters"][0]["mode"]
+                if reason is None:
+                    self.assertEqual("MEASURED", cell["stamp"])
+                    self.assertEqual("blocking", cell["value"])
+                    self.assertEqual(now.isoformat(), cell["observed_at"])
+                    self.assertEqual(expires.isoformat(), cell["valid_until"])
+                else:
+                    self.assertEqual("UNKNOWN", cell["stamp"])
+                    self.assertIsNone(cell["value"])
+                    self.assertEqual(reason, cell["reason"])
+                self.assertEqual(instant, datetime.fromisoformat(
+                    document["fleet_state"]["observed_at"].replace("Z", "+00:00")))
+                validate_json_schema(document, SCHEMA)
 
     def test_archive_member_alias_is_rejected_before_external_bytes_are_read(self):
         from tests.test_archive_retention_doctor import ArchiveRetentionDoctorTests

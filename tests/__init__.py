@@ -30,9 +30,13 @@ from scripts.fixture_finalizer import install as _install_fixture_finalizer
 
 _install_fixture_finalizer(temp_root=REAL_TEMP_ROOT, platform_root=_PLATFORM_TEMP_ROOT)
 
-# HOME isolation alone cannot hide an inherited native inbox socket. Drop
-# session addresses and credentials before importing any test or product code.
-for _variable in ("CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN"):
+# Scratch HOME does not isolate inherited provider sessions. Drop Claude
+# inbox coordinates and the Codex identity that enables sender wake locking.
+for _variable in (
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CODEX_THREAD_ID",
+):
     os.environ.pop(_variable, None)
 
 REAL_HOME_BEFORE_PIN = os.environ.get("HOME", "")

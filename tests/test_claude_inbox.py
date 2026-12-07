@@ -141,9 +141,9 @@ class ClaudeInboxTests(unittest.TestCase):
         wall_time = lambda: epoch + clock[0]
         # The native hold and its delivery must share the virtual waiter's
         # elapsed time. Real CPU work cannot spend a synthetic hold budget.
-        with mock.patch("floati.events.utc_now", side_effect=lambda:
+        with mock.patch("floati.events.utc_now", side_effect=lambda *, timespec="milliseconds":
                 datetime.fromtimestamp(wall_time(), timezone.utc).isoformat(
-                    timespec="milliseconds").replace("+00:00", "Z")):
+                    timespec=timespec).replace("+00:00", "Z")):
             self.assertEqual(0, run_stop_waiter(bus_home=self.root.path,
                 hook_payload={"cwd": str(self.workspace), "session_id": self.session,
                               "hook_event_name": "Stop"},

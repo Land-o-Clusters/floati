@@ -12,6 +12,8 @@ from time import monotonic
 from typing import Callable, ContextManager, Optional, Protocol
 
 from . import cross_pair_codes as codes
+from .cross_dial import selected_target, missing_grant
+from .cross_ssh import SshTarget
 from .cross_panel import PanelLifecycle
 from .errors import FloatiError, ProtocolRefusal
 from .framing import FrameError, decode_frames
@@ -42,6 +44,9 @@ class PairSurface(Protocol):
     def clear(self) -> None: ...
     def draw(self, display: str) -> None: ...
     def read_code(self, deadline: float) -> str: ...
+    def confirm_transport(self, role: str, selection: dict, deadline: float) -> bool: ...
+    def draw_transport_comparison(self, role, tag, code, peer_label, selection, allowlist, wake_list,
+                                  *, accepted_address) -> None: ...
 
 
 class PairOpening(Protocol):
@@ -79,6 +84,21 @@ class Activation:
     wake_list: tuple
     local_der_sha256: str
     policy: int = _POLICY
+    local_transport: Optional[bytes] = field(default=None, repr=False)
+
+    def transport_record(self, opening):
+        """Build the local activation submitted to the journal's attended writer."""
+        if self.local_transport is None or self.opening_id != opening.opening_id or self.role != opening.role:
+            raise missing_grant()
+        return dict(kind="cross_pair_active", schema_version=2, id="cross-pair-active-" + self.pair_id,
+                    enable_id=opening.enable_id, enable_generation=opening.enable_generation,
+                    ceremony_token=opening.token, opening_id=self.opening_id, ceremony_id=self.wire_id,
+                    pair_id=self.pair_id, role=self.role, label=self.label, peer_der=self.peer_der.hex(),
+                    peer_sha256=self.peer_sha256, peer_descriptor=json.loads(self.peer_descriptor),
+                    policy=self.policy, allowlist=list(self.allowlist), wake_list=list(self.wake_list),
+                    local_der_sha256=self.local_der_sha256, transcript_receipt_digest=self.transcript_receipt_digest,
+                    human_act={"channel": "controlling_terminal", "rendered_digest": self.rendered_digest},
+                    transport=json.loads(self.local_transport))
 
     @property
     def peer_sha256(self) -> str:
@@ -256,9 +276,15 @@ class _Exchange:
         self.channel.send(payload, deadline)
         self.check(deadline)
 
-    def receive(self, kind: str, *keys: str, seconds=30) -> dict:
-        deadline = self.deadline(seconds)
-        payload = self.channel.receive(deadline)
+    def receive(self, kind: str, *keys: str, seconds=30, start_deadline=None) -> dict:
+        receive_started = getattr(self.channel, "receive_started", None)
+        if start_deadline is not None and callable(receive_started):
+            deadline = min(self.expires, start_deadline)
+            self.check(deadline)
+            payload = receive_started(deadline)
+        else:
+            deadline = self.deadline(seconds)
+            payload = self.channel.receive(deadline)
         self.check(deadline)
         if not isinstance(payload, bytes) or len(payload) > _MAX_MESSAGE:
             raise _protocol()
@@ -291,14 +317,24 @@ class Pairing:
         self.clock = clock
         self.panels = panels if panels is not None else PanelLifecycle()
 
-    def run(self, role: str, surface: PairSurface, connect: Callable[[float], PairChannel], *,
-            label: str, address: str, label_hint: str, lan=(), ssh_launcher="", allowlist=(), wake_list=()) -> PairOutcome:
+    def run(self, role: str, surface: PairSurface, connect: Callable[[object, float], PairChannel], *,
+            label: str, address: str, label_hint: str, lan=(), ssh_launcher="", allowlist=(), wake_list=(),
+            transport=None, expires=None) -> PairOutcome:
         if role not in ("S", "T") or not isinstance(label, str) or not _LABEL.fullmatch(label):
             raise ProtocolRefusal("cross_pair_label_invalid", "Choose a local label of up to 64 letters, digits, or ._-.")
+        if transport is None:
+            raise missing_grant()
+        choice = codes.canonical(transport)
+        selected = selected_target(json.loads(choice), role)
+        if (not callable(getattr(surface, "confirm_transport", None))
+            or not callable(getattr(surface, "draw_transport_comparison", None))):
+            raise ProtocolRefusal("cross_panel_unavailable", "This terminal cannot confirm a transport choice.")
         with self.backend.exclusive():
             attempt = self.panels.begin(surface, role)
             try:
-                expires = self.clock() + 600
+                expires = min(expires, self.clock() + 600) if expires is not None else self.clock() + 600
+                if self.clock() >= expires:
+                    raise TimeoutError
                 opening = self.backend.open(role)
                 channel = None
                 diagnostic = None
@@ -308,15 +344,19 @@ class Pairing:
                     descriptor = _descriptor(dict(v=5, enable_id=opening.enable_id, salt=token_bytes(16).hex(),
                                                   label_hint=label_hint, lan=list(lan), ssh_launcher=ssh_launcher))
                     window = min(expires, self.clock() + 120)
-                    channel = connect(window)
+                    if surface.confirm_transport(role, json.loads(choice), window) is not True:
+                        raise missing_grant()
+                    if self.clock() >= window:
+                        raise TimeoutError
+                    channel = connect(selected, window)
                     exchange = _Exchange(channel, expires, self.clock)
                     exchange.check(window)
                     self._compare_and_commit(exchange, role, opening, leaf, descriptor,
                                              attempt, surface, label, address, tuple(allowlist), tuple(wake_list),
-                                             testimony)
+                                             testimony, choice)
                 except TransportFailure as exc:
                     diagnostic = _transport_diagnostic(getattr(exc, "diagnostic", None))
-                except (FloatiError, EOFError, OSError):
+                except (FloatiError, EOFError, OSError, KeyboardInterrupt):
                     # Outcome comes from settled local evidence, never from a channel exception.
                     pass
                 finally:
@@ -344,7 +384,7 @@ class Pairing:
                 self.panels.end(attempt)
 
     def _compare_and_commit(self, exchange, role, opening, leaf, descriptor, attempt, surface,
-                            label, address, allowlist, wake_list, testimony):
+                            label, address, allowlist, wake_list, testimony, choice):
         descriptor_hash = codes.descriptor_digest(descriptor)
         if role == "S":
             wire_id = token_bytes(16)
@@ -375,6 +415,9 @@ class Pairing:
             raise _protocol()
         if peer_descriptor["enable_id"] == opening.enable_id:
             raise ProtocolRefusal("cross_pairing_self", "This machine is the selected peer.")
+        chosen = selected_target(json.loads(choice), role)
+        if isinstance(chosen, SshTarget) and chosen.launcher != peer_descriptor["ssh_launcher"]:
+            raise missing_grant()
         peer_share = _hex(row["share"], 32)
         if role == "S":
             derived = codes.comparisons(wire_id, own, peer)
@@ -384,41 +427,56 @@ class Pairing:
             root = codes.gate_root(derived.t, peer_share, own_share)
         self.backend.check_candidate(opening, derived.pair_id, label)
 
-        screen = f"Pairing {derived.tag}\nAddress {panel_field(address)}\nPeer {panel_field(peer_descriptor['label_hint'])}"
-        if role == "S":
-            screen += f"\nCompare code {derived.display_a}\nEnter the return code."
-        else:
-            screen += "\nEnter the comparison code."
         expected = derived.code_b if role == "S" else derived.code_a
+        allowlist, wake_list = codes.sorted_grant(allowlist, wake_list)
+        accepted = None
+        if role == "S" and json.loads(choice)["name"] == "direct":
+            from .cross_attended import _endpoint_address
+            accepted = exchange.channel.accepted_local_address()
+            _endpoint_address(accepted, bound=True)
+        deadline = exchange.deadline(180)
+        surface.draw_transport_comparison(role, derived.tag, derived.display_a if role == "S" else None,
+                                          panel_field(peer_descriptor["label_hint"]), json.loads(choice),
+                                          allowlist, wake_list, accepted_address=accepted)
         enter = self.panels.single_entry(attempt, lambda value: codes.compare(value, expected, role))
-        surface.draw(screen)
-        deadline = exchange.deadline()
         entered = surface.read_code(deadline)
         exchange.check(deadline)
         if not enter(entered):
             raise ProtocolRefusal("cross_pairing_mismatch", "The comparison code did not match.")
 
         if role == "T":
-            self.panels.render_b(attempt, f"Return code {derived.code_b}\nNothing is paired yet.")
-            self._receive_final(exchange, "S", wire_id, derived, root, seconds=30)
+            final_deadline = min(exchange.expires, deadline + 30)
+            return_panel = getattr(surface, "return_panel", None)
+            rendered = (return_panel(derived.tag, derived.code_b, final_deadline) if callable(return_panel)
+                        else f"Return code {derived.code_b}\nNothing is paired yet.")
+            self.panels.render_b(attempt, rendered)
+            self._receive_final(exchange, "S", wire_id, derived, root, seconds=30, start_deadline=final_deadline)
             testimony.peer_reported = True
-        template = "pair-show-v1" if role == "S" else "pair-join-v1"
+        saving = getattr(surface, "saving", None)
+        if callable(saving):
+            saving(role)
+        exchange.check(exchange.expires)
+        receipt = codes.receipt_digest(derived.t).hex()
         activation = Activation(opening.opening_id, wire_id.hex(), derived.pair_id, role, label, peer.leaf,
-                                codes.canonical(peer_descriptor), codes.receipt_digest(derived.t).hex(),
-                                codes.panel_digest(template, derived.t), allowlist, wake_list, sha256(leaf).hexdigest())
+                                codes.canonical(peer_descriptor), receipt,
+                                codes.grant_panel_digest(role, receipt, allowlist, wake_list),
+                                allowlist, wake_list, sha256(leaf).hexdigest(), local_transport=choice)
         self.backend.activate(opening, activation, root, exchange.channel)
         output = FinalOutput(exchange.channel, activation, codes.confirmation(root, role, derived.t))
         self.backend.deposit_final(opening, output)
         if not output.flush(exchange.deadline()):
             return
         if role == "S":
+            saved_wait = getattr(surface, "saved_wait", None)
+            if callable(saved_wait):
+                saved_wait()
             self._receive_final(exchange, "T", wire_id, derived, root, seconds=10)
             self.backend.observe(opening, activation)
 
     @staticmethod
-    def _receive_final(exchange, role, wire_id, derived, root, *, seconds):
+    def _receive_final(exchange, role, wire_id, derived, root, *, seconds, start_deadline=None):
         field = "kc_" + role
-        row = exchange.receive("final_" + role, "ceremony_id", "pair_id", field, seconds=seconds)
+        row = exchange.receive("final_" + role, "ceremony_id", "pair_id", field, seconds=seconds, start_deadline=start_deadline)
         if (row["ceremony_id"] != wire_id.hex() or row["pair_id"] != derived.pair_id
             or not compare_digest(_hex(row[field], 32), codes.confirmation(root, role, derived.t))):
             raise _protocol()

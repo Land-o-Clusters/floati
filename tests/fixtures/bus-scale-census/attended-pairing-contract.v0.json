@@ -1,0 +1,329 @@
+{
+  "commands": [
+    {
+      "arguments": [
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": "ROOT",
+          "mutually_exclusive_group": null,
+          "name": "root",
+          "nargs": null,
+          "option_strings": [
+            "--root"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": "peer",
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "label",
+          "nargs": null,
+          "option_strings": [
+            "--label"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": [],
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "allow",
+          "nargs": null,
+          "option_strings": [
+            "--allow"
+          ],
+          "positional": false,
+          "repeat": true,
+          "required": false,
+          "type": "array"
+        },
+        {
+          "choices": [],
+          "default": [],
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "wake",
+          "nargs": null,
+          "option_strings": [
+            "--wake"
+          ],
+          "positional": false,
+          "repeat": true,
+          "required": false,
+          "type": "array"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": 0,
+          "name": "address",
+          "nargs": null,
+          "option_strings": [
+            "--address"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": false,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": 0,
+          "name": "ssh_relay",
+          "nargs": 0,
+          "option_strings": [
+            "--ssh-relay"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "boolean"
+        }
+      ],
+      "artifact_schema_version": null,
+      "example_argv": [
+        "cross",
+        "pair",
+        "show",
+        "--root",
+        "\u002fprivate/tmp/floati-contract",
+        "--address",
+        "value"
+      ],
+      "executable": true,
+      "mcp_exposure": "never",
+      "mcp_omit": [],
+      "mcp_required": [],
+      "mutually_exclusive_groups": [
+        {
+          "arguments": [
+            "address",
+            "ssh_relay"
+          ],
+          "required": true
+        }
+      ],
+      "path": [
+        "cross",
+        "pair",
+        "show"
+      ],
+      "program": "floati cross pair show",
+      "public": true
+    },
+    {
+      "arguments": [
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": "ROOT",
+          "mutually_exclusive_group": null,
+          "name": "root",
+          "nargs": null,
+          "option_strings": [
+            "--root"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": "peer",
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "label",
+          "nargs": null,
+          "option_strings": [
+            "--label"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": [],
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "allow",
+          "nargs": null,
+          "option_strings": [
+            "--allow"
+          ],
+          "positional": false,
+          "repeat": true,
+          "required": false,
+          "type": "array"
+        },
+        {
+          "choices": [],
+          "default": [],
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "wake",
+          "nargs": null,
+          "option_strings": [
+            "--wake"
+          ],
+          "positional": false,
+          "repeat": true,
+          "required": false,
+          "type": "array"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": 0,
+          "name": "address",
+          "nargs": null,
+          "option_strings": [
+            "--address"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": 0,
+          "name": "ssh_host",
+          "nargs": null,
+          "option_strings": [
+            "--ssh-host"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "integer",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "ssh_port",
+          "nargs": null,
+          "option_strings": [
+            "--ssh-port"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "integer"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "ssh_user",
+          "nargs": null,
+          "option_strings": [
+            "--ssh-user"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "ssh_launcher",
+          "nargs": null,
+          "option_strings": [
+            "--ssh-launcher"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "ssh_alias",
+          "nargs": null,
+          "option_strings": [
+            "--ssh-alias"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "string"
+        }
+      ],
+      "artifact_schema_version": null,
+      "example_argv": [
+        "cross",
+        "pair",
+        "join",
+        "--root",
+        "\u002fprivate/tmp/floati-contract",
+        "--address",
+        "value"
+      ],
+      "executable": true,
+      "mcp_exposure": "never",
+      "mcp_omit": [],
+      "mcp_required": [],
+      "mutually_exclusive_groups": [
+        {
+          "arguments": [
+            "address",
+            "ssh_host"
+          ],
+          "required": true
+        }
+      ],
+      "path": [
+        "cross",
+        "pair",
+        "join"
+      ],
+      "program": "floati cross pair join",
+      "public": true
+    }
+  ],
+  "schema_version": 0
+}

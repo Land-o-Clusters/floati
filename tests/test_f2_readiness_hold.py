@@ -84,8 +84,8 @@ class _Clock:
     def now(self):
         return datetime.fromtimestamp(self.wall_time(), timezone.utc)
 
-    def utc_now(self):
-        return self.now().isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    def utc_now(self, *, timespec="milliseconds"):
+        return self.now().isoformat(timespec=timespec).replace("+00:00", "Z")
 
     def sleep(self, seconds):
         if not self.called:
@@ -148,6 +148,28 @@ class NativeStopHoldReadinessTests(unittest.TestCase):
             self.assertEqual(HOOK_TIMEOUT_SECONDS, hook["timeout"])
             self.assertIn(str(self.root.path), hook["command"])
             self.assertIn(self.node, hook["command"])
+
+    def test_stop_hold_expires_for_send_and_delivery_inside_one_millisecond(self):
+        from floati.stop_hold import StopHoldLedger
+
+        self.fixture("Cursor")
+        started = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
+        ledger = StopHoldLedger(self.root)
+        ledger.start(self.binding, self.consent, self.session,
+                     started_at="2026-11-29T12:00:00.000Z", deadline_seconds=1.0004)
+        expiry = started + timedelta(seconds=1, microseconds=400)
+        for offset, fresh in ((-100, True), (0, False), (100, False)):
+            instant = expiry + timedelta(microseconds=offset)
+            with self.subTest(offset=offset, path="send"):
+                sent = self.send("precision-" + str(offset), now=instant)
+                self.assertEqual(fresh, sent["recipient_readiness"]["state"] == "recipient_wake_arranged")
+            with self.subTest(offset=offset, path="delivery"), mock.patch(
+                "floati.events.utc_now", side_effect=lambda *, timespec="milliseconds":
+                    instant.isoformat(timespec=timespec).replace("+00:00", "Z")
+            ):
+                _, receipt = self.events.present(self.node)
+                self.assertEqual("delivery_receipt" if fresh else "delivered_unpresented",
+                                 receipt["kind"])
 
     def hold_rows(self):
         return read_records_snapshot(self.root,

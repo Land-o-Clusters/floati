@@ -651,11 +651,13 @@ class NativeSendCensusTests(StableSourceFixture, unittest.TestCase):
         finally:
             print("BUS_SCALE_RESULT " + str(bank / "result.json"), flush=True)
         self.assertEqual([], result["findings"], json.dumps(result["findings"], sort_keys=True))
-        self.assertTrue(all(row["classification"] == "pass"
-                            for row in result["comparison"]["metrics"].values()))
+        metrics = result["comparison"]["metrics"]
+        for metric in ("cpu_seconds", "read_bytes"):
+            self.assertEqual("pass", metrics[metric]["classification"])
+        self.assertIn(metrics["ledger_hold_seconds"]["classification"], {"pass", "below_resolution_floor"})
         self.assertEqual(["send"], result["measured"])
         self.assertEqual(set(subject.population(_parser())["cases"]) - {"send"}, set(result["pending"]))
-        self.assertEqual(70, len(result["pending"]))
+        self.assertEqual(84, len(result["pending"]))
         self.assertTrue(result["source_unchanged"])
         self.assertTrue(result["scratch_removed"])
         self.assertEqual("incomplete", result["status"], "a send-only pass cannot close the census")
@@ -737,7 +739,7 @@ class CensusContinuationTests(StableSourceFixture, unittest.TestCase):
     def test_setup_failures_leave_all_remaining_cases_pending_and_do_not_abort(self):
         subject = CensusInstrumentTests().subject()
         remaining = set(subject.population(_parser())["cases"]) - {"send"}
-        self.assertEqual(70, len(remaining))
+        self.assertEqual(84, len(remaining))
         continuation = getattr(subject, "remaining_census", None)
         self.assertTrue(callable(continuation), "strict remaining-case census is missing")
         visited = []
@@ -752,7 +754,7 @@ class CensusContinuationTests(StableSourceFixture, unittest.TestCase):
 
             result = continuation(bank, case_runner=failed_setup)
             self.assertEqual("incomplete", result["status"])
-            self.assertEqual(70, len(visited))
+            self.assertEqual(84, len(visited))
             self.assertEqual(remaining, set(visited))
             self.assertEqual(visited, result["attempted"])
             self.assertEqual([], result["measured"])
@@ -784,8 +786,8 @@ class CensusContinuationTests(StableSourceFixture, unittest.TestCase):
                                          dir=REAL_TEMP_ROOT) as temporary:
             result = subject.remaining_census(Path(temporary).resolve(), case_runner=one_history_case)
         self.assertEqual(["log-history"], result["measured"])
-        self.assertEqual(69, len(result["pending"]))
-        self.assertEqual(69, len(result["errors"]))
+        self.assertEqual(83, len(result["pending"]))
+        self.assertEqual(83, len(result["errors"]))
         self.assertEqual({"cpu_seconds", "read_bytes", "ledger_hold_seconds"},
                          {row["metric"] for row in result["findings"]})
         self.assertTrue(all(row["classification"] == "red" for row in result["findings"]))
@@ -1010,6 +1012,52 @@ class CensusSeedQualificationTests(StableSourceFixture, unittest.TestCase):
 
 
 class CensusExpandedHistoryBatchTests(StableSourceFixture, unittest.TestCase):
+    def test_sent_seed_bytes_reproduce_under_shifted_clock_and_entropy(self):
+        from datetime import datetime, timedelta, timezone
+        from random import Random
+        from types import SimpleNamespace
+
+        from floati import ids
+        from floati.framing import decode_frames
+        from tests import bus_scale_census
+
+        author = bus_scale_census._expanded_native_seeds
+        captured = []
+
+        class SeedsCaptured(Exception):
+            pass
+
+        def capture(*args, **kwargs):
+            pair = author(*args, small_count=1, **kwargs)
+            frames = decode_frames((pair["1"] / "events.jsonl").read_bytes())
+            readiness = frames[1]["readiness"]["mechanism_evidence"][0]
+            self.assertEqual("no_active_lease", readiness["reason"])
+            self.assertTrue(readiness["sources"])
+            captured.append({
+                scale: {path: digest for path, digest in bus_scale_census._inventory(pair[scale]).items()
+                        if path.endswith(".jsonl") or path == ".send-prefix/bank.bin"}
+                for scale in ("1", "10")
+            })
+            # The repro compares the real native preparation products, before a
+            # measured child is launched.
+            raise SeedsCaptured
+
+        start = datetime(2026, 10, 9, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory(prefix="bus-scale-sent-repeat-", dir=REAL_TEMP_ROOT) as path,\
+                patch.object(bus_scale_census, "REAL_TEMP_ROOT", path),\
+                patch.object(bus_scale_census, "_expanded_native_seeds", new=capture):
+            for shift in (0, 1):
+                bank = Path(path) / ("capture-" + str(shift))
+                bank.mkdir(mode=0o700)
+                clock = start + timedelta(hours=shift)
+                with patch.object(ids, "time", SimpleNamespace(time_ns=lambda: int(clock.timestamp()) * 10**9)),\
+                        patch.object(ids, "secrets", SimpleNamespace(randbits=Random(shift).getrandbits)),\
+                        patch.dict(os.environ, {"GIT_AUTHOR_DATE": clock.isoformat(),
+                            "GIT_COMMITTER_DATE": clock.isoformat()}), self.assertRaises(SeedsCaptured):
+                    bus_scale_census._remaining_case("sent", bank)
+        self.maxDiff = None
+        self.assertEqual(captured[0], captured[1])
+
     def test_native_history_batches_keep_every_message_presented_and_acknowledged(self):
         from floati.cursor import SparseCursor
         from floati.events import EventLog
@@ -1363,6 +1411,32 @@ class CensusExpandedFamilyTests(StableSourceFixture, unittest.TestCase):
 
 
 class CensusSelectionTests(StableSourceFixture, unittest.TestCase):
+    def test_expanded_write_controls_complete_after_the_suite_home_disappears(self):
+        subject = CensusInstrumentTests().subject()
+        command = subject._load(subject.ROOT / "scripts/bus-scale-census.py",
+                                "bus_scale_expired_home_controls")
+        prefix = "tests.harbor_bus_scale_expanded_observation.ExpandedObservationTests."
+        selectors = (
+            prefix + "test_ask_qualifies_timeout_answer_and_role_confirmation",
+            prefix + "test_prep_clear_compares_complete_native_readiness_pair_in_both_modes",
+        )
+        cases = set(subject.population(_parser())["cases"]) - {"send"}
+        verdict = command.instrument.verdict_population(cases, "l7")
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary:
+            with tempfile.TemporaryDirectory(prefix="suite-home-", dir=temporary) as home:
+                expired_home = Path(home)
+            bank = Path(temporary) / "controls"
+            with patch.object(command, "FULL_SCALE_MODULES", selectors),\
+                    patch("tests.bus_scale_seeds.HOME_PIN_ROOT", str(expired_home)),\
+                    patch.dict(os.environ, {"HOME": str(expired_home),
+                        "XDG_CONFIG_HOME": str(expired_home / ".config"),
+                        "XDG_DATA_HOME": str(expired_home / ".local/share"),
+                        "XDG_CACHE_HOME": str(expired_home / ".cache")}):
+                receipt = command.run_full_scale_controls(bank, verdict)
+            self.assertEqual(list(selectors), receipt["expected_ids"])
+            self.assertTrue(receipt["successful"], (bank / "unittest.log").read_text())
+            self.assertFalse(expired_home.exists())
+
     def test_explicit_l7_and_all_case_plans_print_their_judged_population(self):
         import contextlib
         import io
@@ -1426,6 +1500,86 @@ class CensusSelectionTests(StableSourceFixture, unittest.TestCase):
                 findings = [row for row in result["findings"] if row["command"] == case]
                 self.assertEqual(set(subject.METRICS), {row["metric"] for row in findings})
                 self.assertTrue(all(row["ratio"] == 2.0 for row in findings))
+
+    def test_ledger_hold_floor_records_all_pairs_without_a_finding(self):
+        subject = CensusInstrumentTests().subject()
+        l7d_holds = (
+            (0.000101542, 0.000229166), (0.000220709, 0.000203542),
+            (0.000230209, 0.000209792), (0.000212875, 0.000225417),
+            (0.000062208, 0.000209708),
+        )
+        for label, holds, expected, ratios, read_10x in (
+            ("three milliseconds", [(0.0002, 0.003)] * 5, "red", [15.0] * 5, 10),
+            ("at one millisecond", [(0.0002, 0.001)] * 5, "red", [5.0] * 5, 10),
+            ("one millisecond at 1x", [(0.001, 0.0002)] * 5, "pass", [0.2] * 5, 10),
+            ("under one millisecond", [(0.0002, 0.0009)] * 5,
+             "below_resolution_floor", [4.5] * 5, 10),
+            ("l7d wait-idle", l7d_holds, "below_resolution_floor",
+             [2.257, 0.922, 0.911, 1.059, 3.371], 10),
+            ("l7d scaled above the floor", [(small * 10, large * 10) for small, large in l7d_holds],
+             "ambiguous", [2.257, 0.922, 0.911, 1.059, 3.371], 10),
+            ("undefined hold ratio", [(0.0, 0.0009)] * 5,
+             "below_resolution_floor", [None] * 5, 10),
+            ("read bytes still red", [(0.0002, 0.0009)] * 5,
+             "below_resolution_floor", [4.5] * 5, 30),
+        ):
+            with self.subTest(label=label):
+                pairs = [{"order": [1, 10] if index % 2 == 0 else [10, 1],
+                          "1": {"cpu_seconds": 1.0, "read_bytes": 10, "ledger_hold_seconds": small},
+                          "10": {"cpu_seconds": 1.0, "read_bytes": read_10x, "ledger_hold_seconds": large}}
+                         for index, (small, large) in enumerate(holds)]
+
+                def admitted(_case, _bank):
+                    return {"native_complete": True, "scratch_removed": True,
+                            "source_unchanged": True, "pairs": pairs}
+
+                with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary:
+                    bank = Path(temporary).resolve()
+                    subject.remaining_census(bank, cases=["wait-idle"], case_runner=admitted)
+                    recorded = json.loads((bank / "result.json").read_text())
+                self.assertEqual({}, recorded["errors"])
+                self.assertTrue(recorded["selection_complete"])
+                case = recorded["cases"]["wait-idle"]
+                self.assertEqual(pairs, case["pairs"])
+                row = case["comparison"]["metrics"]["ledger_hold_seconds"]
+                self.assertEqual([max(arm) for arm in zip(*holds)], [row["1"], row["10"]])
+                self.assertEqual(ratios, [None if ratio is None else round(ratio, 3)
+                                          for ratio in row["pair_ratios"]])
+                self.assertEqual(expected, row["classification"])
+                if label.startswith("l7d"):
+                    self.assertEqual("pass", row["aggregate_classification"])
+                    self.assertEqual(["red", "pass", "pass", "pass", "red"], row["pair_classifications"])
+                findings = ["ledger_hold_seconds"] if expected in {"red", "ambiguous"} else []
+                if read_10x == 30:
+                    findings.append("read_bytes")
+                self.assertEqual(findings, [finding["metric"] for finding in recorded["findings"]])
+
+    def test_l7_control_records_native_deferred_metrics_from_the_verdict(self):
+        subject = CensusInstrumentTests().subject()
+        command = subject._load(subject.ROOT / "scripts/bus-scale-census.py",
+                                "bus_scale_full_control_verdict")
+        cases = set(subject.population(_parser())["cases"]) - {"send"}
+        verdict = command.instrument.verdict_population(cases, "l7")
+        selector = ("tests.harbor_bus_scale_expanded_observation.ExpandedObservationTests."
+                    "test_native_daemon_consent_executes_at_its_original_canonical_coordinate")
+        suite = unittest.defaultTestLoader.loadTestsFromName(selector)
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary,\
+                patch.object(command, "full_scale_suite", return_value=suite):
+            bank = Path(temporary) / "controls"
+            receipt = command.run_full_scale_controls(bank, verdict)
+            log = (bank / "unittest.log").read_text()
+
+        self.assertTrue(receipt["successful"], receipt)
+        self.assertEqual([selector], receipt["expected_ids"])
+        self.assertEqual([], receipt["skips"])
+        ruling = next(row for row in verdict["deferred"] if row["case"] == "wake-daemon-serve")
+        observations = receipt.get("deferred_observations", [])
+        self.assertEqual(1, len(observations), "the native control must report its owner deferral")
+        self.assertEqual(ruling, {key: observations[0][key] for key in ruling})
+        self.assertEqual(selector, observations[0]["test"])
+        self.assertGreater(observations[0]["metrics"]["cpu_seconds"], 0)
+        self.assertGreater(observations[0]["metrics"]["bytes_read"], 0)
+        self.assertIn("DEFERRED " + ruling["row"], log)
 
     def _deferral_control(self, subject, mode, *, extra_case=None):
         cases = {case: {} for case in ("status", "doctor", "seat-teardown",

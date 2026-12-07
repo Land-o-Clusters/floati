@@ -13,6 +13,10 @@ from fractions import Fraction
 from tests.bus_scale_commands import _signature, classify_contract
 
 
+# OPUS-RULED 2026-12-01: retain sub-millisecond holds as census evidence,
+# with the same release treatment as the owner's single-MB memory ruling.
+LEDGER_HOLD_FLOOR_SECONDS = 0.001
+
 _METRICS = ("cpu_seconds", "read_bytes", "ledger_hold_seconds")
 _ROW_FIELDS = frozenset({"subcommand", "metric", "ratio", "classification", "contract"})
 
@@ -49,13 +53,15 @@ def _classification(small: int | float, large: int | float, ratio: float) -> str
     return "red" if exceeds else "pass"
 
 
-def compare_pairs(pairs: list[dict], *, history_output: bool = False) -> dict:
+def compare_pairs(pairs: list[dict], *, history_output: bool = False,
+                  ledger_hold_floor: bool = False) -> dict:
     """Compare exactly five predeclared alternating 1x/10x pairs.
 
     Retain aggregate information, but classify by at least four of five
     individual pair verdicts. A three/two split remains ambiguous.
     """
-    return _compare_pairs(pairs, history_output=history_output, count=5)
+    return _compare_pairs(pairs, history_output=history_output, count=5,
+                          ledger_hold_floor=ledger_hold_floor)
 
 
 def compare_first_pass(pairs: list[dict], *, history_output: bool = False) -> dict:
@@ -63,7 +69,7 @@ def compare_first_pass(pairs: list[dict], *, history_output: bool = False) -> di
     return _compare_pairs(pairs, history_output=history_output, count=2)
 
 
-def compare_output_proportional_pairs(pairs: list[dict]) -> dict:
+def compare_output_proportional_pairs(pairs: list[dict], *, ledger_hold_floor: bool = False) -> dict:
     """Judge CPU and read work per census-measured emitted byte; hold stays absolute.
 
     Eligibility is the caller's parser-help-bound census contract. This helper
@@ -85,7 +91,7 @@ def compare_output_proportional_pairs(pairs: list[dict]) -> dict:
                 raise ValueError("bytes_emitted must be a positive nonboolean integer")
             row[arm] = {key: sample[key] for key in _METRICS}
         stripped.append(row)
-    result = compare_pairs(stripped)
+    result = compare_pairs(stripped, ledger_hold_floor=ledger_hold_floor)
     emitted = {arm: sum(pair[arm]["bytes_emitted"] for pair in pairs) for arm in ("1", "10")}
     for metric, basis in (("cpu_seconds", "cpu_seconds / bytes_emitted"),
                           ("read_bytes", "bytes_read / bytes_emitted")):
@@ -124,7 +130,16 @@ def _pair_verdict(ratios):
     return verdict, classes
 
 
-def _compare_pairs(pairs, *, history_output, count):
+def _hold_ratio_diagnostic(small, large):
+    ratio = None
+    try:
+        ratio = _ratio(small, large)
+        return ratio, _classification(small, large, ratio)
+    except ValueError:
+        return ratio, "unresolved"
+
+
+def _compare_pairs(pairs, *, history_output, count, ledger_hold_floor=False):
     if type(history_output) is not bool:
         raise ValueError("history_output must be an actual boolean")
     if type(pairs) is not list or len(pairs) != count:
@@ -166,14 +181,23 @@ def _compare_pairs(pairs, *, history_output, count):
             _number(aggregate, positive=metric == "cpu_seconds")
             aggregates[arm] = aggregate
         small, large = aggregates["1"], aggregates["10"]
-        ratio = _ratio(small, large)
-        aggregate_classification = _classification(small, large, ratio)
-        pair_ratios = [_ratio(pair["1"][metric], pair["10"][metric]) for pair in pairs]
-        for pair, pair_ratio in zip(pairs, pair_ratios):
-            _classification(pair["1"][metric], pair["10"][metric], pair_ratio)
-        classification, pair_classes = _pair_verdict(pair_ratios)
-        if history_output and metric != "ledger_hold_seconds":
-            classification = "info"
+        samples = [(pair["1"][metric], pair["10"][metric]) for pair in pairs]
+        if (ledger_hold_floor and metric == "ledger_hold_seconds"
+                and max(small, large) < LEDGER_HOLD_FLOOR_SECONDS):
+            ratio, aggregate_classification = _hold_ratio_diagnostic(small, large)
+            diagnostics = [_hold_ratio_diagnostic(*sample) for sample in samples]
+            pair_ratios = [value for value, _ in diagnostics]
+            pair_classes = [vote for _, vote in diagnostics]
+            classification = "below_resolution_floor"
+        else:
+            ratio = _ratio(small, large)
+            aggregate_classification = _classification(small, large, ratio)
+            pair_ratios = [_ratio(*sample) for sample in samples]
+            for (small_sample, large_sample), pair_ratio in zip(samples, pair_ratios):
+                _classification(small_sample, large_sample, pair_ratio)
+            classification, pair_classes = _pair_verdict(pair_ratios)
+            if history_output and metric != "ledger_hold_seconds":
+                classification = "info"
         metrics[metric] = {
             "1": small, "10": large, "ratio": ratio,
             "classification": classification,

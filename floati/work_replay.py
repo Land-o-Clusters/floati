@@ -103,7 +103,7 @@ def _work_mail(root, consumption, message_ids):
     if not mail:
         return mail, None
     cursor = consumption.cursor
-    epochs, gap = event_epochs(root)
+    epochs, gap = event_epochs(root, message_ids=message_ids)
     for archive, events in epochs:
         planes = {}
         for event in events:

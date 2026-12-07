@@ -32,8 +32,8 @@ REGISTRY_KINDS = {
 }
 
 
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+def utc_now(*, timespec: str = "milliseconds") -> str:
+    return datetime.now(timezone.utc).isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 def node_lifetime(records: List[Dict[str, Any]], node_id: str) -> str:

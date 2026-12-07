@@ -36,7 +36,8 @@ EXPECTED = {
         "is_shallow_repository": 1
     },
     "floati/manifest.py": {
-        "_git_tracked_files": 2
+        "_git_tracked_files": 1,
+        "_read_git_inventory": 1,
     },
     "floati/deploy.py": {
         "_git": 1,

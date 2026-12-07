@@ -18,6 +18,7 @@ from pathlib import Path
 
 from floati import records, send_prefix
 from floati.events import EVENT_KINDS, validate_event_records
+from floati.framing import encode_frame
 from floati.inbox_prefix import storage_declaration
 from floati.root import FloatiRoot
 from _bus_scale_fixture_proofs import bus_scale_cursor_prefix_effects as _keys
@@ -132,10 +133,12 @@ def _event_map(rows):
     id_stream = bytearray(b"floati-seat-teardown-prefix-v2\0events.jsonl\0")
     digest = hashlib.sha256(id_stream)
     partial, executions = [], 0
-    expected, counts = {}, {}
+    expected, counts, asks = {}, {}, {}
+    canonical = bytearray()
     if rows:
         expected[_base._key("first", "physical")] = rows[0]
     for position, row in enumerate(rows, 1):
+        canonical.extend(encode_frame(row))
         identity = row["id"].encode("utf-8")
         data = len(identity).to_bytes(4, "big") + identity
         digest.update(data)
@@ -154,19 +157,35 @@ def _event_map(rows):
         elif row["kind"] == "message_retracted":
             expected[_base._key("retracted", row["retracted_message_id"])] = row
             expected[_base._key("retracted-at", row["retracted_message_id"])] = position
+        elif row["kind"] in records.ASK_RECORD_KINDS:
+            question = row["id"] if row["kind"] == "ask_question" else row["reply_to"]
+            ordinal = asks.get(question, 0)
+            key = json.dumps([question, ordinal], ensure_ascii=True, separators=(",", ":"))
+            expected[_base._key("ask", key)] = row
+            asks[question] = ordinal + 1
+            expected[_base._key("ask-id", row["id"])] = position
+            kind = row["kind"]
+            if kind != "ask_timeout":
+                key = ["terminal" if kind in {"ask_answer", "ask_decline"} else kind, row["idempotency_key"]]
+                if kind == "ask_presentation":
+                    key.append(row["sender"])
+                expected.setdefault(_base._key("ask-key",
+                    json.dumps(key, ensure_ascii=True, separators=(",", ":"))), question)
         elif row["kind"] == "seat_execution":
             expected[_base._key("execution", str(executions))] = row
             executions += 1
     state, tail = _midstate(id_stream)
+    ask_state, ask_tail = _midstate(canonical)
     folds = {"teardown": {"state": state, "length": len(id_stream),
-        "tail": tail.hex(), "partial": partial, "executions": executions}}
+        "tail": tail.hex(), "partial": partial, "executions": executions}, "archives": False,
+        "ask_sha256": {"state": ask_state, "length": len(canonical), "tail": ask_tail.hex()}}
     return expected, folds
 
 
 def _binding(root):
-    binding = _keys._binding(root, RELATIVE, EVENT_KINDS, "inbox-prefix-v1")
+    binding = _keys._binding(root, RELATIVE, EVENT_KINDS, "inbox-prefix-v2")
     binding["revision"] = {"source": send_prefix._revision(), "reader_version": records.READER_VERSION}
-    binding["folds"] = {"teardown": 1}
+    binding["folds"] = {"teardown": 1, "archives": 1, "ask_sha256": 1}
     return binding
 
 
@@ -222,8 +241,13 @@ def verify_inbox_prefix_append_effect(home, before, after, delta, prefix_input=N
     require(set(old_map) <= set(current_map)
         and all(current_map[key] == value for key, value in old_map.items()),
         "append changed an immutable retained map member")
+    batch = rows[len(old_rows):]
     fresh = set(current_map) - set(old_map)
-    require(bool(fresh), "declared inbox append added no membership evidence")
+    # Ask's event kinds advance the authenticated ledger head without
+    # introducing message membership. A cut boundary can still add a fold.
+    ask_kinds = {"ask_question", "ask_timeout", "ask_presentation", "ask_answer"}
+    require(bool(fresh) or all(row["kind"] in ask_kinds for row in batch),
+            "declared inbox append added no membership evidence")
     expected_cache = dict(old_cache)
     for key in fresh:
         path = CACHE + "/nodes/" + format(int(key, 2), "064x")
@@ -263,8 +287,7 @@ def verify_inbox_prefix_append_effect(home, before, after, delta, prefix_input=N
         and _base._metadata(root.tenant_home, CACHE) == metadata
         and _file_identities(root.tenant_home, cache) == current_identities,
         "source or append bank changed during proof")
-    batch = rows[len(old_rows):]
-    semantic = {"operation": "verified_inbox_prefix_append", "format": "inbox-prefix-v1",
+    semantic = {"operation": "verified_inbox_prefix_append", "format": binding["format"],
         "before_records": len(old_rows), "after_records": len(rows), "appended_records": len(batch),
         "appended_kinds": [row["kind"] for row in batch],
         "complete_transcripts_and_maps_validated": True, "both_checkpoint_seals_validated": True,

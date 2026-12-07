@@ -212,6 +212,12 @@ _ADVISORY_LOCK_SITES = {
     ("floati/claude_hook_relay.py", "_gate_directory"):
         "nonblocking per-session relay watermark lease held across the inbox scan and context flush; "
         "concurrent hooks skip instead of waiting, outside the shared ledger lock class",
+    ("floati/cross_keystore.py", "_issue_recorded"):
+        "per-slot intent inode locked before publication and inherited by the key-store helper "
+        "so a backend write can remain fenced after its caller exits",
+    ("floati/cross_keystore.py", "_recovered"):
+        "nonblocking probe and exclusive settlement of the same intent inode; "
+        "a held lease reads OUTSTANDING without a ledger-lock wait",
     ("floati/planes.py", "_cas_lock"):
         "outer CAS lock; its own cas_lock_timeout vocabulary and budget",
     ("floati/planes.py", "_existing_cas_read_lock"):

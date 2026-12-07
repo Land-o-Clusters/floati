@@ -21,7 +21,7 @@ from .bus_epoch import _epoch_receipt_archive_path, _read_epoch_archive_payloads
 from .errors import IntegrityFailure, ProtocolRefusal
 from .framing import FrameError, decode_frames
 from .ids import uuid7_hex
-from .jsonl import append_record
+from .jsonl import append_record, read_records_snapshot
 
 REMOVAL_LEDGER = "receipts/epoch-archive-removals.jsonl"
 REMOVAL_KIND = "epoch_archive_removal"
@@ -130,8 +130,6 @@ def _stamp(observed):
 
 
 def _removal_receipt(root, receipt, actor, trigger, observed, archive):
-    if receipt["epoch_id"] in removed_epoch_ids(root):
-        return
     facts = container_facts(archive)
     record = {"schema_version": 0, "kind": REMOVAL_KIND,
               "id": "epoch-archive-removal-" + uuid7_hex(), "tenant_id": root.tenant_id,
@@ -155,26 +153,48 @@ def retain_rolled_epochs(root, admission, observed, *, actor, trigger):
         return {"compressed": 0, "expired": 0}
     policy = read_archive_policy(root)
     receipts = iter_roll_receipts(root)
+    removals = {}
+    for row in read_records_snapshot(root, REMOVAL_LEDGER, allowed_kinds={REMOVAL_KIND}):
+        if row["epoch_id"] in removals:
+            raise _invalid("multiple removal receipts name the same epoch")
+        removals[row["epoch_id"]] = row
+    roll_ids = {row["epoch_id"] for row in receipts}
+    for epoch_id, removal in removals.items():
+        recorded_path = root.tenant_home / Path(removal["archive_path"]).name
+        if epoch_id not in roll_ids and (recorded_path.exists() or recorded_path.is_symlink()):
+            raise _invalid("pending removal lacks its original roll receipt")
     compressed = []
     for receipt in receipts:
         archive = _owned_archive(root, receipt)
         if archive.is_dir():
+            if receipt["epoch_id"] in removals:
+                raise _invalid("pending removal no longer names a compressed archive")
             _compress(archive)
             compressed.append(receipt["epoch_id"])
     expiring = []
     for receipt in receipts:
         decision = retention_decision(receipt, policy, observed)
         archive = _owned_archive(root, receipt)
-        if decision["expired"] and archive.is_file() and receipt["epoch_id"] not in removed_epoch_ids(root):
-            expiring.append((receipt, archive))
+        removal = removals.get(receipt["epoch_id"])
+        if removal is not None and archive.exists():
+            if not archive.is_file() or not decision["expired"]:
+                raise _invalid("pending removal no longer satisfies the retention policy or file type")
+        if decision["expired"] and archive.is_file():
+            expiring.append((receipt, archive, removal))
     # Check every candidate while all original sources are still present. An
     # earlier unlink must not erase an origin needed by a later admission.
     from .archive_checkpoint import require_wd3_retirement_admission
-    for receipt, archive in expiring:
-        if archive.is_file():
-            require_wd3_retirement_admission(root, receipt)
-    for receipt, archive in expiring:
-        if archive.is_file():
+    for receipt, archive, _removal in expiring:
+        require_wd3_retirement_admission(root, receipt)
+    for receipt, archive, removal in expiring:
+        if removal is None:
             _removal_receipt(root, receipt, actor, trigger, observed, archive)
+        elif (removal["archive_path"] != receipt["archive_path"]
+              or removal["archive_sha256"] != receipt["archive_sha256"]
+              or removal["object_sha256"] != container_facts(archive)["sha256"]):
+            raise _invalid("pending removal differs from its recorded archive identity")
+        try:
             os.unlink(archive)
+        except OSError as exc:
+            raise _invalid("recorded archive could not be unlinked") from exc
     return {"compressed": len(compressed), "expired": len(expiring)}

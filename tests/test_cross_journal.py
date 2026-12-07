@@ -3155,15 +3155,104 @@ class CrossRestartTests(unittest.TestCase):
                           human_act=dict(channel="controlling_terminal", rendered_digest="c" * 64))
         return cap, activation
 
-    def _ir_production_pair(self, suffix, *, listen=(), **adapters):
+    def test_attended_ssh_transport_survives_journal_restart_only_as_local_pair_evidence(self):
+        directory, options, start, complete = self._r9_attended_fixture(
+            "attended-ssh", version=2, journal_type=ProductionJournal)
+        options["prove_pair_material"] = lambda record, **_: True
+        writer = ProductionJournal(directory, **options)
+        writer.append(Capability("A", verb="enable"), complete)
+        cap, historical = self._pair_v1_opening(writer, start, "1"*32, "4"*32, "2"*32, "3"*32)
+        launcher = "/opt/bin/floati"
+        historical["peer_descriptor"]["ssh_launcher"] = launcher
+        selection = {"name": "ssh", "mode": "delegated", "user": "mira", "host": "desk.example",
+                     "port": 22, "launcher": launcher, "alias": "private-studio"}
+        from floati.cross_pair_codes import grant_panel_digest
+        proposed = dict(historical, schema_version=2, transport=selection,
+                        human_act=dict(historical["human_act"], rendered_digest=grant_panel_digest(
+                            "T", historical["transcript_receipt_digest"], [], [])))
+        before = writer.read_committed(require_settled=True)
+        for bad in ({}, {key: value for key, value in selection.items() if key != "alias"},
+                    dict(selection, port=True), dict(selection, launcher="/different")):
+            with self.subTest(bad_fields=tuple(sorted(bad))), self.assertRaises(ProtocolRefusal):
+                writer.activate_pair(cap, dict(proposed, transport=bad),
+                                     prepare=lambda _: self.fail("invalid selection reached material preparation"))
+            self.assertEqual(before, writer.read_committed(require_settled=True))
+        self.assertEqual("committed", writer.activate_pair(cap, proposed, prepare=lambda _: None).status)
+        fresh = ProductionJournal(directory, **options)
+        stored = fresh.lookup_pair(historical["pair_id"])
+        self.assertEqual("published", stored["state"])
+        self.assertEqual(selection, stored["activation"]["transport"])
+        self.assertEqual(historical["transcript_receipt_digest"], stored["activation"]["transcript_receipt_digest"])
+        self.assertNotIn("private-studio", repr(stored["review"]))
+        before = fresh.read_committed()
+        with self.assertRaises(ProtocolRefusal):
+            fresh.activate_pair(cap, dict(proposed, transport=dict(selection, alias="replacement")), prepare=lambda _: None)
+        self.assertEqual(before, fresh.read_committed())
+
+    def _ir_production_pair(self, suffix, *, listen=(), historical=False, transport=None, **adapters):
         directory, options, start, complete = self._r9_attended_fixture(
             suffix, version=2, journal_type=ProductionJournal, listen=listen)
         options.update({"prove_pair_material": lambda record, **_: True}, **adapters)
         writer = ProductionJournal(directory, **options)
         self.assertEqual("committed", writer.append(Capability("A", verb="enable"), complete).status)
         cap, activation = self._pair_v1_opening(writer, start, "1" * 32, "4" * 32, "2" * 32, "3" * 32)
+        if not historical:
+            from floati.cross_pair_codes import grant_panel_digest
+            if transport and transport.get("name") == "ssh":
+                activation["peer_descriptor"]["ssh_launcher"] = transport["launcher"]
+            activation = dict(activation, schema_version=2,
+                              human_act=dict(activation["human_act"], rendered_digest=grant_panel_digest(
+                                  "T", activation["transcript_receipt_digest"], [], [])),
+                              transport=transport or {"name": "direct", "address": "127.0.0.1:4321"})
         self.assertEqual("committed", writer.activate_pair(cap, activation, prepare=lambda _: None).status)
         return writer, options, activation
+
+    def test_historical_pair_dial_writes_only_a_local_refusal_receipt(self):
+        writer, _, pair = self._ir_production_pair("historical-dial", historical=True,
+                                                    authorize_local_send=lambda *_: True,
+                                                    dial_prerequisites=lambda *_: True)
+        cap, source = self._lan_allocate(writer, pair)
+        before = writer.read_committed(require_settled=True).records
+        with self.assertRaises(ProtocolRefusal) as refused:
+            writer.begin_local_dial(cap, source.record_id, "sender")
+        self.assertEqual("cross_transport_grant_unproved", refused.exception.code)
+        after = writer.read_committed(require_settled=True).records
+        self.assertEqual(before, after[:-1])
+        self.assertEqual(("remote_transport_attempt", source.record_id, "refused_before_dial",
+                          refused.exception.refusal_detail["receipt_id"]),
+                         tuple(after[-1][key] for key in ("kind", "outbound_id", "outcome", "id")))
+
+    def test_historical_pair_is_excluded_only_after_gate_ownership_checks(self):
+        from floati.cross_gate import GateImage
+
+        qualified = True
+        writer, _, _, owner, image = self._lan_journal_pair(
+            "historical-gate", historical=True,
+            prove_pair_material=lambda *_args, **_kwargs: qualified,
+        )
+        with writer.gate_transaction() as gate:
+            self.assertEqual((), gate.pairs)
+        (writer.directory / "gate-state").write_bytes(GateImage.empty(owner.journal_id).encoded())
+        with self.assertRaises(ProtocolRefusal), writer.gate_transaction():
+            self.fail("a missing historical slot passed the gate ownership check")
+        (writer.directory / "gate-state").write_bytes(image.encoded())
+        qualified = False
+        with self.assertRaises(ProtocolRefusal), writer.gate_transaction():
+            self.fail("unproved historical material passed the gate ownership check")
+
+    def test_damaged_sealed_transport_grant_refuses_without_claiming_or_writing_a_receipt(self):
+        writer, _, pair = self._ir_production_pair("damaged-dial", authorize_local_send=lambda *_: True,
+                                                  dial_prerequisites=lambda *_: True)
+        cap, source = self._lan_allocate(writer, pair)
+        paths = [path for path in writer.directory.iterdir() if path.is_file()]
+        journal, = [path for path in paths if b'"address":"127.0.0.1:4321"' in path.read_bytes()]
+        journal.write_bytes(journal.read_bytes().replace(b'"address":"127.0.0.1:4321"', b'"address":"127.0.0!1:4321"'))
+        before = {path.name: path.read_bytes() for path in paths}
+        with self.assertRaises(ProtocolRefusal) as refused:
+            writer.begin_local_dial(cap, source.record_id, "sender")
+        self.assertEqual({"outcome": "refused_before_dial", "receipt": "UNKNOWN", "reason": "sealed-prefix-invalid"},
+                         refused.exception.refusal_detail)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in writer.directory.iterdir() if p.is_file()})
 
     def _lan_journal_pair(self, suffix, **adapters):
         from floati.cross_gate import GateImage, GateOwner
@@ -3174,6 +3263,145 @@ class CrossRestartTests(unittest.TestCase):
         image = GateImage.empty(owner.journal_id).provision(owner)
         writer.storage.create("gate-state", image.encoded())
         return writer, options, pair, owner, image
+
+    def test_unpaired_stdio_reads_only_the_gate_and_writes_no_protocol_bytes(self):
+        import os
+        from contextlib import ExitStack
+        from time import monotonic
+        from types import SimpleNamespace
+        from floati.cross_gate import GateImage
+        from floati.cross_lan import LanTransport, StdioEndpoint
+
+        directory, options, start, complete = self._r9_attended_fixture(
+            "stdio-unpaired", version=2, journal_type=ProductionJournal)
+        token, owner = "fixture-process-birth", object()
+        def inspect(record, candidate):
+            return "stdio" if (candidate is owner and record["pid"] == os.getpid()
+                               and record["start_token"] == token) else "unproved"
+        writer = ProductionJournal(directory, **options, verify_endpoint=inspect)
+        writer.append(Capability("A", verb="enable"), complete)
+        view = writer.read_committed(require_settled=True)
+        writer.storage.create("gate-state", GateImage.empty(view.journal_id).encoded())
+        transport = LanTransport(writer, SimpleNamespace(require=lambda: None), pair_material=lambda *_: None)
+        with self.assertRaises(ProtocolRefusal):
+            StdioEndpoint(transport, writer, token, owner=object())
+        self.assertEqual(view, writer.read_committed(require_settled=True))
+        endpoint = StdioEndpoint(transport, writer, token, owner=owner)
+        self.assertTrue(endpoint.current())
+        after_registration = writer.read_committed(require_settled=True)
+        with ExitStack() as files:
+            reader, writer_fd = os.pipe()
+            output, sender = os.pipe()
+            for fd in (reader, writer_fd, output, sender):
+                files.callback(os.close, fd)
+            os.write(writer_fd, bytes(64) + b"envelope")
+            self.assertIsNone(endpoint.accept_pipes(os.dup(reader), os.dup(sender), monotonic() + 5))
+            self.assertEqual(b"envelope", os.read(reader, 8))
+            os.set_blocking(output, False)
+            with self.assertRaises(BlockingIOError):
+                os.read(output, 1)
+        self.assertEqual(after_registration, writer.read_committed(require_settled=True))
+
+    def test_disabling_the_v2_pair_releases_the_owned_transport_inventory(self):
+        import os
+        import socket
+        from unittest.mock import patch
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+        from time import monotonic
+        from types import SimpleNamespace
+        from floati.cross_lan import LanTransport, TlsIdentity
+        from floati.cross_ssh import SshRuntime
+        from floati.cross_coordinates import semantic
+        from floati.cross_dial import TransportGrant
+
+        selection = {"name": "ssh", "mode": "strict", "user": "helper", "host": "fixture.invalid",
+                     "port": 22, "launcher": "/fixture"}
+        writer, options, pair, owner, _ = self._lan_journal_pair("transport-disable", transport=selection,
+                                                         authorize_local_send=lambda *_: True,
+                                                         dial_prerequisites=lambda *_: True)
+        start = next(semantic(row) for row in writer.read_committed().records if row.get("phase") == "enable_started")
+        grant = TransportGrant.from_activation(pair)
+        self.assertEqual("ssh", grant.name)
+        cap, source = self._lan_allocate(writer, pair)
+        command = self.base / "fixture-ssh"
+        command.write_text("#!/bin/sh\nprintf '%s\\n' \"$$\"\nexec /bin/cat\n")
+        command.chmod(0o700)
+        # Stop while the real fixture child owns its protocol descriptor, before a TLS open.
+        started = Queue()
+        def waiting_for_tls(raw, identity, **_):
+            raw.settimeout(10)
+            with raw.makefile("rb") as stream:
+                started.put(int(stream.readline(24)))
+                stream.read()
+            raise EOFError
+        runtime = SshRuntime(lambda exe, target, bootstrap: exe == str(command) and target == grant.target)
+        identity = TlsIdentity(command, command, b"the local handshake leaf", bytes.fromhex(pair["peer_der"]))
+        transport = LanTransport(writer, SimpleNamespace(require=lambda: None), ssh_runtime=runtime,
+                                 pair_material=lambda *_: (bytes(32), identity))
+        worker = ThreadPoolExecutor(1)
+        self.addCleanup(worker.shutdown)
+        self.addCleanup(transport.stop_outgoing)
+        executable = patch("floati.cross_ssh._SSH_EXECUTABLE", str(command))
+        tls = patch("floati.cross_lan.TlsStream", waiting_for_tls)
+        with executable, tls:
+            dial = worker.submit(transport.dial, cap, source.record_id, "sender", monotonic() + 15)
+            pid = started.get(timeout=10)
+        def process_absent():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+        self.assertFalse(process_absent())
+        pair_item = "pair:" + pair["pair_id"]
+        values = {item: writer.directory / ("fixture-" + item) for item in
+                  ("configuration", "sentinel", pair_item)}
+        proofs = {item: options["enable_inventory"].expected(item, start) for item in values}
+        for item, path in values.items():
+            path.write_text(proofs[item])
+        values["gate"] = writer.directory / "gate-state"
+        proofs["gate"] = options["enable_inventory"].expected("gate", start)
+        with socket.socket(socket.AF_UNIX) as listener:
+            socket_path = writer.directory / "window"
+            listener.bind(str(socket_path))
+            listener.listen(1)
+            class Effects:
+                def inventory(self, scope, rows):
+                    return {pair_item: proofs[pair_item]}
+
+                def read(self, item, scope, proof):
+                    path = values.get(item)
+                    if path is None or not path.exists():
+                        return "safe_absent", None
+                    if item == "gate":
+                        from floati.cross_gate import GateImage
+                        GateImage.decode(path.read_bytes()).counters(owner, "T-to-S")
+                        return "owned", proofs[item]
+                    return "owned", path.read_text()
+
+                def remove(self, item, scope, proof):
+                    if item == pair_item:
+                        transport.stop_outgoing()
+                        listener.close()
+                        socket_path.unlink()
+                    values[item].unlink()
+
+                def checks(self, scope):
+                    return {"unit_absent": True, "unit_not_loadable": True, "no_listener": listener.fileno() == -1,
+                            "no_live_endpoint": process_absent()}
+
+            result = writer.teardown_disable(Capability("L", verb="disable"), start, effects=Effects())
+            self.assertEqual("complete", result["state"], result)
+            self.assertEqual(-1, listener.fileno())
+            self.assertFalse(socket_path.exists())
+        self.assertTrue(all(not path.exists() for path in values.values()))
+        self.assertIsNone(options["anchor_store"].read())
+        self.assertTrue(process_absent())
+        with self.assertRaises((EOFError, OSError, ProtocolRefusal)):
+            dial.result(timeout=5)
+        with self.assertRaises(ProtocolRefusal):
+            writer.begin_local_dial(cap, source.record_id, "sender")
 
     def _lan_open_proof(self, pair, counter, *, side="listener", owner="endpoint"):
         return _record("remote_session_opened", f"lan-open-{counter}", schema_version=1, pair_id=pair["pair_id"],

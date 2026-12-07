@@ -167,6 +167,15 @@ def bank_tree(prefix):
             # Unlike get(), this remains usable inside the append transaction.
             with prefix._scope():
                 return prefix._read_entry(send_prefix._key(TREE_DOMAIN, digest))
+    elif isinstance(prefix, send_prefix.Prefix):
+        def read(digest):
+            # The authenticated catalog or parent already names this exact
+            # content digest. Packed and loose payloads are keyed by that
+            # digest, so a second walk through the global trie adds no proof.
+            # Prepared and unprepared prefixes may instead hold it in pages.
+            if "pages" in prefix.payload or "filter" in prefix.payload:
+                return prefix.get(TREE_DOMAIN, digest)
+            return prefix._node(digest)
     else:
         read = lambda digest: prefix.get(TREE_DOMAIN, digest)
     return Tree(read, lambda digest, value: prefix.set(TREE_DOMAIN, digest, value))
@@ -425,6 +434,52 @@ class Observation:
         if not self.current():
             raise send_prefix.CacheMiss()
         return tuple(sorted(self._sources.items()))
+
+    def compact_health_projection(self, nodes):
+        """Use the sealed projection for the same exact historical health facts."""
+        from .doctor_mail_cache import read
+
+        if not self.current():
+            raise send_prefix.CacheMiss()
+        receipts = {node: {"delivery_times": {}, "acknowledgment_times": {},
+                           "latest_delivery_at": None} for node in nodes}
+        events, planes = [], {}
+        for row in read(self.events):
+            if row is None:
+                continue
+            identity, stamp, node, plane = row
+            if node in receipts:
+                events.append({"kind": "message_envelope", "recipient": node,
+                               "id": identity, "timestamp": stamp})
+                planes.setdefault((node, plane), set()).add(identity)
+        for node, facts in receipts.items():
+            for plane, families in self._planes.get(node, {}).items():
+                members = planes.get((node, plane), set())
+                for family, key, kinds in (
+                    ("deliveries", "delivery_times", {"delivery_receipt", "delivered_unpresented"}),
+                    ("acks", "acknowledgment_times", {"ack_receipt"}),
+                ):
+                    if family not in families:
+                        continue
+                    prefix, _folds = families[family]
+                    selected = set()
+                    for kind, stamp, items in read(prefix):
+                        # The original indexed reader selects the first row
+                        # for each member, and requires every row to be seen.
+                        if kind not in kinds or not set(items) <= members or not set(items) - selected:
+                            raise send_prefix.CacheMiss()
+                        selected.update(items)
+                        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                        times = facts[key]
+                        for identity in items:
+                            if identity not in times or moment < times[identity]:
+                                times[identity] = moment
+                        latest = facts["latest_delivery_at"]
+                        if family == "deliveries" and (latest is None or moment > latest):
+                            facts["latest_delivery_at"] = moment
+        if not self.current():
+            raise send_prefix.CacheMiss()
+        return events, receipts
 
     def health_projection(self, nodes):
         """Recover exact health inputs only when every receipt is accounted for.

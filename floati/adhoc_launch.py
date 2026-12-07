@@ -191,9 +191,8 @@ def _write_default_policy(root):
 
 def grant_adhoc_launch(root, profile, *, authority_subject, authority_epoch, now=None):
     """Record the CLI's explicit human act through existing approval owners."""
-    # Approval owners persist millisecond timestamps. Use that exact observation
-    # for the whole request/decision/grant chain so rounding cannot widen TTL.
-    current = _time(timestamp(current_time(now)))
+    # Judge the remaining lifetime before approval owners format their receipts.
+    current = current_time(now)
     with epoch_guard(root, exclusive=True), _profile(root, profile, current):
         authority = _authority(root, authority_subject, authority_epoch, current)
         policy = _policy(root, preview=True)
@@ -238,8 +237,11 @@ def grant_adhoc_launch(root, profile, *, authority_subject, authority_epoch, now
             approvals.require_approved_action(request["id"], decision["id"], requester=profile["node_id"],
                 exact_action_digest=preview["exact_action_digest"], now=current)
         else:
+            # The recorded request's integer TTL starts at its stored
+            # millisecond. Admission and the available TTL used the full clock.
+            recorded_at = _time(timestamp(current))
             decision = approvals.decide(request["id"], authority["holder"], "approved", None,
-                granted_scope="worker:" + profile["node_id"], granted_ttl_seconds=ttl, now=current)
+                granted_scope="worker:" + profile["node_id"], granted_ttl_seconds=ttl, now=recorded_at)
         grant = CapabilityGrantLedger(root).grant(profile["node_id"], CAPABILITY, policy,
             request["id"], decision["id"], now=current)
         return {"launch_preview": preview, "launch_grant": grant}

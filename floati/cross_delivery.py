@@ -15,6 +15,35 @@ _FIELDS = {
     "v", "pair_id", "direction", "sender_node", "recipient_node", "message_class", "kind",
     "reply_to", "repo", "sha", "doc", "note",
 }
+_INGRESS_BURST_MS = 20_000
+_INGRESS_TOKEN_MS = 2_000
+
+
+def ingress_budget(records, pair):
+    """Project the latest local pair charge, including any retired prefix."""
+    latest = None
+    for row in records:
+        if (row.get("pair_id") != pair or row["kind"] not in {"remote_inbound", "cross_prune_checkpoint"}
+            or "ingress_budget" not in row):
+            continue
+        budget = row["ingress_budget"]
+        if (not isinstance(budget, list) or len(budget) != 2 or any(type(value) is not int for value in budget)
+            or not 0 <= budget[0] <= MAX_INTEGER or not 0 <= budget[1] <= _INGRESS_BURST_MS - _INGRESS_TOKEN_MS):
+            raise ProtocolRefusal("cross_delivery_history_lost", "the pair's recorded ingress budget is invalid")
+        # At one clock tick, the later charge has less remaining credit.
+        if latest is None or (budget[0], -budget[1]) > (latest[0], -latest[1]):
+            latest = budget
+    return latest
+
+
+def charge_ingress(prior, now_ms):
+    """Charge one new delivery at 30 per minute, with a burst of ten."""
+    last, credit = prior if prior is not None else (now_ms, _INGRESS_BURST_MS)
+    now_ms = max(last, now_ms)
+    available = min(_INGRESS_BURST_MS, credit + now_ms - last)
+    if available < _INGRESS_TOKEN_MS:
+        return None
+    return [now_ms, available - _INGRESS_TOKEN_MS]
 
 
 def request_commitment(request: dict) -> str:

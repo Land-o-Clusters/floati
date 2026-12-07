@@ -41,6 +41,9 @@ class SerialSelftestTests(unittest.TestCase):
             root = Path(temporary)
             suite = root / "tests"
             suite.mkdir()
+            source_tests = selftest.repository_root() / "tests"
+            for name in ("__init__.py", "temp_roots.py"):
+                shutil.copyfile(source_tests / name, suite / name)
             (suite / "test_first.py").write_text(
                 "import os\n"
                 "import unittest\n"
@@ -51,7 +54,9 @@ class SerialSelftestTests(unittest.TestCase):
                 "class FirstDiscoveredTest(unittest.TestCase):\n"
                 "    def test_import_environment(self):\n"
                 "        self.assertEqual(tests.HOST_TEMP_ROOT, host_temp_at_import)\n"
-                "        self.assertEqual(tests.HOME_PIN_ROOT, home_at_import)\n",
+                "        self.assertEqual(tests.HOME_PIN_ROOT, home_at_import)\n"
+                "    def test_package_qualified_id(self):\n"
+                "        self.assertEqual('tests.test_first.FirstDiscoveredTest.test_package_qualified_id', self.id())\n",
                 encoding="utf-8",
             )
             home = root / "home"
@@ -270,8 +275,10 @@ class ParallelSelftestTests(unittest.TestCase):
         self.assertNotIn("bundle_verified", out)
         self.assertIn("test_fail.FailCase.test_marked", out)
         self.assertIn("test_sub.SubCase.test_marked [marked-subtest]", out)
-        self.assertIn("marked-failure", out)
-        self.assertIn("marked-subtest-error", out)
+        self.assertRegex(out, r"(?m)^failure test_fail\.FailCase\.test_marked .*marked-failure$")
+        self.assertRegex(
+            out, r"(?m)^subtest_error test_sub\.SubCase\.test_marked \[marked-subtest\] .*marked-subtest-error$",
+        )
         summary_at = out.find('"counts"')
         self.assertGreater(summary_at, out.find("test_fail.FailCase.test_marked"))
         self.assertGreater(summary_at, out.find("test_sub.SubCase.test_marked [marked-subtest]"))

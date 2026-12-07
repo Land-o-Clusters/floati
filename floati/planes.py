@@ -394,6 +394,12 @@ class AuthorityGrantStore:
 
     def exact_tail(self, subject_id: str) -> Dict[str, object]:
         """Return copied physical tail evidence without evaluating clocks or writing."""
+        with self.locked_tail(subject_id) as tail:
+            return tail
+
+    @contextmanager
+    def locked_tail(self, subject_id: str) -> Iterator[Dict[str, object]]:
+        """Keep authority writers out while a caller uses the exact tail."""
         path = self._store.path_for(subject_id)
         relative = path.relative_to(self._store.root.tenant_home)
         cas_lock = path.with_name(path.name + ".cas.lock")
@@ -405,11 +411,11 @@ class AuthorityGrantStore:
             records = read_records_snapshot(
                 self._store.root, relative, allowed_kinds={self._store.kind}
             )
-        if not records:
-            raise ProtocolRefusal(
-                "authority_missing", "no current authority record exists"
-            )
-        return dict(records[-1])
+            if not records:
+                raise ProtocolRefusal(
+                    "authority_missing", "no current authority record exists"
+                )
+            yield dict(records[-1])
 
     @shared_epoch_operation
     def claim(self, subject_id: str, holder: str, ttl_seconds: int, deadline_seconds: int, now: datetime) -> Dict[str, object]:

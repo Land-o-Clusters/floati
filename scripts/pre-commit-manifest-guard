@@ -4,12 +4,11 @@
 Ruling (msg-01a02882eeaf): "A CONTROL THAT ONLY RUNS AT THE END IS A
 DETECTOR, NOT A GUARD. When a defect recurs and its machine check already
 exists, the fix is never another test; it is moving the existing one
-earlier." This hook runs floati.manifest.verify_manifest as the LAST
+earlier." This hook runs floati.manifest.verify_staged_manifest as the LAST
 keystroke before every `git commit`.
 
-On a git worktree, deployable paths are intersected with `git ls-files`
-so untracked workspace files cannot freeze into the bundle
-(AD-1 GREEN fail, tracked_set_mismatch).
+The guard reads the manifest and deployable blobs from one tree written
+from Git's active index, including the temporary index for partial commits.
 
 Install (per clone or worktree):
     cp scripts/pre-commit-manifest-guard .git/hooks/pre-commit
@@ -39,9 +38,9 @@ def repo_root() -> Path:
 def main() -> int:
     root = repo_root()
     sys.path.insert(0, str(root))
-    from floati.manifest import verify_manifest
+    from floati.manifest import verify_staged_manifest
 
-    errors = verify_manifest(root)
+    errors = verify_staged_manifest(root)
     if errors:
         for error in errors:
             print(f"MANIFEST GUARD: {error}", file=sys.stderr)

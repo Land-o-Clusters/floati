@@ -133,6 +133,48 @@ class ConfluenceSeamTests(unittest.TestCase):
 
         return ConfluenceGrantLedger(root)
 
+    def assert_puddle_primary_keys(self, output, version):
+        # FleetReceiptsReader admits v0 too. This producer emits versions 1–3.
+        common = {"schema_version", "kind", "tenant_id", "snapshot_at", "grant_id", "entries"}
+        with_envelopes = common | {"excluded_wake_hold_receipt_count", "fleet_state", "roster"}
+        expected = {1: common, 2: with_envelopes, 3: with_envelopes}
+        source = "Puddle FleetReceiptsReader (Sources/PuddleFleetObservation/FleetReceiptsReader.swift)"
+        document = json.loads(output.read_bytes())
+        self.assertSetEqual(expected[version], set(document), source)
+        self.assertIs(type(document["schema_version"]), int, source)
+        self.assertEqual((version, "receipts_read_bundle"),
+                         (document["schema_version"], document["kind"]), source)
+
+    def test_puddle_primary_keys_match_fleet_receipts_reader(self):
+        from floati.confluence import materialize_bundle
+
+        ledger = self.ledger(self.root_a)
+        ledger.grant("puddle", "receipts-key-pin")
+        for enabled in (False, True):
+            if enabled:
+                ledger.grant("puddle-codex-activity", "activity-key-pin")
+            for version in (1, 2, 3):
+                with self.subTest(opt_in=enabled, version=version):
+                    output = materialize_bundle(self.root_a, consumer="puddle",
+                        out=self.base / "receipts-read.json", version=version)
+                    self.assert_puddle_primary_keys(output, version)
+
+    def test_puddle_primary_key_pin_detects_an_added_key(self):
+        from floati import confluence
+
+        build_document = confluence._bundle_document
+
+        def with_extra_key(*args, **kwargs):
+            return {**build_document(*args, **kwargs), "unreviewed_receipts_key": True}
+
+        self.ledger(self.root_a).grant("puddle", "receipts-key-perturbation")
+        with mock.patch.object(confluence, "_bundle_document", with_extra_key):
+            output = confluence.materialize_bundle(self.root_a, consumer="puddle",
+                out=self.base / "receipts-read.json", version=2)
+        with self.assertRaisesRegex(AssertionError, "FleetReceiptsReader.swift") as caught:
+            self.assert_puddle_primary_keys(output, 2)
+        self.assertIn("'unreviewed_receipts_key'", str(caught.exception))
+
     def test_ungranted_read_refuses_naming_the_grant_act(self) -> None:
         """Acceptance pin 1 (VS-5/VS-8): a typed refusal that tells the
         consumer the exact act that would authorize the read."""
@@ -330,6 +372,9 @@ class ConfluenceCliRoundTrip(unittest.TestCase):
         cli("confluence", "grant", "--root", str(root),
             "--consumer", "puddle", "--idempotency-key", "cli-1")
         status = cli("confluence", "status", "--root", str(root))
+        reader = "Puddle App/FleetDesignView.swift (confluence status stdout)"
+        self.assertIs(type(status["artifact_version"]), int, reader)
+        self.assertEqual((0, "confluence"), (status["artifact_version"], status["command"]), reader)
         self.assertEqual(1, len(status["evidence"]["grants"]))
         bundle = cli(
             "confluence", "bundle", "--root", str(root),
@@ -415,6 +460,38 @@ class ConfluencePhase4Tests(unittest.TestCase):
                 authority_expires_at="2026-08-30T23:59:00.000Z")
         self.assertEqual("managed_lease_mismatch", caught.exception.code)
 
+    def test_delayed_release_cannot_close_a_later_adoption(self) -> None:
+        from datetime import datetime, timezone
+
+        from floati.cli import _confluence_release
+        from floati.managed import ManagedSessions
+        from floati.planes import AuthorityGrantStore
+
+        self.ledger.grant("puddle", "k1")
+        grants = AuthorityGrantStore(self.root)
+
+        def adopt(subject):
+            lease = grants.claim(subject, "manager-a", 3600, 120, datetime.now(timezone.utc))
+            return confluence_adopt(
+                self.root, consumer="puddle", session="sess-1", manager="manager-a",
+                authority_subject=subject, authority_epoch=lease["epoch"],
+                authority_expires_at=lease["expires_at"],
+            )
+
+        first = adopt("subj-1")
+        release = mock.Mock(root=str(self.root.path), consumer="puddle", session="sess-1",
+                            manager="manager-a", authority_epoch=first["lease_epoch"],
+                            adoption_id=first["id"])
+        status, evidence, code = _confluence_release(release)
+        self.assertEqual(("ok", first["id"], 0), (status, evidence["adoption_id"], code))
+        second = adopt("subj-2")
+        self.assertEqual(first["lease_epoch"], second["lease_epoch"])
+        with self.assertRaises(ProtocolRefusal) as caught:
+            _confluence_release(release)
+        self.assertEqual("managed_release_mismatch", caught.exception.code)
+        state = ManagedSessions(self.root).project()["sess-1"]
+        self.assertEqual(("adopted", second["id"]), (state["state"], state["adoption_id"]))
+
     def test_adopt_and_release_round_trip_is_schema_valid(self) -> None:
         from datetime import datetime, timezone
 
@@ -436,7 +513,8 @@ class ConfluencePhase4Tests(unittest.TestCase):
             REPOSITORY_ROOT / "schemas/v0/session-adoption-record.schema.json")
         released = confluence_release(
             self.root, consumer="puddle", session="sess-1",
-            manager="manager-a", authority_epoch=lease["epoch"])
+            manager="manager-a", authority_epoch=lease["epoch"],
+            adoption_id=adoption["id"])
         validate_json_schema(
             released,
             REPOSITORY_ROOT / "schemas/v0/session-release-record.schema.json")

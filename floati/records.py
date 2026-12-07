@@ -19,7 +19,11 @@ from .root import IDENTIFIER_PATTERN
 from .adhoc_records import ADHOC_KINDS, ADHOC_RECORD_VERSIONS, ADHOC_SPECS, validate_adhoc_record
 from .needs_records import NEEDS_KINDS, NEEDS_SPECS, validate_needs_record
 from .territory_records import TERRITORY_KINDS, TERRITORY_SPECS, validate_territory_record
-from .t3_dispatch_records import T3_DISPATCH_KINDS, T3_DISPATCH_SPECS, validate_t3_dispatch
+from .t3_dispatch_records import (
+    EXTENDED_CHILD_LINK_KIND, EXTENDED_CHILD_LINK_SPEC, T3_DISPATCH_KINDS,
+    T3_DISPATCH_SPECS, WORK_LINK_KIND, WORK_LINK_SPEC, validate_extended_child_link,
+    validate_t3_dispatch, validate_work_link,
+)
 from .inbound_hold_records import INBOUND_HOLD_KINDS, INBOUND_HOLD_SPECS, validate_inbound_hold_record
 
 
@@ -674,6 +678,8 @@ _SPECS: Mapping[str, tuple[str, FrozenSet[str]]] = {
     **TERRITORY_SPECS,
     **INBOUND_HOLD_SPECS,
     **T3_DISPATCH_SPECS,
+    EXTENDED_CHILD_LINK_KIND: EXTENDED_CHILD_LINK_SPEC,
+    WORK_LINK_KIND: WORK_LINK_SPEC,
 }
 
 
@@ -800,7 +806,7 @@ _SPECIAL_V1_RECORD_KINDS = frozenset({
     "native_dispatch_launcher_record", "wake_daemon_directory_ownership_record",
     "codex_binding_repair_receipt", "epoch_history_commit", "bus_epoch_recovery_receipt",
     "declared_route_receipt",
-}) | NEEDS_KINDS | TERRITORY_KINDS | INBOUND_HOLD_KINDS | QUIET_KINDS | ASK_RECORD_KINDS | T3_DISPATCH_KINDS
+}) | NEEDS_KINDS | TERRITORY_KINDS | INBOUND_HOLD_KINDS | QUIET_KINDS | ASK_RECORD_KINDS | T3_DISPATCH_KINDS | {WORK_LINK_KIND, EXTENDED_CHILD_LINK_KIND}
 
 
 def is_newer_record_version(kind: str, version: object) -> bool:
@@ -978,6 +984,10 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         return validate_territory_record(record, expected_tenant, refuse)
     if kind in T3_DISPATCH_KINDS:
         return validate_t3_dispatch(record, expected_tenant, refuse)
+    if kind == EXTENDED_CHILD_LINK_KIND:
+        return validate_extended_child_link(record, expected_tenant, refuse)
+    if kind == WORK_LINK_KIND:
+        return validate_work_link(record, expected_tenant, refuse)
     if kind in INBOUND_HOLD_KINDS:
         return validate_inbound_hold_record(record, expected_tenant, refuse)
     prefix, fields = _SPECS[kind]

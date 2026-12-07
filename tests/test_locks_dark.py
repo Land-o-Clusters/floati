@@ -5,6 +5,7 @@ from tests.test_cli import LAUNCHER
 import json
 import re
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -61,20 +62,19 @@ class LocksDarkFenceTests(unittest.TestCase):
                 return True
 
         public_entry_points = (
-            scripts / "floati",
-            scripts / "capture-demo-assets.py",
+            [str(scripts / "floati")],
+            [sys.executable, str(scripts / "capture-demo-assets.py")],
         )
-        for path in public_entry_points:
+        for command in public_entry_points:
             completed = subprocess.run(
-                [str(path), "--help"],
+                [*command, "--help"],
                 cwd=REPOSITORY_ROOT,
                 check=False,
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
-            if completed.returncode != 0:
-                return True
+            self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
             if _LOCKS_COMMAND.search(completed.stdout + completed.stderr) is not None:
                 return True
         return False

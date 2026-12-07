@@ -23,9 +23,18 @@ def source_identity(root: Path) -> dict:
     if top.resolve() != root:
         raise ValueError("source_not_repository_root")
     unknown = _git(root, "ls-files", "--others", "-z").split(b"\0")
-    python_additions = sorted(name.decode() for name in unknown if name.endswith(b".py"))
+    python_additions = [name for name in unknown if name.endswith(b".py")]
+    if any(name.startswith(b".venv/") for name in python_additions):
+        from agent_bootstrap import owned_venv
+
+        try:
+            bootstrap = owned_venv(root)
+        except (OSError, ValueError):
+            bootstrap = None
+        if bootstrap is not None:
+            python_additions = [name for name in python_additions if not name.startswith(b".venv/")]
     if python_additions:
-        raise ValueError("untracked_python: " + ", ".join(python_additions))
+        raise ValueError("untracked_python: " + ", ".join(sorted(map(os.fsdecode, python_additions))))
     digest = hashlib.sha256()
     tracked = sorted(name for name in _git(root, "ls-files", "-z").split(b"\0") if name)
     for name in tracked:

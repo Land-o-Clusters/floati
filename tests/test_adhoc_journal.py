@@ -657,11 +657,13 @@ class AdhocProviderStatePrivacyTests(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(mock.patch("os.scandir", side_effect=inspect))
-            # Python 3.9 caches the original scandir on pathlib's accessor.
-            # Delegate both real entry points; newer pathlib uses global os.
+            # Intercept the actual traversal even when pathlib caches scandir.
             accessor = getattr(self.root.path, "_accessor", None)
             if accessor is not None:
                 stack.enter_context(mock.patch.object(accessor, "scandir", side_effect=inspect))
+            globber = getattr(self.root.path, "_globber", None)
+            if globber is not None:
+                stack.enter_context(mock.patch.object(globber, "scandir", side_effect=inspect))
             result = action()
         return result, entered
 

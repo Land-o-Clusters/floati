@@ -194,6 +194,142 @@ class DeliveryHealthScoreboardTests(DeliveryHealthTestBase):
                 self.assertLessEqual(sum(native_reads.values()), 2 * first_frame_bytes,
                     "warm Doctor replayed certified mail history: " + repr(native_reads))
 
+    def test_default_doctor_bounds_read_bytes_at_ten_times_acknowledged_history(self):
+        from floati import mail_summary, send_prefix
+        from tests.bus_scale_io import IOProbe
+
+        sender = public_ids.worker("alpha")
+        self.registry.register(sender, "opencode")
+        self.registry.register("bob", "opencode")
+        cursor = SparseCursor(self.root)
+        observation = datetime.now(timezone.utc).replace(microsecond=0)
+        source = self.home.parent / "absent-source"
+
+        class EmptyProcesses:
+            def snapshot(self):
+                return []
+
+        reads = []
+        with patch(__name__ + ".NOW", observation),\
+                patch("floati.cursor_workers.DEFAULT_SOURCE", EmptyProcesses()),\
+                patch("floati.doctor._utc_now", return_value=observation):
+            for count in range(1, 81):
+                message = self._send_at(3, sender, "bob")
+                self._drain_at(2, "bob")
+                cursor.ack("bob", [message], acting_session_id="history",
+                           now=observation - timedelta(minutes=1))
+                if count not in {8, 80}:
+                    continue
+                self.assertIsNotNone(send_prefix.warm(self.root))
+                mail_summary.warm(self.root)
+                self.assertIsNotNone(mail_summary.observe(self.root))
+                with IOProbe(self.root.tenant_home) as probe:
+                    artifact, healthy_status = Doctor(source, self.home, ref="HEAD",
+                        no_sandbox=True).artifact(now=observation)
+                probe.assert_complete()
+                reads.append(sum(probe.read_bytes_by_path.values()))
+                acknowledgment = next(row["acknowledgment"] for row in artifact["findings"]
+                    if row["code"] == "acknowledgment_health" and row["subject"] == "bob")
+                self.assertEqual(count, acknowledgment["acknowledged_count"])
+                self.assertEqual(count, len(acknowledgment["latencies"]))
+            for fault in ("truncated", "missing", "reordered"):
+                with self.subTest(fault=fault):
+                    bank = self.root.tenant_home / ".send-prefix/doctor-mail.bin"
+                    original = bank.read_bytes()
+                    if fault == "missing":
+                        bank.unlink()
+                    elif fault == "truncated":
+                        bank.write_bytes(original[:-1])
+                    else:
+                        boundary = 36 + int.from_bytes(original[32:36], "big")
+                        self.assertLess(boundary, len(original))
+                        bank.write_bytes(original[boundary:] + original[:boundary])
+                    try:
+                        damaged, status = Doctor(source, self.home, ref="HEAD",
+                            no_sandbox=True).artifact(now=observation)
+                        self.assertEqual(healthy_status, status)
+                        finding = next(row for row in damaged["findings"]
+                            if row["code"] == "acknowledgment_health" and row["subject"] == "bob")
+                        self.assertEqual(acknowledgment, finding["acknowledgment"])
+                        self.assertIn("cache_projection_damaged", {row["code"] for row in damaged["findings"]})
+                    finally:
+                        bank.write_bytes(original)
+                        bank.chmod(0o600)
+        self.assertLessEqual(reads[1], 1.5 * reads[0], f"1x and 10x Doctor read bytes: {reads}")
+
+    def test_old_send_leaf_flip_is_outside_default_scope_detected_deep_and_rejected_at_use(self):
+        import shutil
+        from floati import mail_summary, send_bank, send_prefix
+        from floati.sent import SentProjection
+
+        sender = public_ids.worker("alpha")
+        self.registry.register(sender, "opencode")
+        self.registry.register("bob", "opencode")
+        cursor = SparseCursor(self.root)
+        observed = datetime.now(timezone.utc).replace(microsecond=0)
+        with patch(__name__ + ".NOW", observed):
+            identities = []
+            for minutes in (6, 5):
+                message = self._send_at(minutes, sender, "bob")
+                identities.append(message)
+                self._drain_at(minutes - 1, "bob")
+                cursor.ack("bob", [message], acting_session_id="history",
+                           now=observed - timedelta(minutes=minutes - 2))
+        cache = self.root.tenant_home / ".send-prefix"
+        shutil.rmtree(cache)
+        self.assertIsNotNone(send_prefix.warm(self.root))
+        mail_summary.warm(self.root)
+        bank = cache / "bank.bin"
+        original = bank.read_bytes()
+        event_prefix = mail_summary.observe(self.root).events
+        tree = mail_summary.bank_tree(event_prefix)
+        root = event_prefix.get(mail_summary.SENDER_DOMAIN, sender)
+        for digest in tree.node(root)["children"].values():
+            node = tree.node(digest)
+            if node["item"]["id"] == identities[0]:
+                data = send_prefix._bytes(node)
+                offset = original.index(data)
+                position = offset + data.index(node["item"]["timestamp"].encode())
+                break
+        else:
+            self.fail("published send bank has no old membership leaf")
+
+        class EmptyProcesses:
+            def snapshot(self):
+                return []
+
+        def doctor(deep):
+            with patch("floati.cursor_workers.DEFAULT_SOURCE", EmptyProcesses()),\
+                    patch("floati.doctor_disk_watch._measure_free", return_value=(10**12, None)),\
+                    patch("floati.doctor._utc_now", return_value=observed):
+                return Doctor(self.home.parent / "absent-source", self.home, ref="HEAD",
+                              no_sandbox=True, deep=deep).artifact(now=observed)
+
+        ordinary, ordinary_exit = doctor(False)
+        deep, deep_exit = doctor(True)
+        self.assertEqual(deep_exit, ordinary_exit)
+        ordinary["findings"] = [row for row in ordinary["findings"]
+                                if row["code"] != "cache_commitments_checked"]
+        self.assertEqual(deep, ordinary)
+        sent = SentProjection(self.root)
+        expected = sent.items(sender, now=observed)
+        damaged = bytearray(original)
+        damaged[position] ^= 1
+        bank.write_bytes(damaged)
+        normal, normal_exit = doctor(False)
+        checked, checked_exit = doctor(True)
+        self.assertEqual((ordinary_exit, deep_exit), (normal_exit, checked_exit))
+        self.assertIn("cache_commitments_checked", {row["code"] for row in normal["findings"]})
+        self.assertNotIn("cache_node_digest_mismatch", {row["code"] for row in normal["findings"]})
+        self.assertIn("cache_node_digest_mismatch", {row["code"] for row in checked["findings"]})
+        with self.assertRaises(send_prefix.CacheMiss):
+            send_bank.read(bank, digest)
+        with patch.object(EventLog, "event_records", autospec=True,
+                          side_effect=EventLog.event_records) as native:
+            self.assertEqual(expected, sent.items(sender, now=observed))
+            self.assertTrue(native.called)
+        self.assertEqual(damaged, bank.read_bytes())
+
     def test_aged_pending_is_red_with_intake_sentence(self):
         self.registry.register(public_ids.worker('alpha'), "opencode")
         self.registry.register("bob", "opencode")

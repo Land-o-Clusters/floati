@@ -22,6 +22,7 @@ from tests.bus_scale_test_profile import StableSourceFixture
 from unittest.mock import patch
 
 from tests.bus_scale_case_seeds import make_case_seed_pair,inventory
+from tests.bus_scale_control_outcomes import DeferredControlObservation, control_is_deferred, observe_control
 from tests.bus_scale_test_profile import (full_scale_enabled, seed_counts, load_fixture_module,
                                           banked_send_repository, register_fixture_cleanup)
 from tests.temp_roots import REAL_TEMP_ROOT
@@ -42,6 +43,91 @@ from tests.bus_scale_observation_fixture import (
 
 class ExpandedObservationTests(StableSourceFixture, unittest.TestCase):
     _completed_observations = {}
+
+    def test_who_requires_measured_and_unknown_liveness(self):
+        arm, *_ = self._observe_fresh("who")
+        self.assertEqual("roster_returned", arm["native"]["effect"]["kind"])
+
+    def test_needs_show_requires_the_filed_unread_item(self):
+        arm, *_ = self._observe_fresh("needs-show")
+        self.assertEqual("attention_items_returned", arm["native"]["effect"]["kind"])
+
+    def test_needs_file_requires_the_written_item(self):
+        arm, *_ = self._observe_fresh("needs-file")
+        self.assertEqual("attention_item_appended", arm["native"]["effect"]["kind"])
+
+    def test_needs_close_requires_the_selected_close(self):
+        arm, *_ = self._observe_fresh("needs-close")
+        self.assertEqual("attention_close_appended", arm["native"]["effect"]["kind"])
+
+    def test_needs_admission_requires_the_active_attention_hold(self):
+        arm, *_ = self._observe_fresh("needs-admission")
+        self.assertEqual("attention_admission_returned", arm["native"]["effect"]["kind"])
+
+    def test_quiet_show_requires_attributed_exposure_receipts(self):
+        arm, *_ = self._observe_fresh("quiet-show")
+        self.assertEqual("quiet_exposures_returned", arm["native"]["effect"]["kind"])
+
+    def test_quiet_status_requires_the_active_command_hold(self):
+        arm, *_ = self._observe_fresh("quiet-status")
+        self.assertEqual("quiet_command_hold_returned", arm["native"]["effect"]["kind"])
+
+    def test_checkout_liveness_requires_owned_process_and_git_evidence(self):
+        arm, *_ = self._observe_fresh("checkout-liveness")
+        self.assertEqual("checkout_liveness_returned", arm["native"]["effect"]["kind"])
+
+    def test_dispatch_show_requires_history_and_current_head(self):
+        arm, *_ = self._observe_fresh("dispatch-show")
+        self.assertEqual("dispatch_history_returned", arm["native"]["effect"]["kind"])
+
+    def test_work_handoff_show_revalidates_bound_receipt(self):
+        arm, *_ = self._observe_fresh("work-handoff-show")
+        self.assertEqual("work_handoff_returned", arm["native"]["effect"]["kind"])
+
+    def test_ask_qualifies_timeout_answer_and_role_confirmation(self):
+        arm, _pair, _owner, place = self._observe_fresh("ask")
+        self.assertEqual("ask_exchange_returned", arm["native"]["effect"]["kind"])
+        proof = json.loads((place / "cpu/inbox-append-effect-proof.json").read_bytes())
+        self.assertEqual("verified_inbox_prefix_append", proof["semantic"]["operation"])
+        self.assertEqual(7, proof["semantic"]["appended_records"])
+
+    def test_wake_record_keeps_authoritative_events_and_proves_the_rebuilt_cache(self):
+        from floati.framing import decode_frames
+
+        arm, _pair, _owner, place = self._observe_fresh("wake-record")
+        self.assertEqual("wake_attempt_recorded", arm["native"]["effect"]["kind"])
+        for mode in ("cpu", "diagnostic"):
+            bank = place / mode
+            before = json.loads((bank / "before-raw.json").read_bytes())
+            after = bank / "scale-fleet"
+            self.assertEqual(base64.b64decode(before["events.jsonl"]), (after / "events.jsonl").read_bytes())
+            receipt = "receipts/wakes/architect.jsonl"
+            prior = base64.b64decode(before.get(receipt, ""))
+            raw = (after / receipt).read_bytes()
+            self.assertTrue(raw.startswith(prior))
+            self.assertEqual(["wake_attempt_receipt"], [row["kind"] for row in decode_frames(raw[len(prior):])])
+            proof = json.loads((bank / "equivalence.json").read_bytes())["delta"]["@cache/send-prefix"]
+            self.assertEqual("verified_readonly_prefix_rebuild", proof["operation"])
+
+    def test_dispatch_brief_requires_the_requested_revision(self):
+        arm, *_ = self._observe_fresh("dispatch-brief")
+        self.assertEqual("dispatch_brief_returned", arm["native"]["effect"]["kind"])
+
+    def test_inbound_hold_show_requires_awaiting_and_decided_mail(self):
+        arm, *_ = self._observe_fresh("hold-inbound-show")
+        self.assertEqual("inbound_hold_returned", arm["native"]["effect"]["kind"])
+
+    def test_replay_requires_retained_receipts_and_compared_git_objects(self):
+        from tests.bus_scale_census import _warm_fixture
+
+        arm, pair, *_ = self._observe_fresh("replay")
+        self.assertEqual("replay_histories_returned", arm["native"]["effect"]["kind"])
+        home = self.base / "replay-warm" / "scale-fleet"
+        home.parent.mkdir(mode=0o700)
+        shutil.copytree(pair["1"], home)
+        before = {p.relative_to(home): p.read_bytes() for p in home.rglob("*.jsonl")}
+        self.assertEqual("complete", _warm_fixture(home)["status"])
+        self.assertEqual(before, {p.relative_to(home): p.read_bytes() for p in home.rglob("*.jsonl")})
 
     @classmethod
     def cleanup_observations(cls):
@@ -189,7 +275,7 @@ class ExpandedObservationTests(StableSourceFixture, unittest.TestCase):
             with patch.object(adapter,"auxiliary_proof",controls):
                 arm=adapter.expanded_observation(owner,case,pair,"1",self.workspace,place,ENTRY)
         else:
-            arm=adapter.expanded_observation(owner,case,pair,"1",self.workspace,place,ENTRY)
+            arm=observe_control(adapter,owner,case,pair,"1",self.workspace,place,ENTRY)
         fields={"records","bytes","seed_sha256","clone_sha256","child_collected",
                 "raw_sha256","native","coverage","metrics"}
         self.assertEqual(fields|({"attention_proof"} if attention else set()),set(arm))
@@ -231,6 +317,32 @@ class ExpandedObservationTests(StableSourceFixture, unittest.TestCase):
     def test_ordinary_read_is_a_real_two_mode_native_observation(self):
         arm,*_=self.observe("sent")
         self.assertEqual("sender_receipts_returned",arm["native"]["effect"]["kind"])
+        with patch.object(self, "place", return_value=self.base / "sequencer-observation"):
+            (self.base / "sequencer-observation").mkdir(mode=0o700)
+            arm, pair, *_ = self._observe_fresh("sequencer-status")
+        self.assertEqual("sequencer_status_returned", arm["native"]["effect"]["kind"])
+        self.assert_wrapped_sequencer_endpoint(pair["prepared_home"])
+
+    def assert_wrapped_sequencer_endpoint(self, home):
+        from floati.host_paths import HOST_TEMP_ROOT_VARIABLE, host_temp_root_override
+        from floati.root import FloatiRoot
+        from floati.sequencer import sequencer_socket_path
+        from tests.bus_scale_census import _native_argv
+
+        detail = home.parent / "wrapped-sequencer.json"
+        cleanup = home.parent / "wrapped-sequencer-home.json"
+        socket_root = host_temp_root_override()
+        self.assertIsNotNone(socket_root)
+        child = subprocess.run(_native_argv(["cpu", "sequencer-status", home, self.workspace,
+            detail, "owned-census-v1"], cleanup), cwd=self.workspace,
+            env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin",
+                 "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+                 HOST_TEMP_ROOT_VARIABLE: str(socket_root)},
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, child.returncode, child.stderr)
+        self.assertTrue(json.loads(cleanup.read_bytes())["home_removed"])
+        self.assertEqual(str(sequencer_socket_path(FloatiRoot.open_direct_home(home))),
+                         json.loads(child.stdout)["evidence"]["socket_path"])
 
     def test_bundle_auxiliary_projects_only_proved_roster_age_leaves_and_retains_raw_bytes(self):
         from floati.root import FloatiRoot
@@ -869,7 +981,7 @@ class ExpandedObservationTests(StableSourceFixture, unittest.TestCase):
         positive=self.base/"waiter-lock-positive"
         positive.mkdir(mode=0o700)
         owner=RecordingOwner(self.delegate,seed)
-        arm=adapter.expanded_observation(owner,"seat-teardown",pair,"1",workspace,positive,ENTRY)
+        arm=observe_control(adapter,owner,"seat-teardown",pair,"1",workspace,positive,ENTRY)
         _require_arm("seat-teardown",arm)
         self.assertEqual(2,len(owner.collections))
         for mode in ("cpu","diagnostic"):
@@ -1112,14 +1224,14 @@ class ExpandedObservationTests(StableSourceFixture, unittest.TestCase):
         from tests.bus_scale_workloads import scope_contract,_require_arm
         adapter=self.adapter()
         expected=set(scope_contract(_parser())["cases"])-set(adapter.OLD_CASES)
-        self.assertEqual(62,len(expected),"every expanded case, including verify and teardown, must qualify")
+        self.assertEqual(76,len(expected),"every expanded case, including verify and teardown, must qualify")
         if not full_scale_enabled():
             return self._bounded_all_expanded_cases(expected)
         # Vector 5 restores every command at both original scales with genuine
         # owned-child transport. Defaults represent the harness paths below.
         selected = expected
         self.assertTrue(selected <= expected)
-        completed=[]
+        accounted=[]
         for case,scale in ((case,scale) for case in sorted(selected) for scale in ("1","10")):
             with self.subTest(case=case,scale=scale):
                 case_root=self.base/("bus-scale-census-owned-case-"+case+"-"+scale)
@@ -1149,12 +1261,16 @@ class ExpandedObservationTests(StableSourceFixture, unittest.TestCase):
                     owner=RecordingOwner(self.delegate,inventory(pair[scale]),
                         arm_bank=place if attention else None,scale=scale if attention else None,
                         expected_context=pair["context"] if attention else None)
-                    arm=adapter.expanded_observation(owner,case,pair,scale,workspace,place,ENTRY)
+                    arm=observe_control(adapter,owner,case,pair,scale,workspace,place,ENTRY)
                     _require_arm(case,arm)
                     self.assertEqual(2,len(owner.collections))
                     self.assertTrue(all(row["child_collected"] for row in owner.collections))
-                    completed.append((case,scale))
-                    print("expanded native correctness complete: "+case,flush=True)
+                    accounted.append((case,scale))
+                    if not control_is_deferred(case):
+                        print("expanded native correctness complete: "+case,flush=True)
+                except DeferredControlObservation:
+                    accounted.append((case,scale))
+                    raise
                 except Exception as error:
                     retained=Path(tempfile.mkdtemp(prefix="bus-scale-expanded-native-red-"+case+"-",dir=REAL_TEMP_ROOT))
                     shutil.copytree(case_root,retained/"case",copy_function=shutil.copy2)
@@ -1162,8 +1278,8 @@ class ExpandedObservationTests(StableSourceFixture, unittest.TestCase):
                         "detail":str(error),"original_coordinate":str(case_root)},sort_keys=True)+"\n")
                     print("expanded native correctness RED retained: "+str(retained),flush=True)
                     raise
-        self.assertEqual([(case,scale) for case in sorted(selected) for scale in ("1","10")],completed,
-                         "expanded native qualification cannot omit unresolved cases or scales")
+        self.assertEqual([(case,scale) for case in sorted(selected) for scale in ("1","10")],accounted,
+                         "expanded native qualification must complete or explicitly defer every case and scale")
 
     def _bounded_all_expanded_cases(self,expected):
         """Run one deterministic representative through each observer path.

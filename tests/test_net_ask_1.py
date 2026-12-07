@@ -567,13 +567,7 @@ class NetAsk1Tests(unittest.TestCase):
                 restarted = AnswerExecutionProjection(root, export)
                 restarted.publish()
                 restarted.publish()
-                manifest = json.loads((export / "ask-cost-manifest-v1.json").read_bytes())
-                documents = {}
-                for name, digest in manifest["files"].items():
-                    raw = (export / name).read_bytes()
-                    self.assertEqual(digest, sha256(raw).hexdigest())
-                    documents[name] = json.loads(raw)
-                    self.assertEqual(manifest["generation_id"], documents[name]["generation_id"])
+                documents = self.assert_puddle_cost_projection(export)
                 scopes = documents["ask-cost-execution-v1.json"]["scopes"]
                 self.assertEqual(3, len(scopes))
                 codex, = (row for row in scopes if row["completeness"]["status"] == "complete")
@@ -602,6 +596,57 @@ class NetAsk1Tests(unittest.TestCase):
                 for document in documents.values():
                     self.assertNotIn("checked", json.dumps(document))
                     self.assertNotIn("note.md", json.dumps(document))
+
+    def assert_puddle_cost_projection(self, export):
+        reader = "Puddle Sources/PuddleCore/FloatiCostProjection.swift"
+        execution_name = "ask-cost-execution-v1.json"
+        receipts_name = "ask-cost-receipts-v1.json"
+        manifest_name = "ask-cost-manifest-v1.json"
+        common = {"schema_version", "tenant_id", "generation_id"}
+        documents = {}
+        for name, member in ((manifest_name, "files"), (execution_name, "scopes"),
+                             (receipts_name, "pairs")):
+            with self.subTest(artifact=name):
+                document = json.loads((export / name).read_bytes())
+                documents[name] = document
+                self.assertSetEqual(set(document), common | {member}, f"{reader} ({name})")
+                self.assertIs(type(document["schema_version"]), int, f"{reader} ({name})")
+                self.assertEqual(1, document["schema_version"], f"{reader} ({name})")
+
+        manifest = documents.pop(manifest_name)
+        with self.subTest(artifact=manifest_name, object="files"):
+            self.assertSetEqual(set(manifest["files"]), {execution_name, receipts_name}, reader)
+            for name in (execution_name, receipts_name):
+                self.assertEqual(manifest["files"][name], sha256((export / name).read_bytes()).hexdigest())
+                self.assertEqual(manifest["generation_id"], documents[name]["generation_id"])
+
+        scope_fields = {
+            "scope_id", "question_id", "presentation_id", "answer_id", "asking_node",
+            "asking_session_ref", "answering_node", "presentation_session_ref",
+            "answering_session_ref", "harness", "provider", "source_lineage_id",
+            "native_session_id", "native_turn_id", "opened_at", "closed_at",
+            "opened_sequence", "closed_sequence", "completeness", "attempts",
+        }
+        attempt_fields = {
+            "provider", "source_lineage_id", "native_session_id", "native_turn_id", "native_call_id",
+            "parent_attempt", "issued_sequence", "ended_sequence", "disposition", "membership",
+        }
+        for scope in documents[execution_name]["scopes"]:
+            with self.subTest(artifact=execution_name, scope=scope["harness"]):
+                self.assertSetEqual(set(scope), scope_fields, reader)
+                self.assertSetEqual(set(scope["completeness"]), {"status", "through_sequence"}, reader)
+                for attempt in scope["attempts"]:
+                    self.assertSetEqual(set(attempt), attempt_fields, reader)
+
+        receipt_fields = {"id", "timestamp", "sender", "recipient", "acting_session_id"}
+        terminals = {"presentation", "answer"}
+        for pair in documents[receipts_name]["pairs"]:
+            with self.subTest(artifact=receipts_name, object="pair"):
+                self.assertSetEqual(set(pair), terminals | {"question"}, reader)
+                self.assertSetEqual(set(pair["question"]), receipt_fields, reader)
+                for terminal in terminals:
+                    self.assertSetEqual(set(pair[terminal]), receipt_fields | {"reply_to"}, reader)
+        return documents
 
     def test_wait_refuses_cost_when_the_answer_chain_contradicts_a_presentation(self):
         from floati.ask import wait_for_question
@@ -768,6 +813,10 @@ class NetAsk1Tests(unittest.TestCase):
 
         self.roll_with_pending_asks(root)
         self.assertIn(question_id, [row["id"] for row in self.events()])
+        from floati.inbox_prefix import warm
+        from tests.bus_scale_io import IOProbe
+
+        self.assertIsNotNone(warm(root))
 
         (self.repository / "note.md").write_text("the channel was checked\n", encoding="utf-8")
         subprocess.run(
@@ -788,7 +837,10 @@ class NetAsk1Tests(unittest.TestCase):
         replied, answer = self.invoke_in_process(*answer_argv)
         self.assertEqual(0, replied.returncode, answer)
         answer_id = answer["evidence"]["answer_id"]
-        active, replay = self.invoke_in_process(*replay_argv)
+        with IOProbe(root.tenant_home) as probe:
+            active, replay = self.invoke_in_process(*replay_argv)
+        probe.assert_complete()
+        active_live_bytes = probe.read_bytes_by_path.get("events.jsonl", 0)
         self.assertEqual(0, active.returncode, replay)
         evidence = replay["evidence"]
         self.assertEqual("red", evidence["asker"])
@@ -814,6 +866,8 @@ class NetAsk1Tests(unittest.TestCase):
         archived, archived_replay = self.invoke_in_process(*replay_argv)
         self.assertEqual(0, archived.returncode, archived_replay)
         self.assertEqual(evidence, archived_replay["evidence"])
+        self.assert_replay_live_reads_bounded(root, replay_argv, archived.stdout)
+        self.assertEqual(0, active_live_bytes)
         verified, git_replay = self.invoke_in_process(
             *replay_argv, "--repository", str(self.repository),
         )
@@ -836,6 +890,94 @@ class NetAsk1Tests(unittest.TestCase):
             {"status": "missing", "reason": "ask_git_objects_unavailable"},
             missing_git["evidence"]["git_change"]["comparison"],
         )
+
+    def test_ask_timeout_reads_bounded_live_history_and_seals_exact_prefix(self):
+        from floati.ask import perform_ask
+        from floati.events import EventLog
+        from floati.ids import uuid7_hex
+        from floati.inbox_prefix import warm
+        from tests.bus_scale_io import IOProbe
+
+        root = resolve_command_root(str(self.fleet))
+        log = EventLog(root)
+        envelope = log.send("red", "blue", "floati", self.sha, "note.md",
+            "unrelated ask history", idempotency_key="ask-scale-fill")["message"]
+        reads = []
+        for start, stop in ((1, 20), (20, 200)):
+            with log.path.open("ab") as stream:
+                for ordinal in range(start, stop):
+                    stream.write(encode_frame(dict(envelope, id="msg-" + uuid7_hex(),
+                        idempotency_key=f"ask-fill-{ordinal}")))
+            self.assertIsNotNone(warm(root))
+            prior = log.path.read_bytes()
+            with IOProbe(root.tenant_home) as probe:
+                artifact = perform_ask(root, sender="red", recipient="blue",
+                    repo="floati", sha=self.sha, doc="note.md", note="check the channel",
+                    session="ask-scale", idempotency_key=f"ask-scale-{stop}", wait_seconds=0)
+            probe.assert_complete()
+            question, timeout = self.events()[-2:]
+            self.assertEqual("timeout", artifact["state"], artifact)
+            self.assertEqual({"outcome": "UNKNOWN", "code": "ask_timeout",
+                "question_id": question["id"], "timeout_id": timeout["id"]}, artifact["evidence"])
+            self.assertEqual(sha256(prior + encode_frame(question)).hexdigest(), timeout["prefix_sha256"])
+            reads.append(probe.read_bytes_by_path.get("events.jsonl", 0))
+        print("ask live-event bytes at 1x and 10x:", reads)
+        self.assertLessEqual(reads[1], 1.5 * reads[0], reads)
+
+    def test_ask_warm_and_rejected_banks_emit_the_checked_artifact_bytes(self):
+        from floati.events import EventLog
+        from floati.inbox_prefix import CACHE_NAME, warm
+
+        root = resolve_command_root(str(self.fleet))
+        log = EventLog(root)
+        log.send("red", "blue", "floati", self.sha, "note.md",
+                 "unrelated ask history", idempotency_key="ask-golden-base")
+        source = log.path.read_bytes()
+        checkpoint = root.tenant_home / CACHE_NAME / "checkpoint.json"
+        argv = self.question_argv(note="checked reference", key="ask-golden", wait=0)
+        ids = [f"000000000000700080000000000000{i:02x}" for i in range(1, 4)]
+
+        def question():
+            with mock.patch("floati.ask.uuid7_hex", side_effect=ids),\
+                    mock.patch("floati.ask._stamp", return_value="2026-11-26T12:00:00Z"),\
+                    mock.patch("floati.ask.time", SimpleNamespace(monotonic=lambda: 0.0)):
+                result, artifact = self.invoke_in_process(*argv)
+            self.assertEqual(34, result.returncode, artifact)
+            return result.stdout, log.path.read_bytes()
+
+        self.assertFalse(checkpoint.exists())
+        golden = question()
+        for damaged in (None, b"{"):
+            with self.subTest(damaged=damaged):
+                log.path.write_bytes(source)
+                self.assertIsNotNone(warm(root))
+                if damaged is not None:
+                    checkpoint.write_bytes(damaged)
+                self.assertEqual(golden, question())
+
+    def assert_replay_live_reads_bounded(self, root, argv, golden):
+        from floati.events import EventLog
+        from floati.ids import uuid7_hex
+        from floati.inbox_prefix import warm
+        from tests.bus_scale_io import IOProbe
+
+        log = EventLog(root)
+        envelope = log.send("red", "blue", "floati", self.sha, "note.md",
+            "unrelated replay history", idempotency_key="replay-scale")["message"]
+        reads = []
+        for start, stop in ((1, 20), (20, 200)):
+            with log.path.open("ab") as stream:
+                for ordinal in range(start, stop):
+                    stream.write(encode_frame(dict(envelope, id="msg-" + uuid7_hex(),
+                        idempotency_key=f"replay-fill-{ordinal}")))
+            self.assertIsNotNone(warm(root))
+            with IOProbe(root.tenant_home) as probe:
+                result, _artifact = self.invoke_in_process(*argv)
+            probe.assert_complete()
+            self.assertEqual((0, golden), (result.returncode, result.stdout))
+            reads.append(probe.read_bytes_by_path.get("events.jsonl", 0))
+        print("question replay live-event bytes at 1x and 10x:", reads)
+        self.assertLessEqual(reads[1], 1.5 * reads[0], reads)
 
     def test_live_question_replays_after_native_archive_expiry(self):
         from floati.archive_retention import REMOVAL_KIND, REMOVAL_LEDGER

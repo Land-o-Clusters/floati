@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import Path
 import json
 import re
 from secrets import token_hex
@@ -13,7 +15,7 @@ from .cross_anchor import Anchor
 from .cross_coordinates import semantic
 from .framing import encode_frame
 from .cross_authority import Capability, check
-from .cross_pair import FinalOutput
+from .cross_pair import FinalOutput, outcome
 from .cross_gate import GateImage, GateOwner, replace_gate
 from .cross_reserve import Budget, admit, project
 from .errors import ProtocolRefusal
@@ -51,7 +53,7 @@ class JournalOpenings:
     def __init__(self, journal):
         self.journal = journal
 
-    def open(self, role: str) -> Opening:
+    def open(self, role: str, *, require_attended=False, label=None) -> Opening:
         if role not in ("S", "T"):
             raise ValueError("invalid local pairing role")
         journal = self.journal
@@ -68,6 +70,12 @@ class JournalOpenings:
                 raise ProtocolRefusal("cross_disabled", "Cross-machine pairing is disabled.")
             start = next(row for row in reversed(rows) if row.get("phase") == "enable_started")
             opening = Opening(token_hex(16), token_hex(16), start["enable_id"], start["enable_generation"], role)
+            if require_attended:
+                _, _, state, _ = journal._live_pair_prefix(opening.scope(), "locked")
+                if len(state.active_pairs) >= 64:
+                    raise ProtocolRefusal("cross_pair_capacity", "This root already has 64 active pairs.")
+                if label is not None and any(row.get("label") == label for row in state.active_pairs.values()):
+                    raise ProtocolRefusal("cross_pair_label_in_use", "This label already belongs to an active pair.")
             if any(row.get("ceremony_id") == opening.opening_id or row.get("ceremony_token") == opening.token
                    for row in rows):
                 raise ProtocolRefusal("cross_pairing_collision", "The pairing attempt has a conflicting identity.")
@@ -250,6 +258,13 @@ class PairEffects:
 
     def activate(self, binding: PairBinding, local_der: bytes, gate_root: bytes, *,
                  publish: Callable[[], None], advance_anchor: Callable[[], None]) -> None:
+        self.prepare(binding, local_der, gate_root)
+        publish()
+        self.require(binding, gate_root)
+        advance_anchor()
+        self.require(binding, gate_root)
+
+    def prepare(self, binding: PairBinding, local_der: bytes, gate_root: bytes) -> None:
         owner = binding.owner
         if sha256(local_der).hexdigest() != binding.local_der_sha256:
             raise _material_unknown()
@@ -257,10 +272,6 @@ class PairEffects:
         self.material.create_item(IndependentPairItem(binding, gate_root))
         self.material.promote(owner)
         self.gate.provision(owner)
-        self.require(binding, gate_root)
-        publish()
-        self.require(binding, gate_root)
-        advance_anchor()
         self.require(binding, gate_root)
 
     def require(self, binding: PairBinding, gate_root: Optional[bytes] = None) -> None:
@@ -389,3 +400,123 @@ def unpair(journal, pair_id: str, idempotency_key: str) -> UnpairReceipt:
     if result.status in {"committed", "existing"}:
         return UnpairReceipt("revoked", pair_id, result.record_id)
     return UnpairReceipt("unknown", pair_id)
+
+
+@dataclass(frozen=True, repr=False)
+class StagedLeaf:
+    der: bytes
+    certificate: Path
+    key: Path
+    password: Optional[bytes] = None
+
+
+class AttendedBackend:
+    """The ceremony owns journal writes; the local provider owns key and process effects.
+
+    The journal is built for the selected root with the provider's settled
+    enable inventory and pair-material verifier. The resource provider supplies
+    the machine-wide exclusion, token-owned staging and PairMaterial operations.
+    """
+
+    def __init__(self, journal, resources):
+        self.journal = journal
+        self.resources = resources
+        self.openings = JournalOpenings(journal)
+        self.opening = None
+        self.leaf = None
+        self.stream = None
+        self.record = None
+        self.seen = False
+        self._exclusive = False
+        self.verify_terminal = None
+        self.label = None
+
+    @contextmanager
+    def exclusive(self):
+        with self.resources.exclusive():
+            if self._exclusive:
+                raise _material_unknown()
+            self._exclusive = True
+            try:
+                yield
+            finally:
+                self._exclusive = False
+                self.opening = self.leaf = self.stream = self.record = None
+                self.seen = False
+
+    def open(self, role):
+        if not self._exclusive or self.opening is not None:
+            raise _material_unknown()
+        self.journal.read_committed(require_settled=True)
+        self.opening = self.openings.open(role, require_attended=True, label=self.label)
+        return self.opening
+
+    def require_live(self, opening):
+        if opening is not self.opening or not self._exclusive:
+            raise _material_unknown()
+        with self.journal._read_lock() as lock:
+            _, records, _, _ = self.journal._live_pair_prefix(opening.scope(), lock)
+            self.journal._require_pair_opening(records, {**opening.scope(), "opening_id": opening.opening_id})
+
+    def stage(self, opening):
+        self.require_live(opening)
+        self.leaf = self.resources.stage(opening)
+        if type(self.leaf) is not StagedLeaf or type(self.leaf.der) is not bytes or not self.leaf.der:
+            raise _material_unknown()
+        return self.leaf.der
+
+    def check_candidate(self, opening, pair_id, label):
+        self.require_live(opening)
+        self.openings.check_candidate(opening, pair_id, label)
+
+    def activate(self, opening, activation, gate_root, stream):
+        self.require_live(opening)
+        if self.leaf is None or self.record is not None or self.stream is not stream:
+            raise _material_unknown()
+        if not callable(self.verify_terminal):
+            raise _material_unknown()
+        self.verify_terminal()
+        record = activation.transport_record(opening)
+        view = self.journal.read_committed(require_settled=True)
+        owner = GateOwner(view.journal_id, opening.enable_id, opening.enable_generation,
+                          opening.token, activation.pair_id)
+        binding = PairBinding.from_record(owner, record)
+        effects = PairEffects(PairGate(self.journal.storage), self.resources)
+        self.record = record
+
+        def prepare(candidate):
+            if candidate != record:
+                raise _material_unknown()
+            effects.prepare(binding, self.leaf.der, gate_root)
+
+        _published(self.journal.activate_pair(opening.capability(), record, prepare=prepare))
+
+    def deposit_final(self, opening, output):
+        if (opening is not self.opening or type(output) is not FinalOutput or output.stream is not self.stream
+            or output.activation.transport_record(opening) != self.record):
+            raise _material_unknown()
+        self.journal.with_pair_activation(opening.capability(), self.record, enqueue=output.enqueue)
+
+    def observe(self, opening, activation):
+        if opening is not self.opening or activation.transport_record(opening) != self.record:
+            raise _material_unknown()
+        _published(self.journal.record_pair_seen(opening.capability(), self.record,
+                                                 verify_testimony=lambda candidate: candidate == self.record))
+        self.seen = True
+
+    def finish(self, opening):
+        if opening is not self.opening or not self._exclusive:
+            raise _material_unknown()
+        if self.record is not None:
+            pair_id = self.record["pair_id"]
+            found = self.journal.lookup_pair(pair_id)
+            if found["state"] == "published" and found["activation"] == self.record:
+                return outcome("seen" if self.seen else "unconfirmed" if opening.role == "S" else "reported", pair_id)
+            # A preparation may have affected the store, files or gate before
+            # interruption. Only the token-scoped recovery path may collect it.
+            return outcome("unknown")
+        self.require_live(opening)
+        if self.resources.discard_staged(opening) != "confirmed_absent":
+            return outcome("unknown")
+        self.openings.close(opening)
+        return outcome("absent")

@@ -150,8 +150,11 @@ class PublicRepositoryHygieneTests(unittest.TestCase):
         self.assertEqual("${{ matrix.os }}", selftest["runs-on"])
         self.assertEqual({"PYTHONDONTWRITEBYTECODE": "1"}, selftest["env"])
         self.assertEqual(
-            ["actions/checkout@v4", "actions/setup-python@v5"],
-            [step["uses"] for step in selftest["steps"] if "uses" in step],
+            [
+                {"uses": "actions/checkout@v4"},
+                {"uses": "actions/setup-python@v5", "with": {"python-version": "3.9"}},
+            ],
+            [step for step in selftest["steps"] if "uses" in step],
         )
         self.assertEqual(
             [
@@ -169,6 +172,13 @@ class PublicRepositoryHygieneTests(unittest.TestCase):
         self.assertEqual("full-selftest", fences["needs"])
         self.assertEqual("ubuntu-24.04", fences["runs-on"])
         self.assertEqual({"PYTHONDONTWRITEBYTECODE": "1"}, fences["env"])
+        self.assertEqual(
+            [
+                {"uses": "actions/checkout@v4"},
+                {"uses": "actions/setup-python@v5", "with": {"python-version": "3.9"}},
+            ],
+            [step for step in fences["steps"] if "uses" in step],
+        )
         self.assertEqual(
             [
                 "python3 -c 'from pathlib import Path; from floati.scrub import scan_generated_tree; hits=scan_generated_tree(Path.cwd()); print(hits); raise SystemExit(bool(hits))'",

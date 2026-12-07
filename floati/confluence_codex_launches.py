@@ -48,6 +48,11 @@ def _project_launch(admission, opened, profile):
 
 
 def codex_launch_projection_bytes(root):
+    return codex_launch_snapshot(root)[0]
+
+
+def codex_launch_snapshot(root):
+    """Return launch bytes, source state, candidate count and private slot joins."""
     # Seal the journal first: every profile referenced in that snapshot must
     # already have been committed, and profiles are immutable.
     try:
@@ -55,31 +60,46 @@ def codex_launch_projection_bytes(root):
         admissions, opened = AdhocJournal._project_history(journal)
         profiles = read_records_sealed_snapshot(root, PROFILE_RELATIVE, allowed_kinds={"adhoc_profile_record"})
     except (FloatiError, OSError):
-        return _encode_projection([], False)
+        return _encode_projection([], False), "invalid", 0, []
     by_profile = {profile["id"]: profile for profile in profiles}
     reserved = {row["dispatch_id"] for row in journal if row["phase"] == "spawn_reserved"}
     records = []
-    complete = True
+    children = []
+    status = "ready"
+    count = 0
     for dispatch_id, admission in admissions.items():
         dispatch = admission["dispatch"]
         if (dispatch["operation"] != "start" or dispatch["permission"] != CODEX_PERMISSION
                 or (dispatch_id not in opened and dispatch_id not in reserved)):
             continue
-        record = _project_launch(admission, opened.get(dispatch_id), by_profile.get(admission["profile_id"]))
+        count += 1
+        profile = by_profile.get(admission["profile_id"])
+        record = _project_launch(admission, opened.get(dispatch_id), profile)
         if record is None:
-            complete = False
+            if dispatch_id in opened:
+                status = "invalid"
+            elif status == "ready":
+                status = "pending"
             continue
         records.append(record)
+        children.append((record, profile))
         if len(records) > _MAX_RECORDS:
-            return _encode_projection([], False)
-    return _encode_projection(records, complete)
+            return _encode_projection([], False), "over_budget", count, []
+    data = _projection_data(records, status == "ready")
+    if len(data) > _MAX_BYTES:
+        return _encode_projection([], False), "over_budget", count, []
+    return data, status, count, children
 
 
 def _encode_projection(records, complete):
-    data = (json.dumps(_document(records, complete), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    data = _projection_data(records, complete)
     if len(data) > _MAX_BYTES:
         return _encode_projection([], False)
     return data
+
+
+def _projection_data(records, complete):
+    return (json.dumps(_document(records, complete), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def _stage_private(path, data):
@@ -91,46 +111,51 @@ def _stage_private(path, data):
         os.fsync(stream.fileno())
 
 
-def publish_bundle_files(out, data, launches):
-    """Publish private files, with sidecar absence during a pair replacement."""
+def publish_bundle_files(out, data, sidecars):
+    """Publish private files. A None sidecar retires that sibling."""
     with tempfile.TemporaryDirectory(prefix=".confluence-", dir=out.parent) as staging:
         stage = Path(staging)
         primary = stage / "bundle"
         _stage_private(primary, data)
-        if launches is None:
+        if not sidecars:
             os.replace(primary, out)
             return
-        projection = stage / LAUNCHES_BASENAME
-        _stage_private(projection, launches)
+        for name, content in sidecars.items():
+            if content is not None:
+                _stage_private(stage / name, content)
         descriptor = os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             _acquire_epoch_descriptor(descriptor, exclusive=True, use_turnstile=False)
-            _publish_pair(out, primary, projection, stage / "previous-launches", descriptor)
+            _publish_generation(out, primary, sidecars, stage, descriptor)
         finally:
             os.close(descriptor)
 
 
-def _publish_pair(out, primary, projection, previous, descriptor):
-    sidecar = out.with_name(LAUNCHES_BASENAME)
-    had_previous = False
+def _publish_generation(out, primary, sidecars, stage, descriptor):
+    previous = {}
     try:
-        if stat.S_ISDIR(sidecar.lstat().st_mode):
-            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(sidecar))
-        os.replace(sidecar, previous)
-        had_previous = True
-    except FileNotFoundError:
-        pass
-
-    # Remove the old association first. A failed second publication can leave
-    # the new bundle without a sidecar, which consumers already treat as unknown.
-    try:
+        for name in sidecars:
+            sidecar = out.with_name(name)
+            backup = stage / ("previous-" + name)
+            try:
+                if stat.S_ISDIR(sidecar.lstat().st_mode):
+                    raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(sidecar))
+                os.replace(sidecar, backup)
+            except FileNotFoundError:
+                continue
+            previous[sidecar] = backup
         os.fsync(descriptor)
         os.replace(primary, out)
     except OSError:
-        if had_previous:
-            os.replace(previous, sidecar)
+        for sidecar, backup in previous.items():
+            os.replace(backup, sidecar)
+        if previous:
             os.fsync(descriptor)
         raise
+    # Each new sidecar follows its primary. Interruption leaves the remaining
+    # siblings absent, and consumers can verify the published generation.
     os.fsync(descriptor)
-    os.replace(projection, sidecar)
-    os.fsync(descriptor)
+    for name, content in sidecars.items():
+        if content is not None:
+            os.replace(stage / name, out.with_name(name))
+            os.fsync(descriptor)

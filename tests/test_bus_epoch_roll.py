@@ -1540,7 +1540,8 @@ class GovernedBusEpochRollTests(unittest.TestCase):
         probe_root = FloatiRoot.open_direct_home(
             Path(tempfile.mkdtemp(dir=REAL_TEMP_ROOT)) / "epoch-guard-probe", create=True
         )
-        for value in vars(module).values():
+        # Candidate probes can load additional module globals.
+        for value in tuple(vars(module).values()):
             if not callable(value):
                 continue
             try:
@@ -2487,6 +2488,14 @@ class GovernedBusEpochRollTests(unittest.TestCase):
                 return lambda: jsonl.transact_records(
                     root, "events.jsonl", lambda rows: ("appended", (envelope,)),
                     allowed_kinds={"message_envelope"})
+            if name == "_transact_ask_records":
+                from floati.ask import _publish_question
+                from floati.inbox_prefix import warm
+
+                self.assertIsNotNone(warm(root))
+                return lambda: _publish_question(root, sender="actor-a", recipient="recipient",
+                    repo="floati", sha="d" * 40, doc="docs/evidence/barrier.md",
+                    note="pending question", session="barrier-ask", idempotency_key="pending-ask")
             if name == "transact_exact_frame":
                 return lambda: jsonl.transact_exact_frame(
                     root, "events.jsonl", lambda rows, frames: ("appended", envelope),

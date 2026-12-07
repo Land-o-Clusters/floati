@@ -9,10 +9,9 @@ from pathlib import Path
 import unittest
 
 
-# Pinned from the composed discovery census. Update with the moved-ID map.
-# The train renamed one workloads method (all_146 -> all_full); the count holds.
-EXPLICIT_COUNT = 440
-EXPLICIT_SHA256 = "f634699e979b582d6be20eda3a546d7cbdd119c12a48a17563f741acd7368b41"
+# Pinned from the composed discovery census. Update with the exact changed IDs.
+EXPLICIT_COUNT = 461
+EXPLICIT_SHA256 = "215d37c45f6cd85900ff1b731542df8be4a66849ea70cdc36b01e79928906189"
 ENTRY = Path(__file__).resolve().parents[1] / "scripts/bus-scale-census.py"
 
 

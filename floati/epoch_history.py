@@ -131,9 +131,11 @@ def read_history(
 
 
 def iter_roll_lineage(root, *, max_records, max_bytes, legacy_bounded_prefix=False,
-                      report_absent=None):
-    """Yield physical roll anchors and their admitted archives, newest first."""
-    from .bus_epoch import _epoch_receipt_archive_path, _parse_physical_first_roll_receipt
+                      report_absent=None, certified_live_receipt=None):
+    """Yield admitted archives newest first, optionally starting at a sealed live anchor."""
+    from .bus_epoch import (_epoch_receipt_archive_path, _parse_physical_first_roll_receipt,
+                            _physical_first_roll_receipt)
+    from .errors import DurabilityFailure
 
     events_path = root.resolve_relative("events.jsonl")
     previous = None
@@ -141,35 +143,43 @@ def iter_roll_lineage(root, *, max_records, max_bytes, legacy_bounded_prefix=Fal
     while True:
         if legacy_bounded_prefix and len(seen) >= max_records:
             break
-        try:
-            if previous is not None:
-                data = previous.read_member("events.jsonl")
-            else:
-                status = events_path.lstat()
-                if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+        if not seen and certified_live_receipt is not None:
+            receipt = certified_live_receipt
+        else:
+            try:
+                if previous is not None:
+                    data = previous.read_member("events.jsonl")
+                    if len(data) > max_bytes:
+                        raise IntegrityFailure(
+                            "epoch_receipt_chain_invalid",
+                            "a receipt-owned epoch event ledger exceeds the read bound",
+                        )
+                    first, newline, _tail = data[:65537].partition(b"\n")
+                    receipt = _parse_physical_first_roll_receipt(first + newline, root.tenant_id)
+                else:
+                    status = events_path.lstat()
+                    if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+                        break
+                    if status.st_size > max_bytes:
+                        raise IntegrityFailure(
+                            "epoch_receipt_chain_invalid",
+                            "a receipt-owned epoch event ledger exceeds the read bound",
+                        )
+                    receipt = _physical_first_roll_receipt(events_path, root.tenant_id)
+                if receipt is None:
                     break
-                data = events_path.read_bytes()
-            if len(data) > max_bytes:
-                raise IntegrityFailure(
-                    "epoch_receipt_chain_invalid",
-                    "a receipt-owned epoch event ledger exceeds the read bound",
-                )
-            first, newline, _tail = data[:65537].partition(b"\n")
-            receipt = _parse_physical_first_roll_receipt(first + newline, root.tenant_id)
-            if receipt is None:
+            except FileNotFoundError as exc:
+                if previous is not None:
+                    raise IntegrityFailure(
+                        "epoch_receipt_chain_invalid",
+                        "a receipt-owned archive event ledger is unavailable",
+                    ) from exc
                 break
-        except FileNotFoundError as exc:
-            if previous is not None:
+            except (OSError, DurabilityFailure) as exc:
                 raise IntegrityFailure(
                     "epoch_receipt_chain_invalid",
-                    "a receipt-owned archive event ledger is unavailable",
+                    "a claimed receipt-owned epoch event ledger is unavailable",
                 ) from exc
-            break
-        except OSError as exc:
-            raise IntegrityFailure(
-                "epoch_receipt_chain_invalid",
-                "a claimed receipt-owned epoch event ledger is unavailable",
-            ) from exc
         if len(seen) >= max_records:
             raise IntegrityFailure(
                 "epoch_receipt_chain_invalid", "roll receipt archive lineage exceeds the read bound",

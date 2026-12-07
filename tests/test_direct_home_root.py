@@ -79,21 +79,17 @@ class DirectHomeRootTests(unittest.TestCase):
             FloatiRoot.open_direct_home(direct_home)
 
     def test_parent_symlink_loop_refuses_without_mutation(self) -> None:
-        loop = self.base / "loop"
-        loop.symlink_to("loop", target_is_directory=True)
-        for create in (False, True):
-            with self.subTest(create=create):
-                try:
-                    FloatiRoot.open_direct_home(loop / "demo-fleet", create=create)
-                except ProtocolRefusal as exc:
-                    self.assertEqual("root_unavailable", exc.code)
-                except Exception as exc:
-                    self.fail(f"expected typed refusal, got {type(exc).__name__}: {exc}")
-                else:
-                    self.fail("symlink loop was accepted")
-                self.assertEqual([loop], list(self.base.iterdir()))
-                self.assertTrue(loop.is_symlink())
-                self.assertEqual("loop", os.readlink(loop))
+        links = {"loop": "loop", "first": "second", "second": "first"}
+        for name, target in links.items():
+            (self.base / name).symlink_to(target, target_is_directory=True)
+
+        for parent in ("loop", "first"):
+            for create in (False, True):
+                with self.subTest(parent=parent, create=create):
+                    with self.assertRaises(ProtocolRefusal) as caught:
+                        FloatiRoot.open_direct_home(self.base / parent / "demo-fleet", create=create)
+                    self.assertEqual(links, {path.name: os.readlink(path) for path in self.base.iterdir()})
+                    self.assertEqual("root_unavailable", caught.exception.code)
 
 
 if __name__ == "__main__":

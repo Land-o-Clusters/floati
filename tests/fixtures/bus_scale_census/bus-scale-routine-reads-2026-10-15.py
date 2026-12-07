@@ -31,6 +31,8 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tempfile
+from unittest.mock import patch
 import uuid
 
 CASES = frozenset({
@@ -38,7 +40,9 @@ CASES = frozenset({
     "graph", "supervise", "presence-show", "sequencer-status", "work-show",
     "net-route-list", "role-list", "role-show", "role-validate", "quota-show", "chart",
     "chart-timings", "context-status", "context-turnover", "context-policy-show",
-    "wake-status", "wake-daemon-status", "watch",
+    "wake-status", "wake-daemon-status", "watch", "who", "needs-show", "needs-admission",
+    "quiet-show", "quiet-status", "checkout-liveness", "dispatch-show", "work-handoff-show",
+    "dispatch-brief", "hold-inbound-show", "replay",
 })
 SESSION = "bus-scale-native-census"
 _ROOT = Path(__file__).resolve().parents[3]
@@ -55,6 +59,17 @@ EFFECT_KINDS = {
     "context-turnover": "context_turnover_returned", "context-policy-show": "context_policy_returned",
     "wake-status": "wake_status_returned", "wake-daemon-status": "wake_daemon_status_returned",
     "watch": "bounded_watch_returned",
+    "who": "roster_returned",
+    "needs-show": "attention_items_returned",
+    "needs-admission": "attention_admission_returned",
+    "quiet-show": "quiet_exposures_returned",
+    "quiet-status": "quiet_command_hold_returned",
+    "checkout-liveness": "checkout_liveness_returned",
+    "dispatch-show": "dispatch_history_returned",
+    "work-handoff-show": "work_handoff_returned",
+    "dispatch-brief": "dispatch_brief_returned",
+    "hold-inbound-show": "inbound_hold_returned",
+    "replay": "replay_histories_returned",
 }
 
 
@@ -347,6 +362,213 @@ verification_ids = ["local"]
     return intent["operation_id"]
 
 
+def _fixture_operator_confirmation(module, bank, decision):
+    # Author only fixture state. Run the real local confirmation and receipt
+    # writer against a private transcript, with no access to the real terminal.
+    def answer(descriptor):
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        panel = os.read(descriptor, 4096)
+        match = re.search(rb"type this code: ([A-Z0-9]{8})\n", panel)
+        if match is None:
+            raise UnresolvedRead("operator fixture did not render its local challenge")
+        return match[1].decode("ascii")
+
+    with tempfile.TemporaryFile(dir=bank) as terminal:
+        with patch.object(module, "_terminal", side_effect=lambda: os.dup(terminal.fileno())),\
+                patch.object(module, "_answer", side_effect=answer):
+            return decision()
+
+
+def _prepare_inbound_hold(root, workspace, bank):
+    from floati import inbound_hold
+    from floati.events import EventLog
+
+    node = "scale-worker"
+    hold = inbound_hold.start_hold(root, node, "Review incoming fixture mail", "census-inbound-hold")
+    sha = (workspace / ".git/refs/remotes/origin/main").read_text().strip()
+    log = EventLog(root)
+    waiting, rejected = [log.send("architect", node, "floati", sha, "note.md", note,
+                                  idempotency_key=key)["message"]
+                         for key, note in (("census-inbound-wait", "Await a decision"),
+                                           ("census-inbound-reject", "Reject this fixture mail"))]
+    decision = _fixture_operator_confirmation(inbound_hold, bank, lambda:
+        inbound_hold.decide_item(root, node, rejected["id"], "census-inbound-decision", "rejected", cwd=workspace))
+    return {"hold": hold, "waiting": waiting, "decision": decision}
+
+
+class _QuietFixtureHost:
+    """A bounded empty process table, synthetic time, and no signal path."""
+
+    def __init__(self, ledger, *, capture_open):
+        self.elapsed = 0
+        self.started = datetime.now(timezone.utc).timestamp()
+        self.ledger = ledger
+        self.capture_open = capture_open
+        self.open_bytes = None
+
+    def wall(self):
+        return self.started + self.elapsed
+
+    def monotonic(self):
+        return self.elapsed
+
+    def wait(self, seconds):
+        if self.capture_open and self.open_bytes is None:
+            self.open_bytes = self.ledger.read_bytes()
+        self.elapsed += seconds
+        return False
+
+    def loadavg(self):
+        return (1.0, 1.0, 1.0)
+
+    def snapshot(self):
+        return []
+
+    def self_pid(self):
+        return os.getpid()
+
+    def identity(self, pid):
+        if pid != self.self_pid():
+            raise ValueError("quiet fixture queried an unrelated process")
+        if self.capture_open:
+            from floati.quiet_window import NativeHost
+            return NativeHost().identity(pid)
+        return "fixture-quiet-driver"
+
+    def signal(self, *_):
+        raise AssertionError("a quiet read fixture cannot signal any process")
+
+
+def _prepare_quiet_window(case, root, workspace):
+    from floati.codex_wait_contract import write_workspace_map
+    from floati.framing import decode_frames
+    from floati.quiet_window import LEDGER_RELATIVE, QuietParameters, QuietWindow
+
+    write_workspace_map(root.path, workspace, "scale-worker")
+    parameters = QuietParameters(2, 2, 1, 1, None, ())
+    ledger = root.resolve_relative(LEDGER_RELATIVE)
+    host = _QuietFixtureHost(ledger, capture_open=case == "quiet-status")
+    result = QuietWindow(root, "architect", "census-" + case, parameters, host=host).run()
+    if case == "quiet-status":
+        # Preserve the writer's exact prefix captured at the open boundary.
+        # The parent stays alive as the private read-only identity witness.
+        opened = host.open_bytes
+        if (opened is None or not ledger.read_bytes().startswith(opened)
+                or [row["phase"] for row in decode_frames(opened)] != ["settling", "opened"]):
+            raise UnresolvedRead("quiet status fixture did not capture the native open boundary")
+        ledger.write_bytes(opened)
+    return result
+
+
+DISPATCH_INITIAL_BRIEF = "Initial fixture brief.\n"
+
+
+def _prepare_dispatch_history(root, workspace, bank):
+    from floati.dispatch_records import DispatchRecords
+
+    records = DispatchRecords(root)
+    body = bank / "brief.md"
+    body.write_text(DISPATCH_INITIAL_BRIEF, encoding="utf-8")
+    first = records.record("census-dispatch", "architect", "census-rev-one",
+                           "scale-worker", "main", body, external="private census")
+    returned = records.record_return("census-dispatch", "architect", "census-return", 1,
+                                     str(workspace), "refs/heads/main", "note.md", "Fixture return")
+    body.write_text("Revised fixture brief.\n", encoding="utf-8")
+    head = records.record("census-dispatch", "architect", "census-rev-two",
+                          "scale-worker", "main", body, external="private census", supersedes=first["id"])
+    outstanding = records.record("census-outstanding", "architect", "census-outstanding",
+                                 "scale-worker", "main", body, external="private census")
+    return {"revision_1": first, "returned": returned, "head": head, "outstanding": outstanding}
+
+
+def _prepare_replay(root, workspace):
+    from floati.ask import perform_ask, perform_reply, present_question
+    from floati.bus_epoch import roll_automatic_epoch, roll_bus_epoch
+    from floati.cursor import SparseCursor
+    from floati.epoch_carry import build_carry_plan
+    from floati.events import EventLog
+    from floati.git_process import fixed_git_command, fixed_git_environment
+    from floati.planes import AuthorityGrantStore
+    from floati.registry import utc_now
+    from floati.work import WorkLog
+
+    def git(*query):
+        return subprocess.run(fixed_git_command("/usr/bin/git", workspace, query),
+            env=fixed_git_environment("/usr/bin/git", local_only=True), check=True,
+            capture_output=True, timeout=15).stdout.decode("ascii").splitlines()
+
+    before, = git("rev-parse", "HEAD")
+    question = perform_ask(root, sender="architect", recipient="scale-worker", repo="floati",
+        sha=before, doc="note.md", note="Replay the banked document", session=SESSION,
+        idempotency_key="census-replay-question", wait_seconds=0)["evidence"]
+    question_id = question["question_id"]
+    presentation = present_question(root, sender="scale-worker", recipient="architect",
+        question_id=question_id, session=SESSION, idempotency_key="census-replay-present")
+
+    def carry(fleet, payloads):
+        plan = build_carry_plan(fleet, payloads)
+        events = next(raw for path, _plane, raw in payloads if path == "events.jsonl")
+        return plan.live_payloads, {"trigger": "ack",
+            "policy": {"max_bytes": 1, "max_age_days": 7, "source": "operator_declared"},
+            "observed_bytes": len(events), "observed_at": utc_now(),
+            "epoch_started_at": None, "due_reasons": ["bytes"]}
+
+    authority = AuthorityGrantStore(root)
+    authority.grant_exact("bus-epoch-roll", "architect", 1, datetime.now(timezone.utc))
+    roll_automatic_epoch(root, actor="architect", planner=carry)
+    (workspace / "note.md").write_text("Native replay compares this changed document.\n", encoding="utf-8")
+    git("commit", "-q", "-am", "Change the replay fixture document.")
+    after, = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", after)
+    answer = perform_reply(root, sender="scale-worker", recipient="architect", question_id=question_id,
+        disposition="answer", session=SESSION, idempotency_key="census-replay-answer",
+        repo="floati", sha=after, doc="note.md", note="The document changed.")["evidence"]
+
+    now = datetime.now(timezone.utc)
+    grant = authority.claim("census-replay-work", "architect", 3600, 3600, now)
+    work = WorkLog(root)
+    binding = [{"repo": "floati", "sha": after, "doc": "note.md"}]
+    item = work.add("Native replay work", "architect", binding)
+    claim = work.claim(item["id"], "architect", "census-replay-work", grant["epoch"])
+    log = EventLog(root)
+    mail = log.send("scale-worker", "architect", "floati", after, "note.md",
+                    "Complete this replay work", idempotency_key="census-replay-work")["message"]
+    presented, delivery = log.present("architect")
+    if mail not in presented or delivery["kind"] != "delivered_unpresented":
+        raise UnresolvedRead("replay work fixture lost its selected unpresented delivery")
+    ack = SparseCursor(root).ack("architect", [mail["id"]], acting_session_id=SESSION)
+    complete = work.complete(item["id"], "architect", binding, consume_ids=[mail["id"]], session_id=SESSION)
+    roll_bus_epoch(root, actor="architect", idempotency_key="census-replay-retained")
+    coordinates = {}
+    for side, commit in (("question", before), ("answer", after)):
+        tree, blob = git("rev-parse", commit + "^{tree}", commit + ":note.md")
+        coordinates[side] = {"commit": commit, "tree": tree, "document_object": blob}
+    return {"replay_git": coordinates, "replay_question": question_id,
+            "replay_question_receipts": [question_id, question["timeout_id"],
+                                         presentation["presentation_id"], answer["answer_id"]],
+            "replay_work": item["id"], "replay_claim": claim["id"], "replay_completion": complete["id"],
+            "replay_mail": mail["id"], "replay_ack": ack["id"]}
+
+
+def execute_replay(home, workspace, context, argv):
+    from floati.cli import main
+
+    _case("replay", home)
+    if argv != arguments("replay", home, workspace, context):
+        raise ValueError("replay argv differs from the prepared question coordinate")
+    observations = {}
+    work = ["replay", "--root", str(home), "--work-item", context["replay_work"]]
+    for arm, commands in (("question", argv), ("work", work)):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(commands)
+        artifact = json.loads(output.getvalue())
+        if code != 0 or artifact.get("status") != "ok" or artifact.get("command") != "replay":
+            raise UnresolvedRead("native replay did not complete the " + arm + " arm")
+        observations[arm] = artifact["evidence"]
+    return 0, {"artifact_version": 0, "command": "replay", "status": "ok", "evidence": observations}
+
+
 def prepare(case, home, workspace, bank):
     root = _case(case, home)
     workspace, bank = _private(workspace), _private(bank)
@@ -389,9 +611,38 @@ def prepare(case, home, workspace, bank):
     elif case == "work-show":
         from floati.work import WorkLog
         context["item_id"] = WorkLog(root).add("native read fixture", "scale-worker", [])["id"]
-    elif case == "presence-show":
+    elif case in {"presence-show", "who"}:
         from floati.presence import PresenceService
         PresenceService(root).report_self("scale-worker", ttl_seconds=86400, now=_time(context["canonical_time"]))
+    elif case in {"needs-show", "needs-admission"}:
+        from floati import needs_inbox
+        context["attention_item"] = needs_inbox.file_item(root, "scale-worker", "review",
+                                                         "review the native census", "census-needs-preface")
+        if case == "needs-admission":
+            context["attention_budget"] = _fixture_operator_confirmation(needs_inbox, bank, lambda:
+                needs_inbox.declare_budget(root, 0, "census-needs-budget", hold=True, cwd=workspace))
+    elif case == "hold-inbound-show":
+        context["inbound_hold"] = _prepare_inbound_hold(root, workspace, bank)
+        context["canonical_time"] = datetime.now(timezone.utc).isoformat()
+    elif case in {"quiet-show", "quiet-status"}:
+        context["quiet_window"] = _prepare_quiet_window(case, root, workspace)
+    elif case == "checkout-liveness":
+        context["workspace_head"] = (workspace / ".git/refs/remotes/origin/main").read_text().strip()
+    elif case in {"dispatch-show", "dispatch-brief"}:
+        context["dispatch_history"] = _prepare_dispatch_history(root, workspace, bank)
+    elif case == "replay":
+        context.update(_prepare_replay(root, workspace))
+    elif case == "work-handoff-show":
+        from floati.planes import AuthorityGrantStore
+        from floati.work import WorkLog
+        from floati.work_handoff import WorkHandoffs
+        now = _time(context["canonical_time"])
+        grant = AuthorityGrantStore(root).claim("census-handoff", "architect", 3600, 3600, now)
+        work = WorkLog(root)
+        item = work.add("Native census handoff", "architect", [], now=now)
+        context["handoff_claim"] = work.claim(item["id"], "architect", "census-handoff", grant["epoch"], now=now)
+        context["handoff"] = WorkHandoffs(root).record(item["id"], "architect", str(workspace),
+            [], [], ["note.md"], [], [], "census-handoff")
     elif case == "context-policy-show":
         from floati.tide_policy import TidePolicyLedger
         TidePolicyLedger(root).set("scale-worker", "self_reported_context_fraction", "75%", "recommend",
@@ -498,7 +749,21 @@ def arguments(case, home, workspace, context):
     if case in {"graph", "watch"}:
         return (["graph", *common, "--json"] if case == "graph" else
                 ["watch", *common, "--iterations", "1", "--interval", "0.05"])
-    if case in {"sweep", "effects", "supervise"}: return [case, *common]
+    if case in {"sweep", "effects", "supervise", "who"}: return [case, *common]
+    if case in {"needs-show", "needs-admission"}: return ["needs", case.removeprefix("needs-"), *common]
+    if case == "quiet-show": return ["quiet", "show", *common, "--window", context["quiet_window"]["window_id"]]
+    if case == "quiet-status": return ["quiet", "status", *common, "--json", "--command", "swift test"]
+    if case == "checkout-liveness": return [case, *common, "--path", str(workspace), "--json"]
+    if case == "dispatch-show": return ["dispatch", "show", *common, "--json"]
+    if case == "hold-inbound-show": return ["hold", "inbound", "show", *common, "--node", "scale-worker"]
+    if case == "dispatch-brief":
+        return ["dispatch", "brief", *common, "--as", "architect", "--id", "census-dispatch",
+                "--revision", "1", "--json"]
+    if case == "work-handoff-show":
+        handoff = context["handoff"]
+        return ["work", "handoff", "show", *common, "--id", handoff["work_item_id"], "--handoff-id", handoff["id"]]
+    if case == "replay":
+        return ["replay", *common, "--question", context["replay_question"], "--repository", str(workspace)]
     if case == "sent": return ["sent", *common, "--as", "scale-worker"]
     if case == "effect-show": return ["effect", "show", *common, "--operation", context["operation_id"]]
     if case == "work-show": return ["work", "show", *common, "--id", context["item_id"]]
@@ -538,6 +803,45 @@ def _evidence(case, root, context, now):
     if case == "presence-show":
         from floati.presence import PresenceService
         return dict(observed_at=now.isoformat(timespec="milliseconds").replace("+00:00", "Z"), reports=PresenceService(root).reports(now))
+    if case == "who":
+        from floati.roster import project_roster
+        return {"roster": project_roster(root, now)}
+    if case == "needs-show":
+        from floati.needs_inbox import show
+        return dict(show(root), observed_at=now.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+    if case == "needs-admission":
+        from floati.needs_inbox import admission_preview
+        return dict(admission_preview(root), observed_at=now.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+    if case == "quiet-show":
+        from floati.quiet_window import show_windows
+        return show_windows(root, context["quiet_window"]["window_id"])
+    if case == "quiet-status":
+        from floati.quiet_window import quiet_status
+        return dict(quiet_status(root, command="swift test"), quiet_status_schema_version=1)
+    if case == "dispatch-show":
+        from floati.dispatch_records import DispatchRecords
+        return dict(DispatchRecords(root).show(), observed_at=now.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+    if case == "dispatch-brief":
+        selected = context["dispatch_history"]["revision_1"]
+        body = DISPATCH_INITIAL_BRIEF.encode()
+        if (selected["brief"]["sha256"] != hashlib.sha256(body).hexdigest()
+                or selected["brief"]["bytes"] != len(body)):
+            raise ValueError("dispatch brief fixture does not bind the selected initial bytes")
+        return {"dispatch_id": selected["dispatch_id"], "revision": selected["revision"],
+                "text": DISPATCH_INITIAL_BRIEF}
+    if case == "work-handoff-show":
+        from floati.work_handoff import WorkHandoffs
+        handoff = context["handoff"]
+        return dict(WorkHandoffs(root).show(handoff["work_item_id"], handoff["id"]),
+                    observed_at=now.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+    if case == "hold-inbound-show":
+        from floati.inbound_hold import inbound_hold_projection
+        return inbound_hold_projection(root, "scale-worker", now=now)
+    if case == "replay":
+        from floati.ask_replay import replay_ask
+        from floati.work_replay import replay_work
+        return {"question": replay_ask(root, context["replay_question"], repository=context["workspace"]),
+                "work": replay_work(root, context["replay_work"])}
     if case == "work-show":
         from floati.work import WorkLog
         return dict(items=WorkLog(root).show(context["item_id"]))
@@ -603,6 +907,23 @@ def _evidence(case, root, context, now):
     raise ValueError("unruled native read case")
 
 
+def _checkout_liveness_evidence(evidence, context):
+    workspace = context["workspace"]
+    process = {"code": "process_cwd", "cwd": workspace}
+    expected_git = {"registration": "primary", "branch": "main", "head": context["workspace_head"],
+                    "locked": False, "dirty_count": 0, "on_remote_ref": True, "unpushed_count": 0}
+    reasons = evidence["reasons"]
+    if (set(evidence) != {"path", "git", "reasons", "verdict"} or evidence["path"] != workspace
+            or evidence["git"] != expected_git or reasons.count(process) != 1):
+        raise ValueError("checkout liveness lost the owned process or exact Git evidence")
+    gaps = [row for row in reasons if row != process]
+    if (any(set(row) != {"code", "source", "detail"} or row["code"] != "input_unreadable"
+            or row["source"] != "process_cwds" or not isinstance(row["detail"], str) for row in gaps)
+            or evidence["verdict"] != ("unknown" if gaps else "in_use")):
+        raise ValueError("checkout liveness returned an inconsistent host census")
+    return evidence
+
+
 def witness(case, home, before, artifact, context, detail, *, registry_prefix_input=None):
     root = _case(case, home)
     if case == "verify":
@@ -613,8 +934,87 @@ def witness(case, home, before, artifact, context, detail, *, registry_prefix_in
     scope = evidence.pop("scope", None)
     if scope is not None and scope != dict(root=str(root.path), tenant=root.tenant_id, root_source="explicit"):
         raise ValueError("native read scope belongs to another root")
+    if case == "who":
+        by_node = {row["node_id"]: row["liveness"] for row in evidence["roster"]}
+        if (by_node.get("scale-worker", {}).get("stamp") != "MEASURED"
+                or by_node.get("architect", {}).get("stamp") != "UNKNOWN"):
+            raise ValueError("who lost the prepared measured or unknown liveness evidence")
+    if case == "needs-show":
+        selected = [row for row in evidence["records"] if row["record"] == context["attention_item"]]
+        if len(selected) != 1 or selected[0]["read"]["state"] != "unread":
+            raise ValueError("needs show omitted the prepared unread attention item")
+    if case == "needs-admission":
+        budget = context["attention_budget"]
+        if (evidence["admission"], evidence["budget"], evidence["unread_reviews"],
+                evidence["hold_dispatches"]) != ("hold", budget["limit"], 1, True):
+            raise ValueError("needs admission lost the selected over-budget hold")
+    if case == "quiet-show":
+        prepared, window = context["quiet_window"], evidence["window"]
+        exposures = prepared["exposures"]
+        if (window["window_id"] != prepared["window_id"] or window["state"] != "released"
+                or window["exposures"] != exposures
+                or not any(row["node_id"] == "scale-worker" and row["observation"] == "observed"
+                           for row in exposures)):
+            raise ValueError("quiet show lost the selected native seat exposure")
+    if case == "quiet-status":
+        quiet = evidence["quiet"]
+        if (quiet.get("active") is not True or quiet.get("state") != "open"
+                or quiet.get("window_id") != context["quiet_window"]["window_id"]
+                or "scale-worker" not in quiet["holdable_seats"]
+                or evidence["command"] != {"covered": True, "waits": True}):
+            raise ValueError("quiet status lost the live window or covered-command hold")
+    if case == "dispatch-show":
+        selected = context["dispatch_history"]
+        records = {row["record"]["id"]: row for row in evidence["records"]}
+        roster = {row["dispatch_id"]: row for row in evidence["roster"]}
+        if (set(records) != {row["id"] for row in selected.values()}
+                or records[selected["revision_1"]["id"]]["chain"]["superseded_by"] != selected["head"]["id"]
+                or records[selected["returned"]["id"]]["freshness"]["state"] != "stale"
+                or roster.get("census-dispatch", {}).get("head_id") != selected["head"]["id"]
+                or roster.get("census-outstanding", {}).get("state") != "out"
+                or evidence["refusals"]):
+            raise ValueError("dispatch show lost revision, return, or outstanding evidence")
+    if case == "work-handoff-show":
+        handoff = context["handoff"]
+        if len(evidence["records"]) != 1:
+            raise ValueError("work handoff show omitted the selected receipt")
+        row, = evidence["records"]
+        freshness = row["freshness"]
+        if (row["record"] != handoff or row["evidence_state"] != "recorded"
+                or handoff["work_receipts"]["claim_id"] != context["handoff_claim"]["id"]
+                or freshness["state"] != "current"
+                or [fact["state"] for fact in freshness["coordinates"]] != ["current", "current"]):
+            raise ValueError("work handoff show omitted bound Git or claim evidence")
+    if case == "hold-inbound-show":
+        selected = context["inbound_hold"]
+        if ([row["id"] for row in evidence["holds"] if row["open"]] != [selected["hold"]["id"]]
+                or [row["message_id"] for row in evidence["awaiting_decision"]] != [selected["waiting"]["id"]]
+                or [(row["decision_id"], row["phase"]) for row in evidence["decided"]]
+                    != [(selected["decision"]["id"], "rejected")]
+                or evidence["partial_records"] or evidence["history_uncertain"]):
+            raise ValueError("inbound hold show lost the open hold or selected decision evidence")
+    if case == "replay":
+        question, work = evidence["question"], evidence["work"]
+        coordinates = {side: {key: data[key] for key in ("tree", "document_object")}
+                       for side, data in context["replay_git"].items()}
+        comparison = {"status": "tree_changed", "document_change": "modified", **coordinates}
+        checks = {
+            "question lineage": [row["receipt_id"] for row in question["receipts"]] == context["replay_question_receipts"],
+            "Git comparison": question["git_change"].get("comparison") == comparison,
+            "complete retained history": not (question.get("history_gap") or work.get("history_gap")),
+            "work claim": work["claim"].get("receipt_id") == context["replay_claim"],
+            "work completion": work["completion"].get("receipt_id") == context["replay_completion"],
+            "work presentation gap": work["presented"].get("gaps") ==
+                [{"message_id": context["replay_mail"], "reason": "work_presentation_receipt_missing"}],
+            "work acknowledgment": [row["ack_receipt_id"] for row in work["acted"].get("receipts", [])]
+                == [context["replay_ack"]],
+        }
+        missing = [fact for fact, proved in checks.items() if not proved]
+        if missing:
+            raise ValueError("replay lost native evidence: " + ", ".join(missing))
     now = _projection_time(case, evidence)
-    expected = _evidence(case, root, context, now)
+    expected = (_checkout_liveness_evidence(evidence, context) if case == "checkout-liveness"
+                else _evidence(case, root, context, now))
     if _json(evidence) != _json(expected):
         raise ValueError("complete native read artifact differs from its retained source projection")
     if any(not isinstance(path, str) or not isinstance(raw, bytes) for path, raw in before.items()):
@@ -859,6 +1259,16 @@ def _observation_time(case, evidence):
 
 
 def _projection_time(case, evidence):
+    if case == "hold-inbound-show":
+        row, = evidence["holds"]
+        return _time(row["started_at"]) + timedelta(seconds=row["age_seconds"])
+    if case == "who":
+        # Each measured age constrains the same observation to a one-second
+        # interval. Project at the latest lower endpoint and verify every
+        # complete cell against the product readers.
+        return max(_time(cell["observed_at"]) + timedelta(seconds=cell["age_seconds"])
+                   for row in evidence["roster"] for cell in row.values()
+                   if isinstance(cell, dict) and cell["stamp"] == "MEASURED")
     observed = _observation_time(case, evidence)
     if case == "supervise":
         # Supervisor publishes milliseconds, while its native waiting ages
@@ -941,6 +1351,9 @@ def normalize(case, delta, artifact, context, **bounds):
     own_clock = ("observed_at" in evidence or case in {"watch", "chart"})
     exact = _projection_time(case, evidence)
     canonical = _time(context["canonical_time"])
+    if case == "who":
+        canonical = max(canonical, max(_time(row["harness"]["observed_at"])
+            for row in evidence["roster"] if row["harness"]["stamp"] == "MEASURED"))
     if own_clock and "wall_begin" in bounds and "wall_end" in bounds:
         # MultiBusHarborChart._bus truncates its age to integer seconds.
         # Watch retains the precise recent_sessions.window_end; other reads
@@ -950,12 +1363,21 @@ def normalize(case, delta, artifact, context, **bounds):
                      timedelta(0) if case == "watch" else timedelta(milliseconds=1))
         if not bounds["wall_begin"] - precision <= exact <= bounds["wall_end"]:
             raise ValueError("native read clock is outside its collected invocation")
-    original = _evidence(case, root, context, exact)
-    normal = _evidence(case, root, context, canonical)
+    if case == "checkout-liveness":
+        original = normal = _checkout_liveness_evidence(evidence, context)
+    else:
+        original = _evidence(case, root, context, exact)
+        normal = _evidence(case, root, context, canonical)
     allowed = {
         "sent": (r"/observed_at", r"/items/\d+/(message_age_seconds|attention_age_seconds)"),
         "effects": (r"/observed_at",), "effect-show": (r"/observed_at",),
         "presence-show": (r"/observed_at",),
+        "needs-show": (r"/observed_at",),
+        "needs-admission": (r"/observed_at",),
+        "dispatch-show": (r"/observed_at",),
+        "work-handoff-show": (r"/observed_at",),
+        "hold-inbound-show": (r"/holds/0/age_seconds",),
+        "who": (r"/roster/\d+/(owner|harness|repository_branch|activity|current_action|liveness)/age_seconds",),
         "chart": (r"/buses/\d+/last_activity_age_seconds",),
         "supervise": (r"/observed_at", r"/nodes/\d+/oldest_unread/(age_minutes|observed_at)",
                        r"/nodes/\d+/seat_attention/(observed_at|oldest_waiting_age_seconds|detail)"),

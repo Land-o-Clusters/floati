@@ -78,21 +78,23 @@ def _leaves(suite):
             yield item
 
 
-def run_full_scale_controls(bank):
+def run_full_scale_controls(bank, verdict):
+    from tests.bus_scale_control_outcomes import ControlResult, control_observations
     from tests.bus_scale_test_profile import full_scale
     bank.mkdir(mode=0o700)
-    with full_scale():
+    with full_scale(), control_observations(verdict) as deferred:
         suite = full_scale_suite()
         expected = [test.id() for test in _leaves(suite)]
         started = time.monotonic()
         with (bank / "unittest.log").open("x") as stream, contextlib.redirect_stdout(stream):
-            result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
+            result = unittest.TextTestRunner(stream=stream, verbosity=2, resultclass=ControlResult).run(suite)
         receipt = {"successful": result.wasSuccessful() and not result.skipped,
                    "tests": result.testsRun, "expected_ids": expected,
                    "seconds": time.monotonic() - started,
                    "failures": [test.id() for test, _ in result.failures],
                    "errors": [test.id() for test, _ in result.errors],
-                   "skips": [test.id() for test, _ in result.skipped]}
+                   "skips": [test.id() for test, _ in result.skipped],
+                   "deferred_observations": deferred}
         receipt["successful"] &= result.testsRun == len(expected)
     (bank / "result.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
     return receipt
@@ -188,7 +190,7 @@ def main(argv=None):
                         and not result["errors"] and not result["findings"]))
     with full_scale(), contextlib.redirect_stdout(sys.stderr):
         result = instrument.remaining_census(bank, verdict_mode=args.verdict)
-        controls = run_full_scale_controls(bank / "full-scale-controls")
+        controls = run_full_scale_controls(bank / "full-scale-controls", verdict)
     receipt = dict(result, row_id="BUS-SCALE-CENSUS-1", full_scale_controls=controls)
     cases = set(verdict["judged"]["cases"])
     complete = (result["status"] == "green" and not result["pending"]

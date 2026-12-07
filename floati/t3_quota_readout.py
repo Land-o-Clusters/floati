@@ -9,7 +9,8 @@ from functools import cache
 
 from .puddle_quota_snapshot import QuotaUnavailable
 from .puddle_quota_v2 import (
-    FRESHNESS, SOURCE, UnknownQuotaReading, current_account_reading, quota_stamp, read_account_quota,
+    ACCOUNT_REF, FRESHNESS, SOURCE, UnknownQuotaReading, current_account_reading,
+    quota_stamp, read_account_quota,
 )
 
 
@@ -17,9 +18,10 @@ from .puddle_quota_v2 import (
 class T3Instance:
     instance_id: str
     harness: str
-    # The trusted adapter uses the current registration and account generation.
-    # An inventory listing by itself cannot establish continuity.
+    # Both values come from the trusted adapter's current account attestation.
+    # A registration listing alone supplies neither.
     current_since: datetime | None
+    account_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,8 @@ def _current_instance(read_inventory, environment, instance_id, at):
     since = instance.current_since
     if not isinstance(since, datetime) or since.utcoffset() is None or since > at:
         raise QuotaUnavailable("t3_instance_continuity_unknown")
+    if not isinstance(instance.account_ref, str) or not ACCOUNT_REF.fullmatch(instance.account_ref):
+        raise QuotaUnavailable("t3_instance_account_unbound")
     return instance
 
 
@@ -66,10 +70,10 @@ def _bound_reading(readings, reference, harness, account_ref):
         raise QuotaUnavailable("t3_instance_binding_conflict")
     if matches:
         row = matches[0]
-        if row["harness"] == harness and (account_ref is None or account_ref == row["account_ref"]):
+        if (row["harness"], row["account_ref"]) == (harness, account_ref):
             return row
         raise QuotaUnavailable("t3_instance_binding_mismatch")
-    if account_ref is not None and (harness, account_ref) in readings:
+    if (harness, account_ref) in readings:
         mismatched = "t3_provider_instance" in readings[(harness, account_ref)]
     else:
         mismatched = any("t3_provider_instance" in row for (driver, _), row in readings.items()
@@ -132,7 +136,9 @@ def _target_quota(root, environment, instance_id, read_inventory, read_snapshot,
     try:
         reference = _reference(root.tenant_id, environment, instance_id)
         instance = _current_instance(read_inventory, environment, instance_id, at)
-        row = _bound_reading(read_snapshot(), reference, instance.harness, account_ref)
+        if account_ref is not None and account_ref != instance.account_ref:
+            raise QuotaUnavailable("t3_instance_binding_mismatch")
+        row = _bound_reading(read_snapshot(), reference, instance.harness, instance.account_ref)
         current_account_reading(row, at)
         verified = quota_stamp(row["t3_provider_instance"]["verified_at"])
         if at < verified:

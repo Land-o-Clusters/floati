@@ -217,6 +217,70 @@ class MessageConsumptionCommandTests(unittest.TestCase):
         roll_bus_epoch(self.root, actor="recipient", idempotency_key="archive-work-replay")
         self.assertEqual((0, completed), run_cli_artifact(argv))
 
+    def test_work_replay_live_event_reads_are_bounded(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from floati.bus_epoch import roll_bus_epoch
+        from floati.cli import main
+        from floati.inbox_prefix import CACHE_NAME, warm
+        from tests.bus_scale_io import IOProbe
+
+        message, _ = self._message()
+        envelope = next(row for row in self.events.strict_event_records() if row["id"] == message["id"])
+        item_id = self._claimed()["id"]
+        WorkLog(self.root).complete(item_id, "recipient", [], consume_ids=[message["id"]],
+                                    session_id="acting-session")
+        AuthorityGrantStore(self.root).grant_exact(
+            "bus-epoch-roll", "recipient", 1, datetime.now(timezone.utc))
+        roll_bus_epoch(self.root, actor="recipient", idempotency_key="work-replay-scale")
+        argv = ["replay", "--root", str(self.root.path), "--work-item", item_id]
+
+        def replay():
+            with redirect_stdout(StringIO()) as stdout:
+                code = main(argv)
+            return code, stdout.getvalue()
+
+        code, golden = replay()
+        self.assertEqual(0, code, golden)
+        self.assertEqual("recorded", json.loads(golden)["evidence"]["acted"]["status"])
+
+        reads = []
+        for start, stop in ((0, 20), (20, 200)):
+            with self.events.path.open("ab") as stream:
+                for ordinal in range(start, stop):
+                    stream.write(encode_frame(dict(envelope, id="msg-" + uuid7_hex(),
+                        idempotency_key=f"work-replay-fill-{ordinal}")))
+            self.assertIsNotNone(warm(self.root))
+            with IOProbe(self.root.tenant_home) as probe:
+                result = replay()
+            probe.assert_complete()
+            self.assertEqual((0, golden), result)
+            reads.append(probe.read_bytes_by_path.get("events.jsonl", 0))
+        print("work replay live-event bytes at 1x and 10x:", reads)
+        self.assertLessEqual(reads[1], 1.5 * reads[0], reads)
+
+        checkpoint = self.root.tenant_home / CACHE_NAME / "checkpoint.json"
+        exact = checkpoint.read_bytes()
+        invalid_seal = json.loads(exact)
+        invalid_seal["seal"] = "0" * 64
+        for damaged in (exact[:20], json.dumps(invalid_seal).encode()):
+            with self.subTest(checkpoint=damaged[:20]):
+                checkpoint.write_bytes(damaged)
+                with IOProbe(self.root.tenant_home) as probe:
+                    self.assertEqual((0, golden), replay())
+                probe.assert_complete()
+                self.assertGreaterEqual(probe.read_bytes_by_path.get("events.jsonl", 0),
+                                        self.events.path.stat().st_size)
+                self.assertEqual(damaged, checkpoint.read_bytes())
+
+        checkpoint.write_bytes(exact)
+        with self.events.path.open("ab") as stream:
+            stream.write(b"{broken frame}\n")
+        code, output = replay()
+        self.assertEqual(33, code, output)
+        self.assertEqual("malformed_evidence", json.loads(output)["status"])
+
     def test_completion_with_consumption_requires_session_before_mutation(self):
         message, _ = self._message()
         item = self._claimed()

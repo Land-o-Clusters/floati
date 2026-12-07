@@ -49,13 +49,12 @@ def _leaf(directory, label):
 class _Authority:
     """Fixture authority. Gate replacement and all socket bytes use production code."""
     def __init__(self, directory, pair):
+        from floati.cross_dial import TransportGrant
         from floati.cross_lan import GateState
 
         directory.mkdir()
         self.storage = Storage(directory)
         self.storage.create("gate-state", GateImage.empty(_OWNER.journal_id).provision(_OWNER).encoded())
-        self.state = GateState(self.storage, (pair,))
-        self.pair = pair
         self.enabled = True
         self.endpoint = None
         self.attempts = set()
@@ -84,13 +83,19 @@ class _Authority:
         opened = dict(opening.scope(), kind="cross_ceremony_opened", schema_version=1,
                       id=f"cross-ceremony-opened-{opening.opening_id}")
         assert self.journal.append(opening.capability(), opened).status == "committed"
-        seed_activation(self.journal, opening, _PAIR, "peer",
-                        local_der=pair.identity.local_der, peer_der=pair.identity.peer_der)
+        address = "127.0.0.1:0" if pair.target is None else f"{pair.target.host}:{pair.target.port}"
+        activation = seed_activation(
+            self.journal, opening, _PAIR, "peer",
+            local_der=pair.identity.local_der, peer_der=pair.identity.peer_der,
+            transport={"name": "direct", "address": address},
+        )
+        self.pair = replace(pair, grant=TransportGrant.from_activation(activation))
+        self.state = GateState(self.storage, (self.pair,))
         self.outbound = None
         if pair.target is not None:
             request = {"verb": "send", "envelope_fields": {
                 "v": 5, "kind": "message", "message_class": "normal", "pair_id": _PAIR,
-                "direction": "S-to-T", "sender_node": "sender", "recipient_node": "peer",
+                "direction": pair.outbound, "sender_node": "sender", "recipient_node": "peer",
                 "reply_to": None, "repo": None, "sha": None, "doc": None, "note": "local request",
             }}
             self.outbound = self.journal.allocate_outbound(_SEND, "first", request, "2026-11-25T00:00:00.000Z")
@@ -136,6 +141,9 @@ class _Authority:
     def dial_current(self, dial):
         return self.enabled and dial in self.attempts
 
+    def finish_local_dial(self, dial, code, diagnostic=None):
+        return self.journal.finish_local_dial(dial, code, diagnostic)
+
     def discard_local_dial(self, dial):
         with self.lock():
             self.attempts.discard(dial)
@@ -156,6 +164,618 @@ class _Authority:
 
 
 class CrossLanTests(TestCase):
+    def test_attended_ssh_dial_uses_the_selected_stream_and_receipts_a_runtime_refusal(self):
+        from types import SimpleNamespace
+        from floati.cross_endpoint import run_endpoint
+        from floati.cross_lan import LanTransport, StdioEndpoint, TlsIdentity, TlsRuntime
+        from floati.cross_lan_tls import raw_receive, raw_send, read_exact
+        from tests.cross_pair_fixtures import _run_pair
+
+        show, join = _run_pair(Path(self.root.name), "transport", None, ((), ()), self.leaves)
+        pair = join.active["pair_id"]
+        caller = Capability("L", pair, verb="send")
+        deadline = monotonic() + 20
+        opens = []
+        def open_ssh(target, *, bootstrap):
+            self.assertEqual(("private-studio", False), (target.alias, bootstrap))
+            opens.append(target)
+            return SimpleNamespace(stream=client, close=client.close)
+
+        def side(end):
+            backend = end.backend
+            def material(owner, record):
+                backend.effects.require_record(owner.journal_id, record)
+                cert, key, local = self.leaves[end.role]
+                return backend.material.item.gate_root, TlsIdentity(cert, key, local, bytes.fromhex(record["peer_der"]))
+            journal = CrossJournal(backend.directory, anchor_store=backend.anchor, enable_inventory=backend.inventory,
+                                   enable_approval=lambda phase, row: row == backend.start,
+                                   authorize_local_send=lambda cap, sender: cap == caller and sender == "local",
+                                   dial_prerequisites=lambda *_: True,
+                                   prove_pair_material=lambda record, **_: bool(material(backend.owner, record)),
+                                   verify_endpoint=lambda record, owner: "stdio" if owner is backend else "unproved",
+                                   authenticate_open=lambda proof, stream: transport.authenticate_open(proof, stream))
+            transport = LanTransport(journal, TlsRuntime.current(), ssh_runtime=SimpleNamespace(open=open_ssh),
+                                     pair_material=material)
+            return journal, transport
+
+        receiver, incoming = side(show)
+        sender, outgoing = side(join)
+        request = {"verb": "send", "envelope_fields": {
+            "v": 5, "kind": "message", "message_class": "normal", "pair_id": pair, "direction": "T-to-S",
+            "sender_node": "local", "recipient_node": "peer", "reply_to": None,
+            "repo": None, "sha": None, "doc": None, "note": "fixture frame",
+        }}
+        source = sender.allocate_outbound(caller, "transport-test", request, "2026-11-26T00:00:00.000Z")
+        if not TlsRuntime.current().tls13:
+            with self.assertRaises(ProtocolRefusal) as refused:
+                outgoing.dial(caller, source.record_id, "local", deadline)
+            self.assertEqual("cross_runtime_unsupported", refused.exception.code)
+            row = sender.read_committed(require_settled=True).records[-1]
+            self.assertEqual((refused.exception.refusal_detail["receipt_id"], "UNKNOWN", "cross_runtime_unsupported"),
+                             (row["id"], row["outcome"], row["code"]))
+            self.assertEqual([], opens)
+            # Exercise journal/gate/stdio composition on this host after observing its real TLS refusal.
+            # The fixture sends DER in the clear. It supplies no cryptographic qualification.
+            class FixtureStream:
+                evidence = "fixture identity exchange"
+                def __init__(self, raw, identity, *, server, deadline):
+                    self.raw = raw
+                    raw_send(raw, len(identity.local_der).to_bytes(2, "big") + identity.local_der, deadline)
+                    size = int.from_bytes(read_exact(self.receive, 2, deadline), "big")
+                    self.peer = read_exact(self.receive, size, deadline)
+                    if self.peer != identity.peer_der:
+                        raise AssertionError("fixture peer identity differs")
+                def peer_der(self):
+                    return self.peer
+                def send(self, data, deadline):
+                    raw_send(self.raw, data, deadline)
+                def receive(self, size, deadline):
+                    return raw_receive(self.raw, size, deadline)
+
+            patcher = mock.patch("floati.cross_lan.TlsStream", FixtureStream)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            incoming._runtime = outgoing._runtime = SimpleNamespace(require=lambda: None)
+
+        def receive(session):
+            self.assertEqual(b"fixture frame", session._receive_frame(deadline))
+
+        services = SimpleNamespace(start_stdio=lambda: StdioEndpoint(incoming, receiver, "fixture", owner=show.backend),
+                                   serve_ingress=receive)
+        client, server = socket.socketpair()
+        with client, server, ThreadPoolExecutor(1) as worker:
+            result = worker.submit(run_endpoint, "stdio", lambda: services, server.fileno(), server.fileno())
+            with outgoing.dial(caller, source.record_id, "local", deadline) as session:
+                session._send_frame(b"fixture frame", deadline)
+            result.result(timeout=20)
+        for journal in (sender, receiver):
+            rows = journal.read_committed(require_settled=True).records
+            self.assertEqual(1, sum(row["kind"] == "remote_session_opened" for row in rows))
+            self.assertFalse(any(row["kind"] == "remote_peer_receipt" for row in rows))
+
+    def _attended_session_pair(self, directory, *, cut=None, allow=("peer",)):
+        from hashlib import sha256
+        from secrets import token_hex
+        from floati.cross_keystore import FixtureStore
+        from floati.cross_lan import LanPairChannel, TlsRuntime
+        from floati.cross_optin import _EnableInventory, _plan
+        from floati.cross_pair_storage import JournalOpenings, PairFiles
+        from floati.root import FloatiRoot
+        from tests.cross_pair_fixtures import FixtureMaterial, FixturePairBackend, _run_pair
+        from tests.test_cross_optin import Inventory
+
+        runtime = TlsRuntime.current()
+        if not runtime.tls13:
+            with self.assertRaises(ProtocolRefusal) as refused:
+                runtime.require()
+            self.assertEqual("cross_runtime_unsupported", refused.exception.code)
+            return None
+
+        class RootInventory(Inventory):
+            def read(self, item, start, proof=None):
+                if item == "gate":
+                    raw = journal_gate(self.root)
+                    if raw is None:
+                        return "safe_absent", None
+                    state = GateImage.decode(raw)
+                    if state.journal_id != f"cross-{start['enable_id']}-g1":
+                        return "unproved", None
+                return super().read(item, start, proof)
+
+            def create(self, item, start):
+                if item == "gate":
+                    self.root.resolve_relative("cross/gate-state").write_bytes(
+                        GateImage.empty(f"cross-{start['enable_id']}-g1").encoded())
+                super().create(item, start)
+
+        def journal_gate(root):
+            path = root.resolve_relative("cross/gate-state")
+            return path.read_bytes() if path.exists() else None
+
+        leaves = self.leaves
+
+        class RootMaterial(FixtureMaterial):
+            def promote(self, owner):
+                self.promoted, self.staged = owner, None
+                cert, key, _ = leaves[self.backend.role]
+                self.leaf.write_bytes(cert.read_bytes())
+                self.key.write_bytes(key.read_bytes())
+
+            def read_files(self, owner):
+                if self.promoted is None:
+                    return None
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.load_cert_chain(self.leaf, self.key)
+                fingerprint = sha256(ssl.PEM_cert_to_DER_cert(self.leaf.read_text())).hexdigest()
+                return PairFiles(self.promoted, fingerprint, fingerprint)
+
+        class RootPair(FixturePairBackend):
+            def __init__(self, role, cut, directory, case):
+                from threading import Lock
+
+                self.role, self.cut, self.case = role, cut, case
+                self.lock, self.order = Lock(), []
+                self.root = FloatiRoot.open_direct_home(directory.with_name(role.lower()).resolve(), create=True)
+                self.store = FixtureStore()
+                effects = RootInventory()
+                effects.root = self.root
+                self.anchor = self.store.anchor
+                self.start = approved_start(token_hex(16), 1, token_hex(16), _plan(self.root), schema_version=2)
+                self.inventory = _EnableInventory(effects)
+                self.owner = self.binding = self.final = self.effects = self.opening = None
+                self.journal = self.fresh_journal()
+                self.inventory.journal = self.journal
+                self.directory = self.journal.directory
+                self.journal.create(self.start["enable_id"], attended=self.start)
+                result = self.journal.append(Capability("A", verb="enable"), approved_completion(self.start))
+                if result.status != "committed":
+                    raise AssertionError(result)
+                self.storage = self.journal.storage
+                self.charges, self.material = JournalOpenings(self.journal), RootMaterial(self)
+
+            def fresh_journal(self, **providers):
+                return CrossJournal.for_root(self.root, provenance=self.store, anchor_store=self.store.anchor,
+                                             quota_store=self.store.quota, enable_inventory=self.inventory,
+                                             enable_approval=lambda phase, body: body == self.start,
+                                             prove_pair_material=self.prove_pair_material, **providers)
+
+        show_socket, join_socket = socket.socketpair()
+        with show_socket, join_socket:
+            carriers = {"S": show_socket, "T": join_socket}
+
+            def pairing_channel(role):
+                cert, key, _ = leaves[role]
+                return LanPairChannel(carriers[role], role, cert, key, runtime)
+
+            show, join = _run_pair(directory, "transport", None, (allow, ()), leaves,
+                                   backend_type=RootPair, channel_factory=pairing_channel)
+        self.assertEqual(show.active["pair_id"], join.active["pair_id"])
+        self.assertEqual(show.active["transcript_receipt_digest"], join.active["transcript_receipt_digest"])
+        return show, join
+
+    def test_remote_ask_receipts_and_interrupted_confirmation(self):
+        from os import getpid
+        from types import SimpleNamespace
+
+        from floati.cross_lan import LanTransport, StdioEndpoint, TlsIdentity, TlsRuntime
+
+        runtime = TlsRuntime.current()
+        if not runtime.tls13:
+            with self.assertRaises(ProtocolRefusal) as refused:
+                runtime.require()
+            self.assertEqual("cross_runtime_unsupported", refused.exception.code)
+            return
+
+        def start_token():
+            proc = Path("/proc/self/stat")
+            if proc.exists():
+                return proc.read_text().rsplit(")", 1)[1].split()[19]
+            return f"{getpid()}-{process_started}"
+
+        process_started = monotonic()
+        for cut in (None, "receipt", "receipt_ack", "early", "wrong_direction", "denied", "listener"):
+            with self.subTest(cut=cut), TemporaryDirectory(dir=self.root.name) as case:
+                show, join = self._attended_session_pair(Path(case), cut=cut)
+                pair = join.active["pair_id"]
+                caller = Capability("L", pair, verb="ask")
+                client, server = socket.socketpair()
+                with client, server, ThreadPoolExecutor(1) as worker:
+                    def side(end):
+                        backend = end.backend
+                        def material(owner, record):
+                            backend.effects.require_record(owner.journal_id, record)
+                            material = backend.material
+                            local = ssl.PEM_cert_to_DER_cert(material.leaf.read_text())
+                            return material.item.gate_root, TlsIdentity(material.leaf, material.key, local,
+                                                                        bytes.fromhex(record["peer_der"]))
+                        def verify(record, stream):
+                            if (record["pid"] == getpid() and record["start_token"] == start_token()
+                                and stream.fileno() >= 0 and stream.getpeername() == server.getpeername()):
+                                stream.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+                                return "stdio"
+                            return "unproved"
+                        journal = backend.fresh_journal(
+                            authorize_local_send=lambda cap, sender: cap == caller and sender == "local",
+                            dial_prerequisites=lambda cap, row: cap == caller and row["pair_id"] == pair,
+                            verify_endpoint=verify,
+                            authenticate_open=lambda proof, stream: transport.authenticate_open(proof, stream),
+                        )
+                        transport = LanTransport(journal, runtime, pair_material=material, ssh_runtime=SimpleNamespace(
+                            open=lambda target, *, bootstrap: SimpleNamespace(stream=client, close=client.close)))
+                        return journal, transport
+
+                    receiver, incoming = side(show)
+                    sender, outgoing = side(join)
+                    def intent(journal, direction):
+                        return journal.allocate_outbound(caller, "ask", {"verb": "ask", "envelope_fields": {
+                            "v": 5, "kind": "ask_question", "message_class": "normal", "pair_id": pair,
+                            "direction": direction, "sender_node": "local",
+                            "recipient_node": "other" if cut == "denied" else "peer", "reply_to": None,
+                            "repo": None, "sha": None, "doc": None, "note": "What is the current result?",
+                        }}, "2026-11-26T00:00:00.000Z")
+
+                    dial_source = intent(sender, "T-to-S")
+                    source = intent(receiver, "S-to-T") if cut == "listener" else dial_source
+                    endpoint = StdioEndpoint(incoming, receiver, start_token(), owner=server)
+
+                    from floati.cross_session import serve_ingress, send_outbound, receipt_status
+                    from floati.cross_lan import LanSession
+                    from floati.framing import decode_frames, encode_frame
+
+                    deadline = monotonic() + 15
+                    original_send = LanSession._send_frame
+                    def send(session, payload, until):
+                        frame, = decode_frames(payload + b"\n")
+                        if frame["t"] == cut:
+                            session.close()
+                            raise EOFError
+                        if frame["t"] == "reconcile" and frame["phase"] == "inventory":
+                            if cut == "early":
+                                row = next(row for row in sender.read_committed().records if row["id"] == source.record_id)
+                                frame = dict(t="envelope", envelope=row["envelope"], envelope_digest=row["envelope_digest"])
+                            elif cut == "wrong_direction":
+                                frame["direction"] = "S-to-T"
+                            payload = encode_frame(frame)[:-1]
+                        original_send(session, payload, until)
+
+                    def serve():
+                        with endpoint.accept(server, deadline) as session:
+                            if cut == "listener":
+                                return send_outbound(session, caller, source.record_id, "local", deadline=deadline)
+                            return serve_ingress(session)
+
+                    with mock.patch.object(LanSession, "_send_frame", send):
+                        result = worker.submit(serve)
+                        with outgoing.dial(caller, dial_source.record_id, "local", deadline) as session:
+                            if cut == "listener":
+                                receiver_status = serve_ingress(session)
+                                sender_status = result.result(timeout=15)
+                                receiver, sender = sender, receiver
+                            else:
+                                sender_status = send_outbound(session, caller, source.record_id, "local", deadline=deadline)
+                                receiver_status = result.result(timeout=15)
+
+                receiver_rows = receiver.read_committed(require_settled=True).records
+                sender_rows = sender.read_committed(require_settled=True).records
+                inbounds = [row for row in receiver_rows if row["kind"] == "remote_inbound"]
+                witnesses = [row for row in sender_rows if row["kind"] == "remote_peer_receipt"]
+                self.assertFalse(any(row["kind"] in {"remote_presented", "remote_local_ack"}
+                                     for row in receiver_rows))
+                if cut in {"early", "wrong_direction"}:
+                    self.assertEqual(("UNKNOWN", "cross_frame_refused"), (receiver_status.outcome, receiver_status.code))
+                    self.assertEqual("UNKNOWN", sender_status.outcome)
+                    self.assertEqual(([], []), (inbounds, witnesses))
+                    continue
+                inbound, = inbounds
+                expected = {
+                    None: ("received_confirmed", "delivered_remote"),
+                    "listener": ("received_confirmed", "delivered_remote"),
+                    "denied": ("refused_remote_confirmed", "refused_remote"),
+                    "receipt": ("UNKNOWN", "UNKNOWN"),
+                    "receipt_ack": ("UNKNOWN", "delivered_remote"),
+                }[cut]
+                self.assertEqual(expected, (receipt_status(receiver, inbound["id"]).outcome,
+                                            receipt_status(sender, source.record_id).outcome))
+                self.assertEqual(expected[1], sender_status.outcome)
+                if cut == "denied":
+                    self.assertEqual({"refused": {"code": "cross_node_not_allowed"}}, inbound["receipt_body"]["result"])
+                    self.assertNotIn("envelope", inbound)
+                self.assertEqual(0 if cut == "receipt" else 1, len(witnesses))
+                for witness in witnesses:
+                    self.assertEqual((inbound["receipt_body"], inbound["receipt_digest"]),
+                                     (witness["receipt_body"], witness["receipt_digest"]))
+
+    def _session_witness(self, *, allow=("peer",)):
+        from floati.cross_lan import TlsRuntime
+
+        runtime = TlsRuntime.current()
+        if not runtime.tls13:
+            with self.assertRaises(ProtocolRefusal) as refused:
+                runtime.require()
+            self.assertEqual("cross_runtime_unsupported", refused.exception.code)
+            return None
+        directory = Path(self.root.name) / "paired"
+        directory.mkdir()
+        show, join = self._attended_session_pair(directory, allow=allow)
+        return show.backend, join.backend, join.active["pair_id"]
+
+    def _session_intent(self, journal, caller, key, *, recipient="peer"):
+        result = journal.allocate_outbound(caller, str(key), {"verb": "send", "envelope_fields": {
+            "v": 5, "kind": "message", "message_class": "normal", "pair_id": caller.pair_id,
+            "direction": "T-to-S", "sender_node": "local", "recipient_node": recipient,
+            "repo": None, "sha": None, "doc": None, "note": "Reconciliation witness", "reply_to": None,
+        }}, "2026-11-26T00:00:00.000Z")
+        self.assertIn(result.status, {"committed", "existing"})
+        return result.record_id
+
+    def _session_journal(self, backend, caller, **providers):
+        return backend.fresh_journal(
+            authorize_local_send=lambda cap, sender: cap == caller and sender == "local",
+            dial_prerequisites=lambda cap, row: cap == caller and row["pair_id"] == caller.pair_id,
+            **providers,
+        )
+
+    def _session_exchange(self, roots, caller, source, *, page=0, scan_id=None, drop=None, peer=None):
+        import os
+        import multiprocessing
+        from types import SimpleNamespace
+
+        from floati.cross_lan import LanTransport, StdioEndpoint, TlsIdentity, TlsRuntime
+        from floati.cross_session import send_outbound, serve_ingress
+        from floati.framing import decode_frames
+
+        from floati.cross_installed import observe_stdio
+        from floati.quiet_window import NativeHost
+
+        def build(backend, **providers):
+            def material(owner, record):
+                backend.effects.require_record(owner.journal_id, record)
+                files = backend.material
+                local = ssl.PEM_cert_to_DER_cert(files.leaf.read_text())
+                return files.item.gate_root, TlsIdentity(files.leaf, files.key, local,
+                                                        bytes.fromhex(record["peer_der"]))
+
+            journal = self._session_journal(
+                backend, caller, authenticate_open=lambda proof, stream: transport.authenticate_open(proof, stream),
+                **providers,
+            )
+            transport = LanTransport(journal, TlsRuntime.current(), pair_material=material, ssh_runtime=SimpleNamespace(
+                open=lambda target, *, bootstrap: SimpleNamespace(stream=client, close=client.close)))
+            return journal, transport
+
+        receiver, sender, _ = roots
+        process_context = multiprocessing.get_context("fork")
+        report, reply = process_context.Pipe(duplex=False)
+        client, server = socket.socketpair()
+        deadline = monotonic() + 20
+
+        def consume():
+            client.close()
+            report.close()
+            try:
+                def verify(record, stream):
+                    observed = observe_stdio(record)
+                    if observed != "stdio":
+                        return observed
+                    if (record["pid"] == os.getpid() and stream is server
+                        and stream.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM):
+                        stream.getpeername()
+                        return "stdio"
+                    return "unproved"
+
+                journal, transport = build(receiver, verify_endpoint=verify)
+                endpoint = StdioEndpoint(transport, journal, NativeHost().identity(os.getpid()), owner=server)
+                with endpoint.accept(server, deadline) as session:
+                    status = serve_ingress(session)
+                reply.send(status)
+            except BaseException as exc:
+                reply.send(repr(exc))
+            finally:
+                reply.close()
+                server.close()
+
+        process = process_context.Process(target=consume)
+        with client, server, report, reply:
+            process.start()
+            server.close()
+            reply.close()
+            try:
+                _, outgoing = build(sender)
+                with outgoing.dial(caller, source, "local", deadline) as session:
+                    if peer is None:
+                        if drop is not None:
+                            send = session._send_frame
+
+                            def interrupt(payload, until):
+                                frame, = decode_frames(payload + b"\n")
+                                if frame["t"] == drop:
+                                    session.close()
+                                    raise EOFError
+                                send(payload, until)
+
+                            session._send_frame = interrupt
+                        status = send_outbound(session, caller, source, "local", deadline=deadline,
+                                               page=page, scan_id=scan_id)
+                    else:
+                        status = peer(session, deadline)
+            finally:
+                client.close()
+                process.join(timeout=25)
+            self.assertEqual(0, process.exitcode)
+            self.assertTrue(report.poll())
+            receiver_status = report.recv()
+            self.assertFalse(isinstance(receiver_status, str), receiver_status)
+        process.close()
+        return status, receiver_status
+
+    def test_reconciles_multiple_pages_only_after_checked_final_page(self):
+        roots = self._session_witness()
+        if roots is None:
+            return
+        receiver, sender, pair = roots
+        caller = Capability("L", pair, verb="send")
+        journal = self._session_journal(sender, caller)
+        first = self._session_intent(journal, caller, 1)
+        self.assertEqual("delivered_remote", self._session_exchange(roots, caller, first)[0].outcome)
+        for number in range(2, 258):
+            target = self._session_intent(journal, caller, number)
+        page, _ = self._session_exchange(roots, caller, target)
+        self.assertEqual(("cross_reconcile_incomplete", 1), (page.code, page.next_page))
+        rows = receiver.fresh_journal().read_committed(require_settled=True).records
+        self.assertEqual([1], [r["delivery_seq"] for r in rows if r["kind"] == "remote_inbound"])
+        self.assertEqual(page, self._session_exchange(roots, caller, target)[0])
+        final, _ = self._session_exchange(roots, caller, target, page=page.next_page, scan_id=page.scan_id)
+        self.assertEqual("delivered_remote", final.outcome)
+        rows = receiver.fresh_journal().read_committed(require_settled=True).records
+        self.assertEqual([1, 257], [r["delivery_seq"] for r in rows if r["kind"] == "remote_inbound"])
+        sender_rows = journal.read_committed(require_settled=True).records
+        last_receipt = next(r for r in sender_rows if r["kind"] == "remote_peer_receipt" and r["delivery_seq"] == 257)
+        self.assertEqual(last_receipt["receipt_digest"],
+                         next(r["receipt_digest"] for r in rows if r.get("delivery_seq") == 257 and r["kind"] == "remote_inbound"))
+
+    def test_restarted_consumer_completes_exactly_once_after_lost_ack(self):
+        from floati.cross_session import receipt_status
+
+        roots = self._session_witness()
+        if roots is None:
+            return
+        receiver, sender, pair = roots
+        caller = Capability("L", pair, verb="send")
+        journal = self._session_journal(sender, caller)
+        first = self._session_intent(journal, caller, 1)
+        self.assertEqual("delivered_remote", self._session_exchange(roots, caller, first, drop="receipt_ack")[0].outcome)
+        inbound, = [r for r in receiver.fresh_journal().read_committed(require_settled=True).records
+                    if r["kind"] == "remote_inbound"]
+        self.assertEqual("UNKNOWN", receipt_status(receiver.fresh_journal(), inbound["id"]).outcome)
+        result, remote = self._session_exchange(roots, caller, first)
+        self.assertEqual("closed", remote.outcome, remote.code)
+        self.assertEqual(inbound["receipt_id"], result.receipt_id)
+        self.assertEqual("received_confirmed", receipt_status(receiver.fresh_journal(), inbound["id"]).outcome)
+        second = self._session_intent(journal, caller, 2)
+        self.assertEqual("delivered_remote", self._session_exchange(roots, caller, second)[0].outcome)
+        rows = receiver.fresh_journal().read_committed(require_settled=True).records
+        self.assertEqual([1, 2], [r["delivery_seq"] for r in rows if r["kind"] == "remote_inbound"])
+        self.assertEqual([1, 2], [r["delivery_seq"] for r in rows if r["kind"] == "remote_receipt_confirmed"])
+
+    def test_pruned_pair_retains_exact_outcome_without_republishing(self):
+        from floati.cross_session import receipt_status
+
+        roots = self._session_witness(allow=())
+        if roots is None:
+            return
+        receiver, sender, pair = roots
+        caller = Capability("L", pair, verb="send")
+        prune = Capability("L", pair, verb="prune")
+        journal = self._session_journal(sender, caller)
+        first = self._session_intent(journal, caller, 1)
+        initial, _ = self._session_exchange(roots, caller, first)
+        self.assertEqual("refused_remote", initial.outcome)
+        self.assertEqual(1, receiver.fresh_journal().prune_receiver(prune, "T-to-S", 1)["frontier"])
+        second = self._session_intent(journal, caller, 2)
+        self.assertEqual("refused_remote", self._session_exchange(roots, caller, second)[0].outcome)
+        self.assertEqual(1, journal.prune_sender(prune, "T-to-S", 1)["floor"])
+
+        receiver_rows = receiver.fresh_journal().read_committed(require_settled=True).records
+        sender_rows = journal.read_committed(require_settled=True).records
+        checkpoint, = [r for r in receiver_rows if r["kind"] == "cross_prune_checkpoint"]
+        frontier, = [r for r in sender_rows if r["kind"] == "remote_reconcile_frontier"]
+        self.assertEqual((checkpoint["frontier"], checkpoint["checkpoint_digest"]),
+                         (frontier["frontier"], frontier["checkpoint_digest"]))
+        self.assertEqual([2], [r["delivery_seq"] for r in receiver_rows if r["kind"] == "remote_inbound"])
+        self.assertEqual([2], [r["delivery_seq"] for r in sender_rows if r["kind"] == "remote_outbound"])
+        self.assertEqual(first, self._session_intent(journal, caller, 1))
+        self.assertEqual(initial, receipt_status(self._session_journal(sender, caller), first))
+
+    def test_pair_rate_is_enforced_across_receiver_processes(self):
+        from datetime import datetime, timezone
+        from floati import cross_session
+
+        roots = self._session_witness(allow=())
+        if roots is None:
+            return
+        receiver, sender, pair = roots
+        caller = Capability("L", pair, verb="send")
+        journal = self._session_journal(sender, caller)
+
+        class FixedClock(datetime):
+            seconds = 0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 28, second=cls.seconds, tzinfo=timezone.utc)
+
+        with mock.patch.object(cross_session, "datetime", FixedClock):
+            statuses = []
+            for number in range(1, 12):
+                source = self._session_intent(journal, caller, number)
+                statuses.append(self._session_exchange(roots, caller, source)[0])
+        self.assertEqual(["refused_remote"] * 10, [status.outcome for status in statuses[:10]])
+        self.assertEqual(("transient_refused", "cross_rate_limited"), (statuses[-1].outcome, statuses[-1].code))
+        rows = receiver.fresh_journal().read_committed(require_settled=True).records
+        self.assertEqual(list(range(1, 11)), [r["delivery_seq"] for r in rows if r["kind"] == "remote_inbound"])
+        prune = Capability("L", pair, verb="prune")
+        self.assertEqual(10, receiver.fresh_journal().prune_receiver(prune, "T-to-S", 10)["frontier"])
+        with mock.patch.object(cross_session, "datetime", FixedClock):
+            result, _ = self._session_exchange(roots, caller, source)
+            self.assertEqual(("transient_refused", "cross_rate_limited"), (result.outcome, result.code))
+            FixedClock.seconds = 2
+            self.assertEqual("refused_remote", self._session_exchange(roots, caller, source)[0].outcome)
+
+    def test_pair_refuses_an_envelope_beyond_the_gap_budget(self):
+        from floati.cross_coordinates import digest, enc, envelope_id
+        from floati.framing import decode_frames, encode_frame
+
+        roots = self._session_witness()
+        if roots is None:
+            return
+        receiver, sender, pair = roots
+        caller = Capability("L", pair, verb="send")
+        journal = self._session_journal(sender, caller)
+        first = self._session_intent(journal, caller, 1)
+        outbound = next(r for r in journal.read_committed().records if r["id"] == first)
+
+        def peer(session, deadline):
+            def send(frame):
+                session._send_frame(encode_frame(frame)[:-1], deadline)
+
+            def read():
+                frame, = decode_frames(session._receive_frame(deadline) + b"\n")
+                return frame
+
+            direction = "T-to-S"
+            sequence = 1026
+            envelope = dict(outbound["envelope"], seq=sequence, envelope_id=envelope_id(pair, direction, sequence))
+            witness = digest(enc(b"floati-remote-envelope-v5"), enc(encode_frame(envelope)[:-1]))
+            header = dict(pair_id=pair, direction=direction, frontier=0, checkpoint_digest=None)
+            page = dict(page=0, last=True, receipted=[], outstanding=[[sequence, witness]])
+            start = digest(enc(b"floati-reconcile-start-v6"), enc(encode_frame(header)[:-1]))
+            scan = digest(enc(b"floati-reconcile-page-v6"), enc(bytes.fromhex(start)), enc(encode_frame(page)[:-1]))
+            send(dict(t="hello", v=6, pair_id=pair, role="T"))
+            send(dict(t="reconcile", phase="inventory", scan_id=scan, **header, **page))
+            self.assertEqual("checked", read()["phase"])
+            send(dict(t="envelope", envelope=envelope, envelope_digest=witness))
+            response = read()
+            send({"t": "bye"})
+            return response
+
+        response, _ = self._session_exchange(roots, caller, first, peer=peer)
+        self.assertEqual(("refusal", "cross_rate_limited", 1026),
+                         (response.get("t"), response.get("code"), response.get("seq")))
+        self.assertEqual("delivered_remote", self._session_exchange(roots, caller, first)[0].outcome)
+        rows = receiver.fresh_journal().read_committed(require_settled=True).records
+        self.assertEqual([1], [r["delivery_seq"] for r in rows if r["kind"] == "remote_inbound"])
+
+    def test_pairing_without_a_local_mechanism_refuses_before_opening_the_window(self):
+        from unittest.mock import Mock
+        from floati.cross_pair import Pairing
+
+        backend, surface, connect = Mock(), Mock(), Mock()
+        with self.assertRaises(ProtocolRefusal) as refused:
+            Pairing(backend).run("T", surface, connect, label="peer", address="desk", label_hint="local")
+        self.assertEqual("cross_transport_grant_unproved", refused.exception.code)
+        backend.exclusive.assert_not_called()
+        connect.assert_not_called()
+
     @classmethod
     def setUpClass(cls):
         temporary = TemporaryDirectory()
@@ -187,7 +807,7 @@ class CrossLanTests(TestCase):
     def _listen(self):
         from floati.cross_lan import LanAddress
 
-        server = self._side("T")
+        server = self._side("S")
         listener = server.transport.listen(LanAddress("127.0.0.1", 0))
         self.addCleanup(listener.close)
         return server, listener
@@ -202,7 +822,7 @@ class CrossLanTests(TestCase):
     def _assert_lan_runtime_refusal(self, *, dial=False):
         from floati.cross_lan import LanAddress
 
-        server = self._side("T")
+        server = self._side("S")
         address = LanAddress("127.0.0.1", 0)
         before = server.storage.read("gate-state")
         with self._assert_runtime_refusal_before_socket():
@@ -211,7 +831,7 @@ class CrossLanTests(TestCase):
         if dial:
             # A selected target and a published outbound item make this a
             # valid dial even though the runtime cannot start the listener.
-            client = self._side("S", LanAddress("127.0.0.1", 1))
+            client = self._side("T", LanAddress("127.0.0.1", 1))
             before = client.storage.read("gate-state")
             with self._assert_runtime_refusal_before_socket():
                 client.dial()
@@ -220,7 +840,7 @@ class CrossLanTests(TestCase):
     def test_default_disabled_and_runtime_mismatch_allocate_no_socket(self):
         from floati.cross_lan import LanAddress, LanTransport, TlsRuntime
 
-        owner = self._side("T")
+        owner = self._side("S")
         address = LanAddress("127.0.0.1", 0)
         owner.enabled = False
         with mock.patch("socket.socket", side_effect=AssertionError("socket allocated")):
@@ -232,10 +852,22 @@ class CrossLanTests(TestCase):
         with mock.patch.object(ssl, "HAS_TLSv1_3", False):
             with self._assert_runtime_refusal_before_socket():
                 LanTransport(owner, TlsRuntime.current()).listen(address)
+            self._fixture_index += 1
+            self._assert_lan_runtime_refusal(dial=True)
         owner.enabled = True
         bad = LanTransport(owner, replace(TlsRuntime.current(), library="unqualified"))
         with self._assert_runtime_refusal_before_socket():
             bad.listen(address)
+
+    def test_historical_pair_cannot_use_an_advertised_address_as_a_transport_grant(self):
+        from floati.cross_lan import GatePair, LanAddress, TlsIdentity, dial_target
+
+        cert, key, local = self.leaves["S"]
+        identity = TlsIdentity(cert, key, local, self.leaves["T"][2])
+        historical = GatePair(_OWNER, "S", _ROOT, identity, LanAddress("127.0.0.1", 22), 0, 1)
+        with self.assertRaises(ProtocolRefusal) as refused:
+            dial_target(historical)
+        self.assertEqual("cross_transport_grant_unproved", refused.exception.code)
 
     def test_unpaired_probes_receive_zero_bytes_and_leave_gate_untouched(self):
         if not _has_tls13_runtime():
@@ -243,7 +875,7 @@ class CrossLanTests(TestCase):
             return
         server, listener = self._listen()
         before = server.storage.read("gate-state")
-        key = direction_key(_ROOT, bytes.fromhex(_PAIR), "S-to-T")
+        key = direction_key(_ROOT, bytes.fromhex(_PAIR), "T-to-S")
         valid = gate_prefix(key, 1)
         probes = {
             "EOF": b"", "short": valid[:63], "unknown key": gate_prefix(b"\xff" * 32, 1),
@@ -267,7 +899,7 @@ class CrossLanTests(TestCase):
             self._assert_lan_runtime_refusal(dial=True)
             return
         server, listener = self._listen()
-        client = self._side("S", listener.address)
+        client = self._side("T", listener.address)
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(listener.accept, _deadline())
             with client.dial() as dialled:
@@ -291,12 +923,12 @@ class CrossLanTests(TestCase):
             self.assertFalse(server.transport.authenticate_open(body, opened.stream))
         self.assertNotEqual(client.opens[0][0]["stream_id"], body["stream_id"])
         image = GateImage.decode(server.storage.read("gate-state"))
-        self.assertEqual(1, require_gate_owner(image, _OWNER, "S-to-T")[1])
+        self.assertEqual(1, require_gate_owner(image, _OWNER, "T-to-S")[1])
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             replay = pool.submit(listener.accept, _deadline())
             with socket.create_connection((listener.address.host, listener.address.port), timeout=4) as peer:
-                peer.sendall(gate_prefix(direction_key(_ROOT, bytes.fromhex(_PAIR), "S-to-T"), 1))
+                peer.sendall(gate_prefix(direction_key(_ROOT, bytes.fromhex(_PAIR), "T-to-S"), 1))
                 self.assertEqual(b"", peer.recv(4096))
             self.assertIsNone(replay.result(timeout=4))
         self.assertEqual(1, len(server.opens))
@@ -306,7 +938,7 @@ class CrossLanTests(TestCase):
             self._assert_lan_runtime_refusal(dial=True)
             return
         server, listener = self._listen()
-        client = self._side("S", listener.address)
+        client = self._side("T", listener.address)
 
         def stop():
             result = server.journal.append(Capability("L", verb="disable"), dict(
@@ -323,7 +955,7 @@ class CrossLanTests(TestCase):
                 self.assertIsNone(future.result(timeout=4))
         self.assertEqual([], server.opens)
         self.assertEqual(1, require_gate_owner(GateImage.decode(server.storage.read("gate-state")),
-                                              _OWNER, "S-to-T")[1])
+                                              _OWNER, "T-to-S")[1])
 
     def test_silent_gate_close_retries_once_and_burns_both_reservations(self):
         from floati.cross_coordinates import MAX_INTEGER
@@ -335,9 +967,9 @@ class CrossLanTests(TestCase):
                     self._assert_lan_runtime_refusal(dial=True)
                     continue
                 server, listener = self._listen()
-                client = self._side("S", listener.address)
+                client = self._side("T", listener.address)
                 image = GateImage.decode(server.storage.read("gate-state"))
-                replace_gate(server.storage, image, image.advance(_OWNER, "S-to-T", "in_hwm", high))
+                replace_gate(server.storage, image, image.advance(_OWNER, "T-to-S", "in_hwm", high))
 
                 def accept_twice():
                     self.assertIsNone(listener.accept(_deadline()))
@@ -354,9 +986,16 @@ class CrossLanTests(TestCase):
                         self.assertEqual("cross_peer_silent_close", stopped.exception.code)
                         self.assertIsNone(accepted.result(timeout=4))
                 client_image = GateImage.decode(client.storage.read("gate-state"))
-                self.assertEqual(2 + 2**20, require_gate_owner(client_image, _OWNER, "S-to-T")[0])
+                self.assertEqual(2 + 2**20, require_gate_owner(client_image, _OWNER, "T-to-S")[0])
                 rows = client.journal.read_committed(require_settled=True).records
-                self.assertEqual(2, sum(row["kind"] == "remote_transport_attempt" for row in rows))
+                attempts = [row for row in rows if row["kind"] == "remote_transport_attempt"]
+                started = [row for row in attempts if row["schema_version"] == 1]
+                outcomes = [row for row in attempts if row["schema_version"] == 2]
+                self.assertEqual(2, len(started))
+                self.assertEqual([row["id"] for row in started[:1 if should_open else 2]],
+                                 [row["attempt_id"] for row in outcomes])
+                self.assertTrue(all((row["outcome"], row["code"]) == ("UNKNOWN", "cross_peer_silent_close")
+                                    for row in outcomes))
                 self.assertEqual(int(should_open), sum(row["kind"] == "remote_session_opened" for row in rows))
 
     def test_gate_approved_but_missing_client_leaf_emits_no_application_bytes(self):
@@ -373,10 +1012,10 @@ class CrossLanTests(TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             accepted = pool.submit(listener.accept, _deadline())
             with socket.create_connection((listener.address.host, listener.address.port), timeout=4) as raw:
-                key = direction_key(_ROOT, bytes.fromhex(_PAIR), "S-to-T")
+                key = direction_key(_ROOT, bytes.fromhex(_PAIR), "T-to-S")
                 raw.sendall(gate_prefix(key, 1))
                 with ctx.wrap_socket(raw) as unpaired:
-                    self.assertEqual(self.leaves["T"][2], unpaired.getpeercert(binary_form=True))
+                    self.assertEqual(self.leaves["S"][2], unpaired.getpeercert(binary_form=True))
                     try:
                         self.assertEqual(b"", unpaired.recv(4096))
                     except ssl.SSLError:

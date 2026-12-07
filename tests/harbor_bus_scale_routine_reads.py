@@ -34,6 +34,13 @@ CASES = frozenset({
     "chart-timings", "context-status", "context-turnover", "context-policy-show",
     "wake-status", "wake-daemon-status", "watch",
 })
+# ExpandedObservationTests independently runs these scenarios through the
+# complete owned entry, including replay's two CLI modes.
+EXPANDED_READ_CASES = frozenset({
+    "who", "checkout-liveness", "dispatch-show", "dispatch-brief",
+    "hold-inbound-show", "needs-admission", "needs-show",
+    "quiet-show", "quiet-status", "replay", "work-handoff-show",
+})
 
 
 def _default_cases():
@@ -267,7 +274,7 @@ class RoutineReadWorkloadTests(StableSourceFixture, unittest.TestCase):
 
     def test_closed_native_read_population_and_required_entry_interfaces(self):
         helper = self.helper()
-        self.assertEqual(CASES, helper.CASES)
+        self.assertEqual(CASES | EXPANDED_READ_CASES, helper.CASES)
         for name in ("prepare", "arguments", "witness", "normalize"):
             self.assertTrue(callable(getattr(helper, name, None)), name)
 

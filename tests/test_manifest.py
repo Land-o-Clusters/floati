@@ -44,7 +44,7 @@ _GOVERNED_PROTOCOL_ASSET_ROOTS = (
     "schemas/v3",
     "schemas/v4",
 )
-_FLOATI_GOVERNED_PROTOCOL_ASSET_COUNT = 210
+_FLOATI_GOVERNED_PROTOCOL_ASSET_COUNT = 216
 _FLOATI_GOVERNED_PROTOCOL_PATHS_SHA256 = (
     # Versioned schemas may evolve in place, but their reviewed membership is
     # fixed. Content bytes deliberately do not participate in this pin. The
@@ -72,7 +72,7 @@ _FLOATI_GOVERNED_PROTOCOL_PATHS_SHA256 = (
     # v1 native dispatch launcher record.
     # Upgrade preparation adds the v1 epoch carry verification.
     # NEEDS-YOU-OBSERVED-1 adds the v1 needs-observed item.
-    '618148956e5d9b5958e8ccf969188a318c59e4c9eb9baf2873340a1351c9d200'
+    'c151a8a225599b704af0ba63ba00a65a41c1dd61a9ff4113ff57f34da58139f4'
 )
 _FLOATI_GOVERNED_PROTOCOL_COMMON_KEY_COUNT = 1
 _FLOATI_GOVERNED_PROTOCOL_COMMON_KEYS_SHA256 = (
@@ -328,6 +328,37 @@ class ManifestTests(unittest.TestCase):
         )
         self.assertIn("tracked_set_mismatch", verify_manifest(self.root))
         self.assertIn("manifest_path_untracked:floati/t3.py", verify_manifest(self.root))
+
+    def test_pre_commit_guard_checks_staged_manifest_and_member_bytes(self) -> None:
+        self._git("init", "--quiet", "--initial-branch=lane/hm0")
+        member = self.root / "floati" / "core.py"
+        guard = REPOSITORY_ROOT / "scripts" / "pre-commit-manifest-guard"
+        for altered in ("staged member", "staged manifest", "unstaged member"):
+            with self.subTest(altered=altered):
+                member.write_bytes(b"CORE\n")
+                self.write_manifest()
+                if altered == "staged manifest":
+                    self.write_manifest(files=[
+                        dict(self.entry("floati/core.py"), sha256="0" * 64),
+                        self.entry("schemas/v0/record.json"),
+                        self.entry("scripts/floati"),
+                    ])
+                if altered == "staged member":
+                    member.write_bytes(b"DIFFERENT STAGED CORE\n")
+                self._git("add", "floati/core.py", "schemas/v0/record.json",
+                          "scripts/floati", "bundle-manifest.v0.json")
+                member.write_bytes(b"UNSTAGED CORE\n" if altered == "unstaged member" else b"CORE\n")
+                if altered == "staged manifest":
+                    self.write_manifest()
+                result = subprocess.run(
+                    [sys.executable, "-B", str(guard)],
+                    cwd=self.root, env={**os.environ, "PYTHONPATH": str(REPOSITORY_ROOT)},
+                    capture_output=True, text=True, check=False,
+                )
+                staged_match = altered == "unstaged member"
+                self.assertEqual(result.returncode, 0 if staged_match else 1, result.stderr)
+                if not staged_match:
+                    self.assertIn("digest_mismatch:floati/core.py", result.stderr)
 
     def _git(self, *args: str) -> None:
         env = os.environ.copy()

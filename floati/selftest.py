@@ -159,25 +159,17 @@ def _identity(event: dict) -> str:
     return test_id
 
 
-def _method_form(test_id: str) -> str:
-    head, dot, method = test_id.rpartition(".")
-    if not dot or not method:
-        return test_id
-    return f"{method} ({head})"
-
-
-def _log_label(event: dict) -> str | None:
-    """Unittest ``FAIL``/``ERROR`` description for one aggregate event."""
-
+def _log_labels(event: dict) -> tuple[str, ...]:
+    """Unittest descriptions for one event across supported Python runtimes."""
     test_id = event.get("test_id")
     if not isinstance(test_id, str) or not test_id:
-        return None
+        return ()
     subtest = event.get("subtest")
-    if isinstance(subtest, str) and subtest.startswith(test_id + " "):
-        return _method_form(test_id) + subtest[len(test_id):]
-    if " " in test_id:
-        return test_id
-    return _method_form(test_id)
+    suffix = subtest[len(test_id):] if isinstance(subtest, str) and subtest.startswith(test_id + " ") else ""
+    owner, dot, method = test_id.rpartition(".")
+    if " " in test_id or not dot or not method:
+        return (test_id + suffix,)
+    return (f"{method} ({test_id}){suffix}", f"{method} ({owner}){suffix}")
 
 
 def _traceback_tails(text: str) -> list[tuple[str, str]]:
@@ -249,12 +241,12 @@ def _parallel_nonsuccess_lines(output: Path) -> list[str]:
     rendered = []
     for event in chosen:
         identity = _identity(event)
-        label = _log_label(event)
         last = ""
-        if label is not None:
+        for label in _log_labels(event):
             queue = retained.get(label)
             if queue:
                 last = queue.pop(0)
+                break
         line = f"{event.get('kind')} {identity}"
         if last:
             line = f"{line} {last}"
@@ -332,10 +324,10 @@ def main(argv=None) -> int:
         argv = sys.argv[1:]
     workers, output = parse_invocation(argv, os.environ)
     if workers is None:
-        # Discovery imports test modules as top-level modules. Establish the
-        # suite's scratch HOME and host roots before any of those imports.
+        # Establish the suite's scratch HOME and host roots before importing
+        # any test modules, and use the same package-qualified IDs as CI.
         import_module("tests")
-        suite = unittest.defaultTestLoader.discover("tests", pattern="test_*.py")
+        suite = unittest.defaultTestLoader.discover("tests", pattern="test_*.py", top_level_dir=".")
         # Discovery is executable code. Refuse if an import reintroduced a
         # native coordinate, before starting any test from that population.
         if any(name in os.environ for name in _CLAUDE_MESSAGING_VARIABLES):

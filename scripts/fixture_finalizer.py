@@ -220,6 +220,13 @@ def owned_mkdtemp(*args, **kwargs):
         return path
 
 
+def owned_mkdir(path):
+    """Register an exact, fresh fixture directory with the same finalizer."""
+    with _allocation():
+        os.mkdir(path, mode=0o700)
+        _remember(path)
+
+
 def owned_mkstemp(*args, **kwargs):
     with _allocation():
         descriptor, path = _native_mkstemp(*args, **kwargs)

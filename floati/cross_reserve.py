@@ -79,6 +79,7 @@ DATA_KINDS = frozenset({
     "remote_inbound",
     "remote_peer_receipt",
     "remote_reconcile_frontier",
+    "remote_reconcile_progress",
     "remote_sender_replay",
     "remote_session_opened",
     "remote_session_refused",
@@ -284,7 +285,7 @@ def _apply(after: ControlState, record: Mapping[str, object], size: Optional[int
         after.open_ceremonies.discard(local)
         after.activation_holds.discard(local)
         after.active_pairs[str(record.get("pair_id"))] = _body(record)
-        if record.get("schema_version") == 1:
+        if record.get("schema_version") in (1, 2):
             after.pair_history[str(record["id"])] = _body(record)
     elif kind == "cross_pair_revoked":
         after.active_pairs.pop(str(record.get("pair_id")), None)
@@ -459,7 +460,7 @@ def _frame_width(body):
 
 
 def _control_charge(record, size):
-    if record.get("kind") == "cross_pair_active" and record.get("schema_version") == 1:
+    if record.get("kind") == "cross_pair_active" and record.get("schema_version") in (1, 2):
         return max(size + max(0, 6 - len(str(record.get("seq", 1)))), _frame_width(activation_review_item(record)))
     if (record.get("kind") == "cross_optin" and record.get("phase") in _ENABLE_PHASES
         and record.get("schema_version") in (1, 2)):
@@ -602,13 +603,20 @@ def retained(records: Iterable[Mapping[str, object]]) -> List[Dict[str, object]]
     rows = [_body(record) for record in records]
     state = project(rows)
     latest_address: Dict[str, int] = {}
+    latest_scan = {}
     for index, row in enumerate(rows):
+        if row["kind"] == "remote_reconcile_progress":
+            latest_scan[(row["enable_id"], row["enable_generation"], row["pair_id"], row["direction"])] = index
         if row.get("kind") == "cross_peer_address" and str(row.get("pair_id")) in state.active_pairs:
             latest_address[str(row["pair_id"])] = index
     kept: List[Dict[str, object]] = []
     for index, row in enumerate(rows):
         kind = row.get("kind")
-        if kind in DATA_KINDS or kind in {"cross_inventory_item", "cross_prune_checkpoint", "cross_sender_floor"}:
+        if kind == "remote_reconcile_progress":
+            scope = (row["enable_id"], row["enable_generation"], row["pair_id"], row["direction"])
+            if latest_scan[scope] == index and not row["last"] and row["pair_id"] in state.active_pairs:
+                kept.append(row)
+        elif kind in DATA_KINDS or kind in {"cross_inventory_item", "cross_prune_checkpoint", "cross_sender_floor"}:
             kept.append(row)
         elif kind == "cross_journal_tail_repaired" and isinstance(row.get("completion_delivery"), str):
             delivery = state.deliveries.get(str(row["completion_delivery"]))

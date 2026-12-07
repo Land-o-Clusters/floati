@@ -18,7 +18,7 @@ import stat
 import sys
 import threading
 
-from .errors import IntegrityFailure, ProtocolRefusal
+from .errors import DurabilityFailure, IntegrityFailure, ProtocolRefusal
 from .root import FloatiRoot
 
 TRIGGERS = frozenset({"send", "present", "drain", "retract", "ack", "stop_poll"})
@@ -307,7 +307,33 @@ def _recover(root, actor, authority_check=None):
         Registry(root).require_active(actor)
         if authority_check is not None:
             authority_check()
-        return reconcile_epoch_roll(root)
+        result = reconcile_epoch_roll(root)
+        _refresh_event_prefixes(root, result)
+        return result
+
+
+def _refresh_event_prefixes(root, result):
+    """Persist existing disposable banks for one installed automatic cut."""
+    receipt = result.get("receipt") if result is not None else None
+    if not receipt or "automatic" not in receipt or result.get("direction") == "rollback":
+        return
+    from . import cut_prefix, inbox_prefix, jsonl, send_prefix
+
+    # The roll has returned its durable result and the caller still owns EX.
+    # Use the native event lock for bank publication outside the transaction.
+    misses = send_prefix._CACHE_ERRORS + (DurabilityFailure, IntegrityFailure, ProtocolRefusal)
+    try:
+        relative = inbox_prefix.RELATIVE
+        path = root.resolve_relative(relative)
+        lock, coordinate = jsonl._lock_beside(path, relative)
+        with jsonl._locked_path(lock, exclusive=True, relative=coordinate):
+            for module in (inbox_prefix, cut_prefix):
+                try:
+                    module._open(root, create=False)
+                except misses:
+                    pass
+    except misses:
+        pass
 
 
 def _without_anchors(payloads):
@@ -412,6 +438,7 @@ def _maintenance(root, *, actor, trigger, authority_check=None, retain=False):
                 return {"changed": False, "action": "nonreclaimable"} if reasons else outcome
         result = roll_automatic_epoch(root, actor=selected, planner=planner)
         if isinstance(result, dict) and isinstance(result.get("receipt"), dict):
+            _refresh_event_prefixes(root, result)
             _invalidate(root)
             from .wake_hints import publish_root_hint
             publish_root_hint(root)

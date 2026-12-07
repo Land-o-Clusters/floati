@@ -42,6 +42,7 @@ HOOK_TIMEOUT = 30
 CONSENT_DEADLINE = 20
 DEADLINE = 20
 POLL = 1
+MISSING = object()
 
 
 class DeadPipeOutput(io.StringIO):
@@ -82,13 +83,13 @@ class CursorHookRearmDeathTests(unittest.TestCase):
         moment = self.epoch + timedelta(seconds=offset_seconds)
         return moment.isoformat().replace("+00:00", "Z")
 
-    def seed_chain_row(self, *, waited, seconds_ago):
+    def seed_chain_row(self, *, waited, seconds_ago, event="followup_rearm"):
         """The grok journal shape: a prior followup_rearm for this conversation."""
 
         self.journal.parent.mkdir(parents=True, exist_ok=True)
         row = {
             "ts": self.stamp(-seconds_ago),
-            "event": "followup_rearm",
+            "event": event,
             "node": self.node,
             "status": "completed",
             "loop_count": 0,
@@ -104,7 +105,7 @@ class CursorHookRearmDeathTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.journal.read_text().splitlines()]
 
-    def run_waiter(self, output, *, deadline=DEADLINE):
+    def run_waiter(self, output, *, deadline=DEADLINE, loop_count=1):
         def sleep(seconds):
             self.sleeps.append(seconds)
             self.elapsed += seconds
@@ -114,7 +115,8 @@ class CursorHookRearmDeathTests(unittest.TestCase):
                 runtime=self.f.runtime, deadline_seconds=deadline, poll_seconds=POLL,
                 hook_timeout_seconds=HOOK_TIMEOUT,
                 payload={"status": "completed", "conversation_id": self.f.session,
-                         "loop_count": 1, "cwd": str(self.f.workspace)},
+                         **({} if loop_count is MISSING else {"loop_count": loop_count}),
+                         "cwd": str(self.f.workspace)},
                 stdout=output, stderr=self.errors, clock=lambda: self.elapsed,
                 sleep=sleep, wait_readable=scripted_readiness(sleep, interval=POLL),
                 now_utc=lambda: self.stamp(self.elapsed),
@@ -161,6 +163,65 @@ class CursorHookRearmDeathTests(unittest.TestCase):
         self.assertEqual("failed", last.get("publication"))
         self.assertEqual("BrokenPipeError", last.get("exception_type"))
         self.assertEqual("cursor_followup_publication_failed", last.get("reason_code"))
+
+    # CURSOR-CHAIN-RESET-1: the chain budget is one harness chain (a user stop
+    # plus its re-arm continuations), never the conversation's whole life.
+
+    def test_old_conversation_is_not_deaf_to_pending_mail(self):
+        """Age, idle time and earlier turns never spend a new chain's budget."""
+
+        cases = (
+            ("a user-initiated stop after an old re-arm", "followup_rearm", 0),
+            ("a stop after an old mail delivery", "followup_mail", 1),
+            ("a stop after an old empty budget exit", "exit_empty_chain_budget", 1),
+            ("a stop with no loop_count at all", "followup_rearm", MISSING),
+        )
+        for label, event, loop_count in cases:
+            with self.subTest(label):
+                self.setUp_clean()
+                self.seed_chain_row(waited=3600.0, seconds_ago=3600, event=event)
+                self.f.send("old-conversation-mail-%s-%s" % (event, loop_count is MISSING))
+                output = io.StringIO()
+                self.run_waiter(output, loop_count=loop_count)
+                row = self.journal_rows()[-1]
+                self.assertEqual("followup_mail_at_start", row["event"], row)
+                self.assertIn("followup_message", json.loads(output.getvalue()))
+
+    def test_old_conversation_still_waits_its_full_chain_budget(self):
+        """Without mail the wait is the whole deadline, not a chain already spent."""
+
+        cases = (
+            [("followup_rearm", 3600, loop) for loop in (0, MISSING, True, "1", -1)]
+            + [("followup_mail", 2, 1), ("exit_empty_chain_budget", 2, 1)])
+        for event, seconds_ago, loop_count in cases:
+            with self.subTest(event=event, loop_count=loop_count):
+                self.setUp_clean()
+                self.seed_chain_row(waited=22.0, seconds_ago=seconds_ago, event=event)
+                output = io.StringIO()
+                self.run_waiter(output, loop_count=loop_count)
+                row = self.journal_rows()[-1]
+                self.assertEqual("followup_rearm", row["event"], row)
+                self.assertGreaterEqual(row["waited_seconds"], DEADLINE - 1)
+
+    def test_exhausted_chain_budget_still_presents_pending_mail(self):
+        """Presenting waits for nothing: an empty budget must not hide mail."""
+
+        self.seed_chain_row(waited=22.0, seconds_ago=2)
+        self.f.send("exhausted-budget-mail")
+        output = io.StringIO()
+        self.run_waiter(output)
+        self.assertEqual([], self.sleeps)
+        row = self.journal_rows()[-1]
+        self.assertEqual("followup_mail_at_start", row["event"], row)
+        self.assertIn("followup_message", json.loads(output.getvalue()))
+
+    def setUp_clean(self):
+        """Forget the journal and the clock between subtests."""
+
+        if self.journal.exists():
+            self.journal.unlink()
+        self.elapsed = 0.0
+        self.sleeps = []
 
 
 if __name__ == "__main__":

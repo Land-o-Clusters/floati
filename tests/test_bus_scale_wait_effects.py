@@ -361,6 +361,41 @@ class BusScaleWaitDurableDeltaTests(unittest.TestCase):
                         self.assertIn("consent", row["reason"].lower())
                 self.assertEqual(original, normalized)
         self.assertEqual(saved, (self.delta, self.artifact))
+        self.assert_native_codex_executable_testimony()
+
+    def assert_native_codex_executable_testimony(self):
+        from floati import wake_daemon_adapters as adapters
+        from floati.wake_daemon_contract import AdapterBindingStore, DaemonCoordinate
+        from tests.bus_scale_wait_effects import ADAPTER, _adapter
+
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary:
+            directory = Path(temporary)
+            workspace = directory / "workspace"
+            workspace.mkdir(mode=0o700)
+            root = FloatiRoot.open_direct_home(directory / "scale-fleet", create=True)
+            Registry(root).register("scale-worker", "codex")
+            target, alias = directory / "codex-versioned", directory / "codex"
+            target.write_bytes(b"fixture executable")
+            target.chmod(0o700)
+            alias.symlink_to(target)
+            coordinate_ = DaemonCoordinate(root, "scale-worker", "codex")
+            begin = datetime.now(timezone.utc)
+            with patch.object(adapters, "CODEX_EXECUTABLE", alias):
+                row = AdapterBindingStore(root).write(coordinate_, session_id=SESSION,
+                    workspace=workspace, executable=alias, adapter_version=adapters._ADAPTER_VERSIONS["codex"],
+                    adapter_digest=adapters.adapter_contract_digest("codex"),
+                    binding_epoch=int(begin.timestamp() * 1e9))
+                end = datetime.now(timezone.utc)
+                self.assertEqual(str(target), row["executable"])
+                _adapter({"delta": {ADAPTER: {"value": copy.deepcopy(row)}}, "normalizations": []},
+                         root, workspace, begin, end, "codex")
+                foreign = directory / "other-codex"
+                shutil.copy2(target, foreign)
+                alias.unlink()
+                alias.symlink_to(foreign)
+                with self.assertRaisesRegex(ValueError, "Codex adapter executable"):
+                    _adapter({"delta": {ADAPTER: {"value": copy.deepcopy(row)}}, "normalizations": []},
+                             root, workspace, begin, end, "codex")
 
     def test_holder_must_bind_own_pid_and_exact_native_session_before_normalization(self):
         for field, value in (("pid", os.getpid() + 1), ("session_id", "foreign-decoder-session")):

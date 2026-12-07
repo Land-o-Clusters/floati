@@ -1,0 +1,48 @@
+# Authored in Harbor and exported to the public repository.
+name: selftest-modern
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-selftest:
+    name: full-selftest (Python ${{ matrix.python }})
+    if: github.repository == 'Land-o-Clusters/floati'
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12.13", "3.13.18"]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Fetch origin/main for the landing classifier
+        shell: bash
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install modern Python test dependencies
+        if: matrix.python != '3.9'
+        run: python3 -m pip install --disable-pip-version-check --quiet pillow==13.0.0 jsonschema
+      - name: Install minisign
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq minisign
+          else
+            brew install minisign
+          fi
+          minisign -v
+      - name: Run full artifact selftest
+        run: python3 -m floati.selftest

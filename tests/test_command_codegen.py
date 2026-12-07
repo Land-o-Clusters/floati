@@ -19,6 +19,14 @@ class CommandCodegenTests(unittest.TestCase):
         generator = self.generator()
         self.assertEqual([], generator.check(Path(__file__).resolve().parents[1]))
 
+    def test_published_examples_use_placeholders_for_timestamps(self):
+        from floati.generated_help import PAGES
+
+        for topic, page in PAGES.items():
+            with self.subTest(topic=topic):
+                examples = page.split("\nEXAMPLES\n", 1)[1]
+                self.assertNotRegex(examples, r"\b\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}")
+
     def test_registry_option_change_reaches_help_and_describe(self):
         generator = self.generator()
         parser = _parser()
@@ -121,8 +129,8 @@ class SyntheticGrammarTests(unittest.TestCase):
         self.assertNotIn('[--tenant', synopsis)
         self.assertNotIn('[--scope', synopsis)
         self.assertNotIn('[--mode', synopsis)
-        self.assertIn('-m {brief,full}', pages['fixture inspect'])
-        self.assertIn('-t TAG', pages['fixture inspect'])
+        self.assertIn('--mode {brief,full}, -m {brief,full}', pages['fixture inspect'])
+        self.assertIn('--tag TAG, -t TAG', pages['fixture inspect'])
         self.assertIn('repeatable', pages['fixture inspect'])
         parsed = parser.parse_args(['--tenant', 'declared', 'fixture', '--scope', 'local',
                                    'inspect', '--left', '-m', 'brief', '--pair', 'a', 'b',

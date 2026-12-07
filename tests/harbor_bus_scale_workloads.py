@@ -97,9 +97,37 @@ _COMMANDS = {
     "intake-scan": "intake scan",
     "intake-show": "intake show",
     "intake-preview": "intake preview",
-    "wake-daemon-serve": "seam:floati.wake_daemon.WakeDaemon.serve:one_iteration"
+    "wake-daemon-serve": "seam:floati.wake_daemon.WakeDaemon.serve:one_iteration",
+    "who": "who",
+    "needs-show": "needs show",
+    "needs-file": "needs file",
+    "needs-close": "needs close",
+    "needs-admission": "needs admission",
+    "quiet-show": "quiet show",
+    "quiet-status": "quiet status",
+    "checkout-liveness": "checkout-liveness",
+    "dispatch-show": "dispatch show",
+    "work-handoff-show": "work handoff show",
+    "ask": "ask",
+    "dispatch-brief": "dispatch brief",
+    "hold-inbound-show": "hold inbound show",
+    "replay": "replay",
 }
 _NATIVE = {
+    "who": [0,"ok","roster_returned"],
+    "needs-show": [0,"ok","attention_items_returned"],
+    "needs-file": [0,"ok","attention_item_appended"],
+    "needs-close": [0,"ok","attention_close_appended"],
+    "needs-admission": [0,"ok","attention_admission_returned"],
+    "quiet-show": [0,"ok","quiet_exposures_returned"],
+    "quiet-status": [0,"ok","quiet_command_hold_returned"],
+    "checkout-liveness": [0,"ok","checkout_liveness_returned"],
+    "dispatch-show": [0,"ok","dispatch_history_returned"],
+    "work-handoff-show": [0,"ok","work_handoff_returned"],
+    "ask": [0,"ok","ask_exchange_returned"],
+    "dispatch-brief": [0, "ok", "dispatch_brief_returned"],
+    "hold-inbound-show": [0, "ok", "inbound_hold_returned"],
+    "replay": [0, "ok", "replay_histories_returned"],
     "describe": [
         0,
         "ok",
@@ -561,7 +589,7 @@ class BusScaleWorkloadTests(unittest.TestCase):
             for row in describe_parser(self.parser)["commands"]
             if row["executable"]
         }
-        self.assertEqual(186, len(expected))
+        self.assertEqual(190, len(expected))
         self.assertEqual(expected, self.scope["inventory"])
         self.assertIn("wake daemon serve", self.scope["inventory"])
         self.assertFalse(self.scope["inventory"]["wake daemon serve"]["public"])
@@ -583,10 +611,9 @@ class BusScaleWorkloadTests(unittest.TestCase):
         excluded = self.scope["excluded"]
         self.assertFalse(measured & set(excluded))
         self.assertEqual(set(self.scope["inventory"]), measured | set(excluded))
-        self.assertEqual(118, len(excluded))
+        self.assertEqual(108, len(excluded))
+        self.assertTrue({"cross endpoint", "cross pair relay"} <= set(excluded))
         self.assertIn("setup", excluded)
-        self.assertIn("replay", excluded)
-        self.assertIn("who", excluded)
         for path, reason in excluded.items():
             with self.subTest(path=path):
                 self.assertIsInstance(reason, str)

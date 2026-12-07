@@ -1,12 +1,15 @@
 """Version-one records for the local T3 dispatch ledger."""
 from datetime import datetime
+import hashlib
 import re
 
-from .t3_dispatch_hook import BRIEF, HOLD_REASONS, NODE, coordinate
+from .t3_dispatch_hook import BRIEF, HOLD_REASONS, NODE, coordinate, dispatch_key
 
 DISPATCH_KIND = "t3_dispatch_receipt"
 GRANT_KIND = "t3_dispatch_grant"
 CHILD_LINK_KIND = "t3_dispatch_child_link"
+EXTENDED_CHILD_LINK_KIND = "t3_dispatch_extended_child_link"
+WORK_LINK_KIND = "t3_dispatch_work_link"
 COMMON = {"schema_version", "kind", "tenant_id", "id", "timestamp"}
 DISPATCH_FIELDS = COMMON | {"provider_instance",
     "parent_thread_id", "requested_model", "role", "isolation", "task_digest",
@@ -16,6 +19,11 @@ OPTIONAL_DISPATCH_FACTS = {"dispatch_class", "hold_node"}
 OPTIONAL_DISPATCH_FIELDS = OPTIONAL_DISPATCH_FACTS | {"hold"}
 GRANT_FIELDS = COMMON | {"provider_instance", "model", "count", "expires_at", "human_act", "idempotency_key"}
 CHILD_LINK_FIELDS = COMMON | {"dispatch_key", "parent_thread_id", "status", "task_id", "child_thread_id"}
+EXTENDED_CHILD_LINK_FIELDS = CHILD_LINK_FIELDS | {"parent_sha256", "call_id"}
+EXTENDED_CHILD_LINK_SPEC = ("t3-child-link-", frozenset(EXTENDED_CHILD_LINK_FIELDS))
+WORK_LINK_FIELDS = COMMON | {"dispatch_key", "child_link_id", "child_thread_id", "work_item_id",
+                             "claim_receipt_id", "completion_receipt_id", "gate"}
+WORK_LINK_SPEC = ("t3-work-link-", frozenset(WORK_LINK_FIELDS))
 T3_DISPATCH_SPECS = {
     DISPATCH_KIND: ("t3-dispatch-", frozenset(DISPATCH_FIELDS)),
     GRANT_KIND: ("t3-grant-", frozenset(GRANT_FIELDS)),
@@ -25,6 +33,11 @@ T3_DISPATCH_KINDS = frozenset(T3_DISPATCH_SPECS)
 UUID7 = r"[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}"
 SHA256 = r"[0-9a-f]{64}"
 T3_RESULT_ID = r"[A-Za-z0-9][A-Za-z0-9._:/%-]{0,511}"
+MAX_PARENT_BYTES = 1024
+PARENT_GAPS = ("parent-id-too-long", "parent-id-not-utf8")
+GIT_COMMIT = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+WORK_REPOSITORY = r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?"
+GATE_VERDICTS = ("pass", "fail")
 DECISIONS = {
     "allowed": {"t3_ungated", "t3_grant_consumed"},
     "denied": {"t3_grant_required", "t3_check_unavailable"} | HOLD_REASONS,
@@ -43,6 +56,74 @@ def _utc(value):
     if moment.tzinfo is None:
         raise ValueError("expected UTC timestamp")
     return moment
+
+
+def validate_extended_child_link(record, tenant, refuse):
+    def require(condition):
+        if not condition:
+            refuse(
+                "t3_extended_child_link_record_invalid",
+                "The extended T3 child observation has invalid fields.",
+                "Use the installed T3 PostToolUse hook to record the parent and call from the original event.",
+            )
+
+    require(record.keys() == EXTENDED_CHILD_LINK_FIELDS and type(record["schema_version"]) is int
+            and record["schema_version"] == 1 and record["tenant_id"] == tenant
+            and _match(record["id"], EXTENDED_CHILD_LINK_SPEC[0] + UUID7)
+            and _match(record["dispatch_key"], SHA256) and _match(record["parent_sha256"], SHA256)
+            and coordinate(record["call_id"]))
+    try:
+        _utc(record["timestamp"])
+    except (ValueError, OverflowError):
+        require(False)
+    parent, status = record["parent_thread_id"], record["status"]
+    if status in PARENT_GAPS:
+        require(parent is None)
+    else:
+        require(status in ("linked", "unparseable-response", "call-failed"))
+        require(isinstance(parent, str) and coordinate(parent) is None)
+        try:
+            raw = parent.encode("utf-8")
+        except UnicodeError:
+            require(False)
+        require(len(raw) <= MAX_PARENT_BYTES and hashlib.sha256(raw).hexdigest() == record["parent_sha256"]
+                and dispatch_key(parent, record["call_id"]) == record["dispatch_key"])
+    for field in ("task_id", "child_thread_id"):
+        require(_match(record[field], T3_RESULT_ID) if status == "linked" else record[field] is None)
+    return dict(record)
+
+
+def validate_work_link(record, tenant, refuse):
+    def require(condition):
+        if not condition:
+            refuse(
+                "t3_work_link_record_invalid",
+                "The T3 work link has invalid fields.",
+                "Use python3 -m floati.t3_gate work-bind or work-gate with the exact recorded coordinates.",
+            )
+
+    require(record.keys() == WORK_LINK_FIELDS and type(record["schema_version"]) is int
+            and record["schema_version"] == 1 and record["tenant_id"] == tenant
+            and _match(record["id"], "t3-work-link-" + UUID7)
+            and _match(record["dispatch_key"], SHA256)
+            and _match(record["child_link_id"], "t3-child-link-" + UUID7)
+            and _match(record["child_thread_id"], T3_RESULT_ID)
+            and _match(record["work_item_id"], "work-" + UUID7))
+    try:
+        _utc(record["timestamp"])
+    except (ValueError, OverflowError):
+        require(False)
+    gate = record["gate"]
+    claim, completion = record["claim_receipt_id"], record["completion_receipt_id"]
+    if gate is None:
+        require(claim is None and completion is None)
+    else:
+        require(_match(claim, "transition-" + UUID7) and _match(completion, "transition-" + UUID7)
+                and claim != completion and isinstance(gate, dict)
+                and gate.keys() == {"verdict", "repository", "commit"}
+                and gate["verdict"] in GATE_VERDICTS and _match(gate["repository"], WORK_REPOSITORY)
+                and _match(gate["commit"], GIT_COMMIT))
+    return dict(record)
 
 
 def validate_t3_dispatch(record, tenant, refuse):

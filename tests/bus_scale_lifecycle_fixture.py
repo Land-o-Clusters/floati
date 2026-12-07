@@ -164,10 +164,10 @@ def execute(test, helper, case, home, workspace, context, *, entry=None, observa
     delivery_input=None
     inbox_input=None
     inbox_append_input=None
+    wake_prefix_input=None
     if case=="node-prep-clear":
         from floati.send_prefix import warm
         from floati.inbox_prefix import warm as warm_inbox
-        from tests.fixtures.bus_scale_census.bus_scale_prefix_effects import capture_prefix_input
         warm(FloatiRoot.open_direct_home(home))
         test.assertIsNotNone(warm_inbox(FloatiRoot.open_direct_home(home)))
     if case=="wake-wait":
@@ -184,10 +184,15 @@ def execute(test, helper, case, home, workspace, context, *, entry=None, observa
     if case in {"seat-board","wake-wait"}:
         from tests.fixtures.bus_scale_census.bus_scale_inbox_prefix_effects import capture_inbox_prefix_input
         inbox_input=capture_inbox_prefix_input(home,before)
+    if case in {"node-prep-clear","wake-record"}:
+        from tests.fixtures.bus_scale_census.bus_scale_prefix_effects import capture_prefix_input
+        prefix_testimony=capture_prefix_input(home,before)
     if case=="node-prep-clear":
-        prefix_input=capture_prefix_input(home,before)
+        prefix_input=prefix_testimony
         from tests.fixtures.bus_scale_census.bus_scale_inbox_prefix_effects import capture_inbox_prefix_append_input
         inbox_append_input=capture_inbox_prefix_append_input(home,before)
+    if case=="wake-record":
+        wake_prefix_input=prefix_testimony
     if case=="wake-wait":
         delivery_input=capture_delivery_prefix_input(home,before,node=helper.ACTOR)
     output=io.StringIO()
@@ -222,6 +227,7 @@ def execute(test, helper, case, home, workspace, context, *, entry=None, observa
                 workspace=workspace,child_cpu_seconds=cpu,before_raw_files=before,
                 registry_prefix_input=registry_input,inbox_prefix_input=inbox_input)
     if prefix_input is not None: bounds["prefix_input"]=prefix_input
+    if wake_prefix_input is not None: bounds["wake_prefix_input"]=wake_prefix_input
     if inbox_append_input is not None: bounds["inbox_append_input"]=inbox_append_input
     if delivery_input is not None: bounds["delivery_prefix_input"]=delivery_input
     if cut_input is not None: bounds["cut_input"]=cut_input

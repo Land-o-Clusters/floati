@@ -209,7 +209,8 @@ class ReadinessJournalTests(unittest.TestCase):
                 yield
 
         with mock.patch("floati.wake_hold.wake_coordination_guard", delayed_guard),\
-             mock.patch("floati.events.utc_now", side_effect=lambda: stamp(clock[0])):
+             mock.patch("floati.events.utc_now", side_effect=lambda *, timespec="milliseconds":
+                        clock[0].isoformat(timespec=timespec).replace("+00:00", "Z")):
             sent = EventLog(fixture.root).send("sender", fixture.node, "floati", SHA,
                 "docs/evidence/readiness-control.md", NOTE,
                 idempotency_key="board-expired-during-guard-wait")
@@ -235,7 +236,8 @@ class ReadinessJournalTests(unittest.TestCase):
                 yield
 
         with mock.patch("floati.wake_hold.wake_coordination_guard", delayed_guard),\
-             mock.patch("floati.events.utc_now", side_effect=lambda: stamp(clock[0])):
+             mock.patch("floati.events.utc_now", side_effect=lambda *, timespec="milliseconds":
+                        clock[0].isoformat(timespec=timespec).replace("+00:00", "Z")):
             with self.assertRaises(ProtocolRefusal) as caught:
                 self.send(now=None)
         self.assertEqual("node_lease_expired", caught.exception.code)

@@ -187,6 +187,22 @@ class BorrowedReadinessTests(AdhocFixture, unittest.TestCase):
         from floati.planes import AuthorityGrantStore
         AuthorityGrantStore(self.root).grant_exact("borrowed-work", "node-a", 1, self.now)
 
+    def test_launch_grant_requires_a_whole_second_before_lease_expiry(self):
+        from datetime import datetime, timedelta
+        from floati.adhoc_launch import grant_adhoc_launch
+
+        profile = self.profiles().create("node-a", "codex", self.node_opened["record"]["id"],
+            "fixture", "coordinator", idempotency_key="node-a-profile", now=self.now)
+        expires = datetime.fromisoformat(profile["lease_expires_at"].replace("Z", "+00:00"))
+        before = self.tree_bytes()
+        self.refuses("effect_approval_expired", lambda: grant_adhoc_launch(
+            self.root, profile, authority_subject="borrowed-work", authority_epoch=1,
+            now=expires - timedelta(microseconds=999900)))
+        self.assertEqual(before, self.tree_bytes())
+        result = grant_adhoc_launch(self.root, profile, authority_subject="borrowed-work",
+                                    authority_epoch=1, now=expires - timedelta(seconds=1))
+        self.assertEqual(profile["lease_expires_at"], result["launch_grant"]["expires_at"])
+
     def prepared(self, *, human_launch=True):
         from floati.adhoc_journal import AdhocJournal
         from floati.worker_bootstrap_protocol import BuiltInAdapterSpec, NATIVE_THREAD_BOUNDS

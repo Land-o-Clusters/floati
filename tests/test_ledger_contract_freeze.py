@@ -9,6 +9,7 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +20,94 @@ from tests.temp_roots import REAL_TEMP_ROOT
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class InstalledLedgerCutTests(unittest.TestCase):
+    def test_installed_reader_verifies_a_record_under_every_shipped_cut(self):
+        from floati.deploy import render_install_metadata
+        from floati.manifest import verify_manifest
+        from floati.root import FloatiRoot
+        from tests.hm3i_gauntlet_fixtures import build_foc_orphan_trace
+
+        self.assertEqual([], verify_manifest(ROOT))
+        versions = sorted(path.name for path in (ROOT / "bundle").glob("c7.*") if path.is_dir())
+        self.assertTrue(versions)
+        entries = json.loads((ROOT / "bundle-manifest.v0.json").read_bytes())["files"]
+        entrypoint = next(row["sha256"] for row in entries if row["path"] == "scripts/floati")
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary:
+            base = Path(temporary).resolve()
+            install = base / "install"
+            for entry in entries:
+                relative = entry["path"]
+                target = install / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / relative, target)
+            manifest = install / ".floati-install" / "manifest.v0.json"
+            manifest.parent.mkdir()
+            manifest.write_bytes(render_install_metadata(
+                destination=install, source_ref="HEAD", source_sha="a" * 40,
+                entries=entries, entrypoint_sha256=entrypoint, previous_ownership=None,
+            ))
+            root = FloatiRoot.open_direct_home(base / "fleet", create=True)
+            trace = build_foc_orphan_trace(root)
+            record = trace.records_by_kind["run_created"][0]
+
+            # Only the installed tree is on the child import path. The test
+            # schema validator is loaded by filename and sees only pinned bytes
+            # returned from that tree, just like the snapshot recovery readers.
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", """
+import json
+import runpy
+import sys
+from pathlib import Path
+
+install, base, validator = map(Path, sys.argv[1:])
+sys.path.insert(0, str(install))
+from floati.c7_bundle import build_c7_1_bundle, read_c7_1_bundle
+from floati.c7_2_bundle import build_c7_2_bundle, read_c7_2_bundle
+from floati.errors import ProtocolRefusal
+from floati.root import FloatiRoot
+from bundle.ledger_contract_reader import ContractRefusal, load_contract, read_cut_schema
+
+versions, record = json.load(sys.stdin)
+root = FloatiRoot.open_direct_home(base / "fleet")
+validate = runpy.run_path(str(validator))["validate_json_schema"]
+snapshot_readers = {
+    "c7.1": (build_c7_1_bundle, read_c7_1_bundle),
+    "c7.2": (build_c7_2_bundle, read_c7_2_bundle),
+}
+outcomes = {}
+for version in versions:
+    try:
+        if version in snapshot_readers:
+            write, read = snapshot_readers[version]
+            snapshot = base / version
+            write(root, snapshot, repository="owner/repo")
+            frames = read(snapshot)["projection"]["source_frames"]
+            if record["id"] not in {frame["record_id"] for frame in frames}:
+                raise AssertionError("run record missing from verified snapshot")
+        else:
+            cut = load_contract(install, version)
+            name = "schemas/v0/run-created-record.schema.json"
+            schema = base / "run-created-record.schema.json"
+            schema.write_bytes(read_cut_schema(install, cut, name))
+            validate(record, schema)
+    except (ContractRefusal, ProtocolRefusal, AssertionError) as exc:
+        outcomes[version] = f"{getattr(exc, 'code', type(exc).__name__)}: {exc}"
+    else:
+        outcomes[version] = "verified"
+print(json.dumps(outcomes))
+""", str(install), str(base), str(ROOT / "tests/schema_validation.py")],
+                cwd=install, input=json.dumps([versions, record]), text=True,
+                capture_output=True,
+            )
+        self.assertEqual(0, result.returncode, result.stderr)
+        outcomes = json.loads(result.stdout)
+        self.assertEqual(set(versions), set(outcomes))
+        for version in versions:
+            with self.subTest(version=version):
+                self.assertEqual("verified", outcomes[version])
 
 
 class LedgerContractFreezeTests(unittest.TestCase):

@@ -97,6 +97,7 @@ _COUNT_IN_SUBJECT = (
 )
 
 _PATH_NEEDLES = {
+    "floati/cross_ssh.py:__init__:ssh": ("openssh",),
     "floati/adapters/herdr.py": ("herdr",),
     "floati/adapters/t3.py": ("t3",),
     "floati/update_transport.py:http.client": ("update",),
@@ -105,6 +106,7 @@ _PATH_NEEDLES = {
 
 # Derived presence needles: bare two-char/generic substrings are not a test (F3).
 _PRESENCE_NEEDLES = {
+    "floati/cross_ssh.py:__init__:ssh": ("openssh",),
     "floati/adapters/herdr.py": ("herdr",),
     "floati/adapters/t3.py": ("t3",),
     "floati/update_transport.py:http.client": (
@@ -120,6 +122,7 @@ _PRESENCE_NEEDLES = {
 }
 
 _CLASS_MARKERS = {
+    "attended_opt_in": ("attended opt-in",),
     "target_bound_arm": ("target-bound",),
     "channel_bound_consent": ("channel-bound",),
     "typed_no_receipt": (
@@ -258,7 +261,7 @@ def truth_pin_findings(
                         f"{label}: consent class for {path_id} is {observed}, "
                         f"census has {cls}"
                     )
-            elif page_names_bound_classes(text) and observed != cls:
+            elif (cls == "attended_opt_in" or page_names_bound_classes(text)) and observed != cls:
                 findings.append(
                     f"{label}: consent class for {path_id} is {observed}, "
                     f"census has {cls}"
@@ -285,8 +288,8 @@ def _move_outbound_claim_to_end(readme: str, truth: str) -> tuple[str, str]:
     moved_readme = "".join(body + ["\n"] + claim_block)
     moved_truth = (
         truth.replace(
-            "There are exactly four\ncounted outbound paths:",
-            "The outbound census names four paths:",
+            "There are exactly five\ncounted outbound paths:",
+            "The outbound census names five paths:",
             1,
         )
     )
@@ -301,14 +304,15 @@ class TruthPinTests(unittest.TestCase):
         )
         self.assertEqual([], findings)
         paths = counted_outbound_paths(measure_network_surface(Path("floati")))
-        self.assertEqual(4, len(paths), paths)
+        self.assertEqual(5, len(paths), paths)
         classes = {cls for _path, cls in paths}
         self.assertEqual(
-            {"target_bound_arm", "channel_bound_consent", "typed_no_receipt"},
+            {"target_bound_arm", "channel_bound_consent", "typed_no_receipt", "attended_opt_in"},
             classes,
         )
 
     def test_a_fifth_outbound_path_reds_and_names_the_new_path(self) -> None:
+        """The planted path is now the sixth, after the ruled SSH addition."""
         temporary = tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT)
         self.addCleanup(temporary.cleanup)
         source = Path(temporary.name) / "floati"
@@ -320,7 +324,7 @@ class TruthPinTests(unittest.TestCase):
             TRUTH.read_text(encoding="utf-8"),
             surface=measure_network_surface(source),
         )
-        named = [row for row in findings if "census has 5" in row and "http.client" in row]
+        named = [row for row in findings if "census has 6" in row and "http.client" in row]
         self.assertTrue(named, findings)
         self.assertTrue(
             any("floati/_truth_pin_planted_egress.py:http.client" in row for row in findings),
@@ -328,13 +332,13 @@ class TruthPinTests(unittest.TestCase):
         )
 
     def test_a_moved_page_number_reds_with_the_census_still(self) -> None:
-        readme = README.read_text(encoding="utf-8").replace("exactly four", "exactly five", 1)
+        readme = README.read_text(encoding="utf-8").replace("exactly five", "exactly six", 1)
         findings = truth_pin_findings(
             readme,
             TRUTH.read_text(encoding="utf-8"),
         )
         self.assertTrue(
-            any(row.startswith("README.md: claimed 5 outbound paths, census has 4") for row in findings),
+            any(row.startswith("README.md: claimed 6 outbound paths, census has 5") for row in findings),
             findings,
         )
 
@@ -360,34 +364,34 @@ class TruthPinTests(unittest.TestCase):
         truth = TRUTH.read_text(encoding="utf-8")
         variants = (
             (
-                readme.replace("exactly four:", "four, and that is the complete census:", 1),
+                readme.replace("exactly five.", "five, and that is the complete census:", 1),
                 truth.replace(
-                    "exactly four\ncounted outbound paths:",
-                    "four, and that is the complete census of outbound paths:",
+                    "exactly five\ncounted outbound paths:",
+                    "five, and that is the complete census of outbound paths:",
                     1,
                 ),
             ),
             (
-                readme.replace("exactly four:", "all four:", 1),
+                readme.replace("exactly five.", "all five:", 1),
                 truth.replace(
-                    "exactly four\ncounted outbound paths:",
-                    "all four counted outbound paths:",
+                    "exactly five\ncounted outbound paths:",
+                    "all five counted outbound paths:",
                     1,
                 ),
             ),
             (
-                readme.replace("exactly four:", "just four:", 1),
+                readme.replace("exactly five.", "just five:", 1),
                 truth.replace(
-                    "exactly four\ncounted outbound paths:",
-                    "just four counted outbound paths:",
+                    "exactly five\ncounted outbound paths:",
+                    "just five counted outbound paths:",
                     1,
                 ),
             ),
             (
-                readme.replace("exactly four:", "four outbound paths in total:", 1),
+                readme.replace("exactly five.", "five outbound paths in total:", 1),
                 truth.replace(
-                    "There are exactly four",
-                    "There are four outbound paths in total",
+                    "There are exactly five",
+                    "There are five outbound paths in total",
                     1,
                 ),
             ),
@@ -446,7 +450,7 @@ class TruthPinTests(unittest.TestCase):
             copy = Path(temporary) / "README.md"
             copy.write_bytes(before_readme)
             copy.write_text(
-                copy.read_text(encoding="utf-8").replace("exactly four", "exactly nine", 1),
+                copy.read_text(encoding="utf-8").replace("exactly five", "exactly nine", 1),
                 encoding="utf-8",
             )
             self.assertNotEqual(before_readme, copy.read_bytes())

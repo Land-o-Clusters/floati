@@ -491,9 +491,15 @@ class LifecyclePromptTests(unittest.TestCase):
         # NEEDS-YOU-OBSERVED-1 reserves needs-observe; observe was already reserved.
         # NET-MCP-ASK-1 reserves the top-level who verb.
         # Fleet topology reserves role-clear and the net route command family.
-        # NET-CROSS-OPTIN-1 reserves cross, cross-disable, cross-enable,
-        # disable and enable.
-        self.assertEqual(len(reserved), 310, sorted(reserved))
+        # Preserve the pre-transport census and name both cars' additions.
+        optin_names = {"cross", "cross-disable", "cross-enable", "disable", "enable"}
+        ssh_names = {"endpoint", "pair", "cross-endpoint", "cross-pair", "cross-pair-relay"}
+        pairing_names = {"cross-pair-show", "cross-pair-join", "join"}
+        self.assertTrue(optin_names | ssh_names | pairing_names <= reserved)
+        reserved = reserved - pairing_names
+        self.assertEqual(len(reserved - ssh_names), 310, sorted(reserved - ssh_names))
+        self.assertEqual(len(reserved - optin_names - ssh_names), 305,
+                         sorted(reserved - optin_names - ssh_names))
         self.assertTrue({"node-role-clear", "net-route-add", "net-route-remove",
                          "net-route-list"} <= reserved)
         self.assertIn("checkout-liveness", reserved)
