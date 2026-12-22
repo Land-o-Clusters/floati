@@ -1592,13 +1592,15 @@ class CrossCapacityTests(unittest.TestCase):
         held = dict(_accepted_delivery(), id=f"remote-inbound-{ENABLE_ONE}-{wire}",
                     envelope_id=wire, local_message_id=f"rmsg-{local}",
                     receipt_body={"result": {"accepted": {"record_id": f"rmsg-{local}"}}},
-                    hold_id=f"inbound-hold-{local}", hold_digest="c" * 64, **scope)
+                    hold_digest="c" * 64, **scope)
+        # The receiver writes no hold_id on an inbound row (cross_session); the hold id is the decision's.
+        hold_id = f"inbound-hold-{local}"
         decision = {"id": f"inbound-hold-{local[:-1]}0", "phase": "rejected", "node_id": held["recipient"],
-                    "message_id": held["local_message_id"], "hold_id": held["hold_id"],
+                    "message_id": held["local_message_id"], "hold_id": hold_id,
                     "envelope_digest": held["hold_digest"]}
         rejection = _record("remote_hold_rejected", completion_id(delivery_key(held["id"]), "remote_hold_rejected"),
                             schema_version=2, inbound_id=held["id"], local_message_id=held["local_message_id"],
-                            recipient=held["recipient"], hold_id=held["hold_id"], hold_digest=held["hold_digest"],
+                            recipient=held["recipient"], hold_id=hold_id, hold_digest=held["hold_digest"],
                             decision_id=decision["id"], decision_sha256=hashlib.sha256(encode_frame(decision)).hexdigest(),
                             **scope)
         journal = CrossJournal(self.directory)
@@ -1613,6 +1615,9 @@ class CrossCapacityTests(unittest.TestCase):
         with self.assertRaises(ProtocolRefusal) as caught:
             resumed.append(cap, dict(rejection, decision_sha256="d" * 64))
         self.assertEqual("cross_hold_evidence_invalid", caught.exception.code)
+        with self.assertRaises(ProtocolRefusal) as other_hold:
+            resumed.append(cap, dict(rejection, hold_id=f"inbound-hold-{local[:-1]}1"))
+        self.assertEqual("cross_hold_evidence_invalid", other_hold.exception.code)
         self.assertEqual("committed", resumed.append(cap, rejection).status)
         self.assertEqual("existing", resumed.append(cap, rejection).status)
         state = project(resumed.read_committed().records)
@@ -5736,12 +5741,19 @@ class CrossRestartTests(unittest.TestCase):
             self.fail(f"{len(violations)} violations; first 12:\n" + "\n".join(violations[:12]))
 
     def _fork(self, work: Callable[[int], None], children: int) -> int:
+        from functools import partial
+        from floati.jsonl import _locked_path
+
         pids = []
         for child in range(children):
             pid = os.fork()
             if pid == 0:  # pragma: no cover - runs in the child
                 try:
-                    work(child)
+                    # This race measures convergence after actual writes and crashes.
+                    # Wait for the same kernel lock with a fixture-only hang bound.
+                    # Never replay an operation or accept a timeout as a successful write.
+                    with patch("floati.cross_journal._locked_path", partial(_locked_path, timeout_seconds=30)):
+                        work(child)
                 except BaseException:
                     pass
                 finally:
@@ -5753,7 +5765,37 @@ class CrossRestartTests(unittest.TestCase):
             killed += int(os.WIFSIGNALED(status))
         return killed
 
+    def test_racing_writers_with_a_delayed_lock_holder(self) -> None:
+        import fcntl
+        import time
+        from floati.jsonl import LOCK_TIMEOUT_SECONDS
+
+        holder, blocked = self.base / "holder", self.base / "blocked"
+        flock = fcntl.flock
+
+        def delayed(fd, operation):
+            try:
+                flock(fd, operation)
+            except BlockingIOError:
+                blocked.touch()
+                raise
+            if operation == (fcntl.LOCK_EX | fcntl.LOCK_NB) and not holder.exists():
+                holder.touch()
+                # Start the delay only once a sibling actually tried the held lock.
+                deadline = time.monotonic() + 10
+                while not blocked.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if blocked.exists():
+                    time.sleep(LOCK_TIMEOUT_SECONDS + 0.25)
+
+        with patch("fcntl.flock", delayed):
+            self._race()
+        self.assertTrue(blocked.exists(), "no writer contended for the delayed lock")
+
     def test_racing_writers_compactors_and_shutdowns_converge(self) -> None:
+        self._race()
+
+    def _race(self) -> None:
         from floati.cross_authority import Capability
 
         directory = self._copy_of_seed("race")

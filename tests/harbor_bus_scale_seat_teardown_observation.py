@@ -245,7 +245,13 @@ class SeatTeardownObservationTests(StableSourceFixture, unittest.TestCase):
 
     def git(self, workspace, *arguments):
         argv = fixed_git_command("/usr/bin/git", workspace, arguments)
-        result = subprocess.run(argv, cwd=self.base, env=fixed_git_environment("/usr/bin/git"),
+        environment = fixed_git_environment("/usr/bin/git")
+        if (arguments == ("push", "--quiet", "--set-upstream", "origin", "main")
+                and workspace == self.workspace
+                and self.git(workspace, "remote", "get-url", "--push", "--all", "origin").strip()
+                == str(self.base / "origin.git")):
+            environment["GIT_ALLOW_PROTOCOL"] = "file"
+        result = subprocess.run(argv, cwd=self.base, env=environment,
                                 capture_output=True, text=True, timeout=30)
         self.record["git_commands"].append({"argv": argv, "exit_code": result.returncode,
                                             "stdout": result.stdout, "stderr": result.stderr})

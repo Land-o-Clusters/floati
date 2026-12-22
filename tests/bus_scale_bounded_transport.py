@@ -1,13 +1,15 @@
 """Default unit transport for native instrumentation correctness controls.
 
 The real entry, Git inventory, durable operation and proof decoders execute.
-Only teardown's external process inventory is a declared empty fixture, and
-entry execution is in-process. Vector 5 retains owned children and host census.
+Teardown's external process inventory is a declared empty fixture. The
+already-pending Cursor delivery has a controlled wait clock. Entry execution
+is in-process. Vector 5 retains owned children, real timing and host census.
 These controls never qualify native timing, process startup or host activity.
 """
 from contextlib import contextmanager, redirect_stdout, redirect_stderr
 import importlib.util
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -36,6 +38,29 @@ def bounded_activity():
         with patch.object(seat_teardown_activity, '_native_snapshot',
                           return_value=([], [os.getpid()], [])):
             yield
+
+
+@contextmanager
+def pending_mail_clock(case):
+    """Exercise immediate delivery even if the host deschedules this test."""
+    if case != "wake-wait" or full_scale_enabled():
+        yield
+        return
+    from floati import cursor_wait
+    native = cursor_wait.run_cursor_stop_wait
+
+    def unexpected_wait(*args, **kwargs):
+        raise AssertionError("the prepared message must be delivered on the first poll")
+
+    def deliver(**arguments):
+        # Only the waiter's injected clock advances deterministically. The
+        # native two-second budget, I/O probe and receipt checks remain live.
+        ticks = itertools.count(0.0, 0.001)
+        return native(**arguments, clock=ticks.__next__, sleep=unexpected_wait,
+                      wait_readable=unexpected_wait)
+
+    with patch.object(cursor_wait, "run_cursor_stop_wait", deliver):
+        yield
 
 
 class _UnitUsage:
@@ -79,7 +104,8 @@ class _UnitOwner:
         try:
             os.chdir(cwd)
             with patch.dict(os.environ, environment, clear=True), patch.object(sys, 'argv', [str(ENTRY), *entry_args]), bounded_activity(), bounded_cli_parser(), stable_fixture_sources(), redirect_stdout(output), redirect_stderr(error):
-                code = entry.main()
+                with pending_mail_clock(entry_args[1]):
+                    code = entry.main()
             stdout.write(output.getvalue().encode())
             stderr.write(error.getvalue().encode())
             stdout.flush()

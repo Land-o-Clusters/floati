@@ -6,7 +6,7 @@ durable action leaves a receipt, and repeated commands are idempotent under an
 explicit key. You never have to guess whether your own action worked — read
 the artifact and the receipt.
 
-Floati itself makes zero model calls and sends no telemetry. Its five counted
+Floati itself makes zero model calls and sends no telemetry. Its seven counted
 outbound paths are explicit and fenced below; it is operable BY agents, but it
 does not contain one.
 
@@ -37,12 +37,14 @@ for the worktree and managed test commands.
 with zero third-party runtime dependencies. Full verification additionally needs
 Minisign, Pillow and jsonschema; see `CONTRIBUTING.md` for setup.
 
-**On Linux, run the suite under `umask 022`, on a box where no other user holds
-`<temp>/floati-work`.** The worker-isolation check refuses a group-writable package
-tree, and Ubuntu's default umask (002) makes a fresh clone one. The work root is the
-fixed path `<temp>/floati-work` (`floati/host_paths.py`), created `0700` by whichever
-user runs first; if another user — a CI runner included — already holds it, this
-user's runs are refused with `PermissionError`. Measured on Ubuntu 24.04, 2026-09-11.
+<!-- DRAFT-OPUS 2026-12-12 -->
+**On Linux, run the suite under `umask 022` on a machine where no other user
+owns the default work directory.** The worker-isolation check refuses a
+group-writable package tree, and Ubuntu's default umask (002) makes a fresh
+clone one. From the filesystem root (`/`), look for `tmp/floati-work`
+(`floati/host_paths.py`). Floati creates this directory with mode `0700`.
+If another user owns it, including a CI runner, your run can fail with
+`PermissionError`. Measured on Ubuntu 24.04, 2026-09-11.
 
 ```
 git clone <this repository> /absolute/path/floati-src

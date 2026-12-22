@@ -356,16 +356,21 @@ class UnpairReceipt:
     state: str
     pair_id: str
     record_id: Optional[str] = None
+    reason: Optional[str] = None
+
+
+def require_unpair_identity(pair_id, idempotency_key) -> None:
+    if (not isinstance(pair_id, str) or not _HEX16.fullmatch(pair_id)
+        or not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key)):
+        raise ProtocolRefusal("cross_unpair_identity_invalid", "Use the pair ID and idempotency key from the pairing result.")
 
 
 def unpair(journal, pair_id: str, idempotency_key: str) -> UnpairReceipt:
     """Retire one immutable pair through the journal's reserved local revocation."""
-    if (not isinstance(pair_id, str) or not _HEX16.fullmatch(pair_id)
-        or not isinstance(idempotency_key, str) or not _KEY.fullmatch(idempotency_key)):
-        raise ProtocolRefusal("cross_unpair_identity_invalid", "Use the pair ID and idempotency key from the pairing result.")
+    require_unpair_identity(pair_id, idempotency_key)
     view = journal.read_committed(require_settled=True)
     if view.state == "absent":
-        return UnpairReceipt("absent", pair_id)
+        return UnpairReceipt("absent", pair_id, reason="covered")
     state = project(view.records)
     activation = next((row for row in reversed(view.records)
                        if row["kind"] == "cross_pair_active" and row.get("pair_id") == pair_id), None)
@@ -373,9 +378,10 @@ def unpair(journal, pair_id: str, idempotency_key: str) -> UnpairReceipt:
                     if row["kind"] == "cross_pair_revoked" and row.get("pair_id") == pair_id), None)
     if activation is None:
         if revoked is not None and (revoked.get("cause") != "local" or revoked.get("idempotency_key") != idempotency_key):
-            return UnpairReceipt("conflict", pair_id)
-        covered = view.generation == 1 and revoked is None
-        return UnpairReceipt("absent" if covered else "unknown", pair_id)
+            return UnpairReceipt("conflict", pair_id, reason="already_unpaired")
+        if view.generation == 1 and revoked is None:
+            return UnpairReceipt("absent", pair_id, reason="covered")
+        return UnpairReceipt("unknown", pair_id, reason="history_incomplete")
 
     original = activation
     if "enable_id" not in original and view.generation == 1:
@@ -383,23 +389,23 @@ def unpair(journal, pair_id: str, idempotency_key: str) -> UnpairReceipt:
                          if row.get("phase") == "enable_started" and row["seq"] < activation["seq"]), {})
     identity = original.get("enable_id"), original.get("enable_generation")
     if not isinstance(identity[0], str) or not _HEX16.fullmatch(identity[0]) or type(identity[1]) is not int:
-        return UnpairReceipt("unknown", pair_id)
+        return UnpairReceipt("unknown", pair_id, reason="history_incomplete")
     record = dict(schema_version=1, id=f"cross-pair-revoked-{pair_id}", kind="cross_pair_revoked", pair_id=pair_id,
                   cause="local", idempotency_key=idempotency_key, enable_id=identity[0], enable_generation=identity[1])
     capability = Capability("L", pair_id=pair_id, verb="unpair")
     if pair_id not in state.active_pairs:
         if revoked is None:
-            return UnpairReceipt("unknown", pair_id)
+            return UnpairReceipt("unknown", pair_id, reason="history_incomplete")
         if semantic(revoked) != record:
-            return UnpairReceipt("conflict", pair_id)
-        return UnpairReceipt("revoked", pair_id, record["id"])
+            return UnpairReceipt("conflict", pair_id, reason="already_unpaired")
+        return UnpairReceipt("revoked", pair_id, record["id"], reason="already")
     start = next((row for row in reversed(view.records) if row.get("phase") == "enable_started"), {})
     if identity != (start.get("enable_id"), start.get("enable_generation")):
-        return UnpairReceipt("conflict", pair_id)
+        return UnpairReceipt("conflict", pair_id, reason="still_active")
     result = journal.append(capability, record)
     if result.status in {"committed", "existing"}:
-        return UnpairReceipt("revoked", pair_id, result.record_id)
-    return UnpairReceipt("unknown", pair_id)
+        return UnpairReceipt("revoked", pair_id, result.record_id, reason="new" if result.status == "committed" else "already")
+    return UnpairReceipt("unknown", pair_id, reason="save_unconfirmed")
 
 
 @dataclass(frozen=True, repr=False)
@@ -430,6 +436,7 @@ class AttendedBackend:
         self._exclusive = False
         self.verify_terminal = None
         self.label = None
+        self.root = None  # The effective root the person named; the unconfirmed remedy prints it.
 
     @contextmanager
     def exclusive(self):
@@ -511,7 +518,8 @@ class AttendedBackend:
             pair_id = self.record["pair_id"]
             found = self.journal.lookup_pair(pair_id)
             if found["state"] == "published" and found["activation"] == self.record:
-                return outcome("seen" if self.seen else "unconfirmed" if opening.role == "S" else "reported", pair_id)
+                return outcome("seen" if self.seen else "unconfirmed" if opening.role == "S" else "reported", pair_id,
+                               root=self.root)
             # A preparation may have affected the store, files or gate before
             # interruption. Only the token-scoped recovery path may collect it.
             return outcome("unknown")

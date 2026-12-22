@@ -319,6 +319,39 @@ def _node_drain(args: argparse.Namespace) -> HandlerResult:
     return "ok", result, OK
 
 
+def _node_questions(args: argparse.Namespace) -> HandlerResult:
+    from .ask_wait import has_active_wait
+    from .bus_epoch import epoch_guard, without_epoch_turnstile_creation
+    from .colleague_frame import framed_messages
+    from .events import EventLog
+    from .registry import Registry
+    from .seat_declaration import require_declared_coordinate
+
+    root = _root(args.root)
+    identity = require_declared_coordinate(Path.cwd(), args.recipient, root)
+    # Exclude native writers and other probes without creating lock files.
+    with without_epoch_turnstile_creation(), epoch_guard(root, exclusive=True):
+        recipient = Registry(root).resolve_node_id(args.recipient)
+        records, _ = EventLog(root).compatible_event_records(snapshot=True)
+        pending = {}
+        expired = set()
+        for row in records:
+            if row["kind"] == "ask_question" and row["recipient"] == recipient:
+                pending[row["id"]] = {
+                    key: row[key] for key in ("id", "sender", "recipient", "repo", "sha", "doc", "note")
+                }
+            elif row["kind"] in {"ask_answer", "ask_decline"}:
+                pending.pop(row["reply_to"], None)
+            elif row["kind"] == "ask_timeout" and row["reply_to"] in pending:
+                expired.add(row["reply_to"])
+        visible = [question for key, question in pending.items()
+                   if key not in expired or has_active_wait(root, key)]
+    from .cross_inbox import remote_questions
+
+    # NET-CROSS-1e-iii: questions from another machine are listed as data, without their note.
+    return "ok", {**identity, "questions": framed_messages(visible) + remote_questions(root, recipient)}, OK
+
+
 def _node_spawn(args: argparse.Namespace) -> HandlerResult:
     from .lane_scaling import LaneScalingService, load_role_profiles
 
@@ -1582,6 +1615,11 @@ def register_admin_commands(commands: argparse._SubParsersAction) -> None:
     drain.add_argument("--node", required=True)
     drain.add_argument("--session", required=True)
     drain.set_defaults(handler=_node_drain)
+
+    questions = node_commands.add_parser("questions")
+    questions.add_argument("--root", required=True)
+    questions.add_argument("--as", dest="recipient", required=True, metavar="NODE")
+    questions.set_defaults(handler=_node_questions)
 
     switch = node_commands.add_parser("switch")
     switch.add_argument("--root", required=True)

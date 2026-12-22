@@ -478,6 +478,13 @@ class WakeDaemon:
         self._cycle_now = current_time
         self._cycle_cpu_origin = _cpu_seconds()
 
+        # A durable request belongs to the interrupted cycle. Reconcile it
+        # before today's inbox can hide its hold or select a different batch.
+        if runtime["last_state"] == "wake_requested" and runtime["current_wake_key"] is not None:
+            pending = self._pending_attempt(runtime, binding)
+            if pending is not None:
+                return self._replay_attempt(runtime, consent, binding, pending, current_time)
+
         if is_session_paused(
             self.root, self.coordinate.node_id, binding.session_id
         ):
@@ -653,33 +660,7 @@ class WakeDaemon:
             message_worker_session_id,
         )
         if existing is not None:
-            if existing["outcome"] in {"woke", "queued"}:
-                runtime["wake_timestamps"] = timestamps + [current_time]
-                runtime["current_wake_key"] = None
-                self._schedule_success(runtime, consent, current_time)
-                return self._transition(
-                    runtime,
-                    consent,
-                    binding,
-                    result_state=str(existing["outcome"]),
-                    event="wake_attempt",
-                    lifecycle_state="running" if existing["outcome"] == "woke" else "unknown",
-                    reason_code=None,
-                )
-            reason_code = str(
-                runtime.get("last_reason_code") or existing["reason_code"]
-            )
-            self._schedule_failure(runtime, consent, current_time)
-            unknown = "unknown" in reason_code or "timeout" in reason_code
-            return self._transition(
-                runtime,
-                consent,
-                binding,
-                result_state="adapter_unknown" if unknown else "refused",
-                event="adapter_unknown" if unknown else "refused",
-                lifecycle_state="unknown" if unknown else "refused",
-                reason_code=reason_code,
-            )
+            return self._replay_attempt(runtime, consent, binding, existing, current_time)
         if runtime["last_state"] in {"wake_requested", "wake_evidence_unknown"}:
             self._schedule_failure(runtime, consent, current_time)
             return self._transition(
@@ -1514,9 +1495,11 @@ class WakeDaemon:
         event: str,
         lifecycle_state: str,
         reason_code: Optional[str],
+        replaying_wake: bool = False,
         exception_type: Optional[str] = None,
         exception_message: Optional[str] = None,
     ) -> Dict[str, object]:
+        attempt_reason = reason_code
         reason_code = self._apply_cycle_cpu(runtime, consent, reason_code)
         runtime["cycle_index"] = int(runtime["cycle_index"]) + 1
         runtime["last_state"] = result_state
@@ -1525,6 +1508,7 @@ class WakeDaemon:
         # written, replayed, or refused as already holding other content -
         # so a re-initialized runtime never resumes at or below it.
         self._note_spent_cycle(runtime)
+        key = f"{runtime['daemon_instance_id']}-{runtime['cycle_index']}-{event}"
         lifecycle = self.lifecycle.record(
             self.coordinate,
             daemon_instance_id=str(runtime["daemon_instance_id"]),
@@ -1532,13 +1516,13 @@ class WakeDaemon:
             event=event,
             state=lifecycle_state,
             reason_code=reason_code,
+            replaying_wake=replaying_wake,
+            attempt_reason=attempt_reason,
             adapter_digest=binding.adapter_digest,
             plist_digest=None,
             session_digest=binding.session_digest,
             predecessor_receipt_id=runtime["last_lifecycle_receipt_id"],
-            idempotency_key=(
-                f"{runtime['daemon_instance_id']}-{runtime['cycle_index']}-{event}"
-            ),
+            idempotency_key=key,
             exception_type=exception_type,
             exception_message=exception_message,
             conflict_remedy=lifecycle_conflict_remedy(self.runtime_path),
@@ -1834,13 +1818,8 @@ class WakeDaemon:
             if exc.code not in WAKE_ATTEMPT_REFUSED_REASONS:
                 raise
 
-    def _existing_attempt(
-        self,
-        runtime: Mapping[str, object],
-        binding: AdapterBinding,
-        item_ids: list[str],
-        receipt: Mapping[str, object],
-        message_worker_session_id: Optional[str],
+    def _attempt_for_slot(
+        self, runtime: Mapping[str, object],
     ) -> Optional[Dict[str, object]]:
         key = self._attempt_key(runtime)
         rows = read_records_snapshot(
@@ -1853,9 +1832,44 @@ class WakeDaemon:
             raise IntegrityFailure(
                 "wake_evidence_unknown", "wake attempt key has duplicate durable rows"
             )
-        if not matching:
+        return matching[0] if matching else None
+
+    @shared_epoch_operation
+    def _pending_attempt(
+        self, runtime: Mapping[str, object], binding: AdapterBinding,
+    ) -> Optional[Dict[str, object]]:
+        attempt = self._attempt_for_slot(runtime)
+        if attempt is None:
             return None
-        existing = matching[0]
+        worker = attempt["message_worker_session_id"]
+        node = self.coordinate.node_id
+        if worker not in (None, binding.session_id):
+            raise IntegrityFailure("wake_evidence_unknown", "pending attempt belongs to another session")
+        hold = self._hold_controller._evaluate_already_guarded(
+            node, worker_session_id=worker, idempotency_key=str(runtime["current_wake_key"]),
+            _recover_hold_only=True,
+        )
+        if hold is None:
+            raise IntegrityFailure("wake_evidence_unknown", "pending attempt lacks its exact wake hold")
+        return self._checked_attempt(attempt, binding, hold["item_ids"], hold, worker)
+
+    def _existing_attempt(
+        self,
+        runtime: Mapping[str, object],
+        binding: AdapterBinding,
+        item_ids: list[str],
+        receipt: Mapping[str, object],
+        message_worker_session_id: Optional[str],
+    ) -> Optional[Dict[str, object]]:
+        existing = self._attempt_for_slot(runtime)
+        if existing is None:
+            return None
+        return self._checked_attempt(existing, binding, item_ids, receipt, message_worker_session_id)
+
+    def _checked_attempt(
+        self, existing: Dict[str, object], binding: AdapterBinding, item_ids: list[str],
+        receipt: Mapping[str, object], message_worker_session_id: Optional[str],
+    ) -> Dict[str, object]:
         if (
             existing.get("node_id") != self.coordinate.node_id
             or existing.get("acting_session_id") != binding.session_id
@@ -1867,6 +1881,34 @@ class WakeDaemon:
                 "wake_evidence_unknown", "wake attempt replay differs from its durable row"
             )
         return existing
+
+    def _replay_attempt(
+        self, runtime: Dict[str, object], consent: Mapping[str, object],
+        binding: AdapterBinding, existing: Mapping[str, object], now: float,
+    ) -> Dict[str, object]:
+        if existing["outcome"] in {"woke", "queued"}:
+            runtime["wake_timestamps"] = [
+                float(value) for value in runtime["wake_timestamps"]
+                if now - float(value) < _WAKE_BUDGET_WINDOW_SECONDS
+            ] + [now]
+            runtime["current_wake_key"] = None
+            self._schedule_success(runtime, consent, now)
+            return self._transition(
+                runtime, consent, binding, result_state=str(existing["outcome"]),
+                event="wake_attempt",
+                lifecycle_state="running" if existing["outcome"] == "woke" else "unknown",
+                reason_code=None, replaying_wake=True,
+            )
+        reason_code = str(runtime.get("last_reason_code") or existing["reason_code"])
+        self._schedule_failure(runtime, consent, now)
+        unknown = "unknown" in reason_code or "timeout" in reason_code
+        return self._transition(
+            runtime, consent, binding,
+            result_state="adapter_unknown" if unknown else "refused",
+            event="adapter_unknown" if unknown else "refused",
+            lifecycle_state="unknown" if unknown else "refused",
+            reason_code=reason_code, replaying_wake=True,
+        )
 
     def _exact_binding(self) -> AdapterBinding:
         method = getattr(self.adapter, "exact_binding", None)

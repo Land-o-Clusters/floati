@@ -218,6 +218,14 @@ _ADVISORY_LOCK_SITES = {
     ("floati/cross_keystore.py", "_recovered"):
         "nonblocking probe and exclusive settlement of the same intent inode; "
         "a held lease reads OUTSTANDING without a ledger-lock wait",
+    ("floati/cross_pair_material.py", "exclusive"):
+        "the machine's one attended pairing ceremony, a nonblocking flock on the private "
+        "cross/staging directory that refuses cross_pairing_busy at once instead of waiting; "
+        "it guards no ledger, so it has no root-relative wait coordinate",
+    ("floati/cross_keystore.py", "_exclusion"):
+        "the root's provenance exclusion on the root's own directory, outside the journal "
+        "restore set and never created by a reader; re-entrant per thread, and taken "
+        "nonblocking for the maintenance grant",
     ("floati/planes.py", "_cas_lock"):
         "outer CAS lock; its own cas_lock_timeout vocabulary and budget",
     ("floati/planes.py", "_existing_cas_read_lock"):

@@ -1,6 +1,7 @@
 """Machine-local SSH commands. Only the local provider selects the window or root."""
 from __future__ import annotations
 
+import errno
 import os
 import select
 import socket
@@ -8,6 +9,18 @@ from time import monotonic
 
 from .cross_lan_tls import StdioStream, remaining
 from .errors import ProtocolRefusal
+
+
+def _half_close(window):
+    """End the window's input. A window whose peer has already closed has no input left to end.
+
+    Darwin reports that as ENOTCONN on an AF_UNIX stream; Linux returns 0. Any other error raises.
+    """
+    try:
+        window.shutdown(socket.SHUT_WR)
+    except OSError as exc:
+        if exc.errno != errno.ENOTCONN:
+            raise
 
 
 def _relay(stream, window, deadline):
@@ -52,7 +65,7 @@ def _relay(stream, window, deadline):
                     window_open = False
                 else:
                     input_open = False
-                    window.shutdown(socket.SHUT_WR)
+                    _half_close(window)
 
 
 def run_endpoint(mode, provider, reader, writer):

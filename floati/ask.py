@@ -11,11 +11,12 @@ from __future__ import annotations
 import hashlib
 import re
 import time
+from contextlib import ExitStack
 from threading import Event
 from typing import Dict, Mapping, Optional, Sequence
 
 from .ask_cost import project_ask_cost
-from .errors import IntegrityFailure, ProtocolRefusal
+from .errors import DurabilityFailure, IntegrityFailure, ProtocolRefusal
 from .events import EVENT_KINDS, validate_event_records
 from .framing import FrameError, decode_frames, encode_frame
 from .ids import uuid7_hex
@@ -122,7 +123,25 @@ def perform_ask(
 def wait_for_question(root, question, wait_seconds, *, stop_waiting: Optional[Event] = None):
     """Wait without holding the membership barrier needed by reply writers."""
     started = time.monotonic()
-    deadline = started + wait_seconds
+    with ExitStack() as waiting:
+        if wait_seconds > 0 and not (stop_waiting is not None and stop_waiting.is_set()):
+            from .ask_wait import active_wait
+
+            try:
+                waiting.enter_context(active_wait(root, str(question["id"])))
+            except (DurabilityFailure, ProtocolRefusal):
+                # A completed replay needs no discovery coordination.
+                seen = _observe(root, str(question["id"]))
+                if seen["state"] == "terminal":
+                    return _finish_observation(seen, question)
+                raise
+        result = _poll_question(root, question, started + wait_seconds, stop_waiting)
+        if result is not None:
+            return result
+    return _publish_timeout(root, question, started)
+
+
+def _poll_question(root, question, deadline, stop_waiting):
     while True:
         if stop_waiting is not None and stop_waiting.is_set():
             return {
@@ -149,7 +168,6 @@ def wait_for_question(root, question, wait_seconds, *, stop_waiting: Optional[Ev
             time.sleep(pause)
         else:
             stop_waiting.wait(pause)
-    return _publish_timeout(root, question, started)
 
 
 def perform_group_ask(root, args):

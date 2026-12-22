@@ -355,6 +355,92 @@ class Tail(unittest.TestCase):
         self.assertEqual(2, refused.returncode)
         self.assertEqual(before, output.read_bytes())
 
+    def commit(self, message):
+        for args in [('add', '.'), ('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                                    'commit', '-qm', message)]:
+            subprocess.run(['/usr/bin/git', *args], cwd=self.root, check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def measure_and_commit_profile(self):
+        """Produce this platform's profile from a completed run, as the runbook does."""
+        import json
+        import sys
+        proc, _ = self.run_cli(output='measured', extra=('--workers', '2'))
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        name = 'macos' if sys.platform == 'darwin' else 'linux'
+        profile = self.root / 'scripts/profiles' / ('harbor-%s.csv' % name)
+        profile.parent.mkdir(exist_ok=True)
+        command = [sys.executable, str(self.root / 'scripts/parallel_profile.py'),
+                   '--run', str(self.bank / 'measured'), '--output', str(profile)]
+        checked = subprocess.run(command, cwd=self.root, text=True, capture_output=True, timeout=10)
+        digest = json.loads(checked.stdout)['sha256']
+        written = subprocess.run(command + ['--write', '--expected-sha256', digest], cwd=self.root,
+                                 text=True, capture_output=True, timeout=10)
+        self.assertEqual(0, written.returncode, written.stdout + written.stderr)
+        receipt = profile.with_suffix('.receipt.json')
+        self.assertTrue(receipt.is_file(), 'the producer must write a path-free receipt beside the CSV')
+        self.commit('profile')
+        return profile, receipt
+
+    def test_missing_platform_profile_runs_every_id_and_says_unpriced(self):
+        import json
+        self.fixture('import unittest\nclass A(unittest.TestCase):\n def test_a(self): pass\n'
+                     'class B(unittest.TestCase):\n def test_b(self): pass\n')
+        proc, result = self.run_cli(extra=('--workers', '2'))
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        summary = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(2, summary['counts']['tests_run'])
+        self.assertEqual('test counts', result['weights'])
+        self.assertIn('pricing', summary, 'a count-balanced run must say so in its summary')
+        self.assertEqual('missing', summary['pricing']['verdict'])
+        self.assertIs(False, summary['pricing']['priced'])
+        self.assertIs(False, summary['qualified'])
+        self.assertEqual('missing', result['pricing']['verdict'])
+
+    def test_produced_profile_prices_its_own_population_and_edits_are_refused(self):
+        self.fixture('import unittest\nclass A(unittest.TestCase):\n def test_a(self): pass\n'
+                     'class B(unittest.TestCase):\n def test_b(self): pass\n'
+                     'class C(unittest.TestCase):\n def test_c(self): pass\n')
+        profile, _ = self.measure_and_commit_profile()
+        proc, planned = self.run_cli('plan', 'current', extra=('--workers', '2'))
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual('current', planned['pricing']['verdict'], planned['pricing'])
+        self.assertEqual('profile seconds', planned['weights'])
+        self.assertIn('balance', planned['pricing'])
+        rows = profile.read_text().splitlines()
+        profile.write_text('\n'.join(row for row in rows if 'B.test_b' not in row) + '\n')
+        self.commit('hand-removed row')
+        proc, refused = self.run_cli('plan', 'edited', extra=('--workers', '2'))
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual('foreign', refused['pricing']['verdict'], refused['pricing'])
+        self.assertEqual('test counts', refused['weights'])
+        self.assertEqual(['test_cases.B.test_b'], refused['pricing']['coverage']['unpriced_ids'])
+        self.assertEqual(planned['census']['ids'], refused['census']['ids'])
+
+    def test_population_drift_reads_partial_and_an_expensive_unchanged_id_reads_stale(self):
+        self.fixture('import unittest\nclass A(unittest.TestCase):\n def test_a(self): pass\n'
+                     'class B(unittest.TestCase):\n def test_b(self): pass\n'
+                     'class C(unittest.TestCase):\n def test_c(self): pass\n')
+        self.measure_and_commit_profile()
+        (self.root / 'test_cases.py').write_text(
+            'import time, unittest\nclass A(unittest.TestCase):\n def test_a(self): pass\n'
+            'class B(unittest.TestCase):\n def test_b(self): time.sleep(1.05)\n'
+            'class D(unittest.TestCase):\n def test_d(self): pass\n')
+        self.commit('population moved and one unchanged id became expensive')
+        proc, result = self.run_cli(output='drifted', extra=('--workers', '2'))
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual(3, result['aggregate']['tests_run'])
+        pricing = result['pricing']
+        self.assertEqual('stale', pricing['verdict'], pricing)
+        self.assertIs(True, pricing['priced'])
+        self.assertEqual('profile seconds', result['weights'])
+        self.assertEqual(['test_cases.D.test_d'], pricing['coverage']['new_ids'])
+        self.assertEqual(['test_cases.C.test_c'], pricing['coverage']['unused_ids'])
+        self.assertEqual(['test_cases.B.test_b'],
+                         [row['test_id'] for row in pricing['drift']['expensive']])
+        for finding in ('population_moved', 'expensive_ids'):
+            self.assertIn(finding, pricing['findings'])
+
     def test_malformed_profile_refuses_before_methods_execute(self):
         self.fixture('''import unittest
 from pathlib import Path

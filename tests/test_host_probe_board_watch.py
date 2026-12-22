@@ -3,7 +3,9 @@
 The parent owns execution. Native watch controls use only private temporary
 files; the event-loop controls replace terminal setup and pipe input only.
 """
+import errno
 import io
+from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
 import select
@@ -11,9 +13,10 @@ import tempfile
 import unittest
 from unittest import mock
 import uuid
+from types import SimpleNamespace
 
 import tests
-from floati.tui import BoardFilesystemWakeup, run_board
+from floati.tui import BoardFilesystemWakeup, _observer_directory_snapshot, run_board
 from floati.tui_render import HarborBoardModel
 from tests.temp_roots import REAL_TEMP_ROOT
 from tests.test_tui_render import RECEIPTS, SNAPSHOT, WORK
@@ -92,6 +95,71 @@ class HostProbeBoardNativeWatchTests(unittest.TestCase):
         ordinary.write_bytes(b"ordinary state, not a private probe\n")
         self.assertTrue(self.drain_native(source),
             "prefix-only filtering concealed an ordinary observer directory entry")
+
+    def test_board_snapshot_loses_one_enumerated_name_but_keeps_the_survivor(self):
+        self.latest.write_bytes(b"original")
+        source = self.watch()
+        disappearing = self.observer / "ordinary-transient"
+        disappearing.touch()
+        native_scan = os.scandir
+        removed = []
+
+        def intercept(entry):
+            if entry.name != disappearing.name:
+                return entry
+            def stat(*, follow_symlinks):
+                self.assertFalse(follow_symlinks)
+                disappearing.unlink()
+                removed.append(entry.name)
+                return entry.stat(follow_symlinks=False)
+            return SimpleNamespace(name=entry.name, stat=stat)
+
+        @contextmanager
+        def scan(path):
+            with native_scan(path) as entries:
+                yield (intercept(entry) for entry in entries)
+
+        with mock.patch.object(os, "scandir", scan):
+            snapshot = _observer_directory_snapshot(self.root, self.observer)
+            self.assertEqual([self.latest.name], [row[0] for row in snapshot[-1]])
+        self.assertEqual([disappearing.name], removed)
+        # Interpose on the Board's own snapshot too. Leave os.walk's native
+        # string-path iterator and Linux's directory-only watches untouched.
+        def during_snapshot(path):
+            return scan(path) if path == self.observer else native_scan(path)
+        disappearing.touch()
+        with mock.patch.object(os, "scandir", during_snapshot):
+            self.drain_native(source)
+        self.assertFalse(source.coverage_lost)
+        if hasattr(select, "kqueue"):
+            self.assertEqual([disappearing.name] * 2, removed)
+            snapshot = source._backend._observer_snapshots[self.observer]
+            self.assertEqual([self.latest.name], [row[0] for row in snapshot[-1]])
+        self.latest.write_bytes(b"later real change")
+        self.assertTrue(self.drain_native(source))
+        self.assertFalse(source.coverage_lost)
+
+    def test_native_selected_wakeup_follows_replacement_and_next_write(self):
+        self.latest.write_bytes(b"original")
+        source = BoardFilesystemWakeup(self.root, _paths=(self.latest,))
+        self.addCleanup(source.close)
+        replacement = self.observer / "replacement"
+        replacement.write_bytes(b"new")
+        replacement.replace(self.latest)
+        self.assertTrue(self.drain_native(source))
+        self.assertFalse(source.coverage_lost)
+        self.latest.write_bytes(b"subsequent write")
+        self.assertTrue(self.drain_native(source))
+        self.assertFalse(source.coverage_lost)
+
+    def test_observer_snapshot_propagates_stat_permission_errors(self):
+        denied = PermissionError(errno.EACCES, "fixture stat denied")
+        entry = SimpleNamespace(name=self.latest.name, stat=mock.Mock(side_effect=denied))
+        with mock.patch.object(os, "scandir", return_value=nullcontext([entry])):
+            with self.assertRaises(PermissionError) as raised:
+                _observer_directory_snapshot(self.root, self.observer)
+        self.assertIs(denied, raised.exception)
+        entry.stat.assert_called_once_with(follow_symlinks=False)
 
 
 class HostProbeBoardEventLoopTests(unittest.TestCase):

@@ -435,7 +435,11 @@ class FleetOrchestrator:
                 if now >= deadline:
                     state = "deadline"
                     break
-                if not any(process.is_alive() for process in processes):
+                # A blocked peer can stay alive forever after its prerequisite's
+                # controller dies without a degraded receipt. Poll every exit
+                # status once, including negative signal codes.
+                exits = [process.exitcode for process in processes]
+                if any(code not in (None, 0) for code in exits) or None not in exits:
                     state = "degraded"
                     break
                 time.sleep(min(self.redraw_interval, max(0.001, deadline - now)))
@@ -464,6 +468,12 @@ class FleetOrchestrator:
                     break
         finally:
             process_by_node = dict(zip(plan.workers, processes))
+            # Attribute only failures observed before we signal any siblings.
+            failed_controllers = {
+                node: code
+                for node, process in process_by_node.items()
+                if (code := process.exitcode) not in (None, 0)
+            }
             if state == "degraded":
                 grace_nodes = {
                     str(row["node_id"])
@@ -565,6 +575,17 @@ class FleetOrchestrator:
             "seeded_items": seeded,
             "controller_pids": controller_pids,
             "controller_exit_codes": controller_exit_codes,
+            "controller_failures": [
+                {
+                    "node_id": node,
+                    "exit_code": code,
+                    "held_work_item_ids": [
+                        item["id"] for item in final_work
+                        if item["owner"] == node and item["state"] == "claimed"
+                    ],
+                }
+                for node, code in failed_controllers.items()
+            ],
             "alive_after_cleanup": alive_after,
             "process_audits": process_audits,
             "final_work": final_work,

@@ -601,9 +601,12 @@ def effect_witness(case, home, before, stdout, stderr, detail, *, workspace=None
         snapshot, mode = FleetProjection(root)._snapshot(now)
         from floati.fleet_presence import presence_status
         from floati.installer_shadow import observe_installer_shadow
+        # Amended by tests/fixtures/bus-scale-census/status-live-read-amendment.v0.json (digest-pinned, reviewed):
+        # the status keys projected on read and never cached.
+        from tests.bus_scale_commands import status_live_reads
         expected_evidence = dict(status_schema_version=1, kind="fleet_status", root=str(home),
             tenant_id="scale-fleet", mode=mode, installer_shadow=observe_installer_shadow(None),
-            fleet_presence=presence_status(root), **snapshot)
+            fleet_presence=presence_status(root), **status_live_reads(root), **snapshot)
         if {key: value for key, value in evidence.items() if key != "scope"} != expected_evidence:
             raise RuntimeError("native status differs from its full fixed-time native projection")
     if case == "receipts-history":

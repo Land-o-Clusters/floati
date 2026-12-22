@@ -327,7 +327,8 @@ class InboundHoldPresentationTests(unittest.TestCase):
         from floati.records import WAKE_HOLD_KINDS
         from floati.cursor_presentations import KINDS as PRESENTATION_RECORD_KINDS
 
-        kinds = set(WAKE_HOLD_KINDS) | set(PRESENTATION_RECORD_KINDS)
+        # NET-CROSS-1e-i: a remote release is a presentation too, so its builders join the population.
+        kinds = set(WAKE_HOLD_KINDS) | set(PRESENTATION_RECORD_KINDS) | {"remote_presented"}
         gate_source = REPOSITORY_ROOT / "floati" / "inbound_hold.py"
         gates = set()
         if gate_source.exists():

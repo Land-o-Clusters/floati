@@ -120,7 +120,9 @@ class RemoteControlWorkerTests(unittest.TestCase):
         self.assertNotIn("foreign-dir", json.dumps(artifact))
 
     def test_no_workers_stays_silent(self):
-        artifact, _rc = self.artifact()
+        with patch("floati.cursor_workers.DEFAULT_SOURCE") as census:
+            census.snapshot.return_value = []
+            artifact, _rc = self.artifact()
         self.assertEqual([], self.rows(artifact))
 
     def test_sibling_prefix_does_not_classify_in_seat(self):

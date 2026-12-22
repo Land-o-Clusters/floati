@@ -151,6 +151,20 @@ class RowTreeRetireTests(unittest.TestCase):
         ):
             self.assertTrue(path.is_dir(), path)
 
+    def test_failed_origin_probe_never_offers_local_only_commits(self) -> None:
+        self.assertEqual(1, _git(self.primary, ["merge-base", "--is-ancestor",
+                              "landed-extra", "origin/main"], check=False).returncode)
+        for target in ("refs/remotes/origin/main", "refs/remotes/origin/HEAD"):
+            with self.subTest(target=target):
+                def unavailable(repository, arguments):
+                    if arguments[-1] == target:
+                        return subprocess.CompletedProcess(arguments, 128, "", "read failure")
+                    return self._git_run(repository, arguments)
+                result = offer_row_trees(self.root, apply=False, **dict(self._kwargs(), git_run=unavailable))
+                self.assertNotIn(self.landed_unpushed, self._paths(result["offered"]))
+                self.assertEqual([], result["offered"])
+                self.assertIn(self.landed_unpushed, self._paths(result["kept"], reason="probe_error"))
+
     def test_apply_retires_only_the_landed_clean_tree(self) -> None:
         result = offer_row_trees(self.root, apply=True, **self._kwargs())
         self.assertEqual([self.landed_clean], self._paths(result["retired"]))

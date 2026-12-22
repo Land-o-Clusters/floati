@@ -26,6 +26,22 @@ except (ImportError, ModuleNotFoundError):
     rewrite_transport_pins = None
 
 
+class DetachedSourceTests(unittest.TestCase):
+    def test_only_detached_status_proves_the_source_is_detached(self):
+        from floati.fleet_update import _require_detached_source
+
+        for status in (1, 0, 128, -9):
+            with self.subTest(status=status), mock.patch("floati.fleet_update.subprocess.run",
+                    side_effect=[subprocess.CompletedProcess([], 0, CURRENT_SOURCE_SHA + "\n", ""),
+                                 subprocess.CompletedProcess([], status, "", ""),
+                                 subprocess.CompletedProcess([], 0, "", "")]):
+                if status == 1:
+                    _require_detached_source(REPOSITORY_ROOT, "/usr/bin/git", CURRENT_SOURCE_SHA)
+                else:
+                    with self.assertRaisesRegex(ProtocolRefusal, "fleet_update_source_sha_invalid"):
+                        _require_detached_source(REPOSITORY_ROOT, "/usr/bin/git", CURRENT_SOURCE_SHA)
+
+
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 CURRENT_SOURCE_SHA = "a" * 40
 TARGET_SOURCE_SHA = "b" * 40

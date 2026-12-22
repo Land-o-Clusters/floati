@@ -445,3 +445,84 @@ class ClaudeInboxTests(unittest.TestCase):
         self.assertEqual({"acting_session_id": self.session, "policy_source": "readable_settings_files",
             "fallbacks": [{"item_id": message["id"], "code": "claude_inbox_unavailable"}]},
             receipts[0].get("claude_inbox"))
+
+
+class DoorbellHalfCloseTests(unittest.TestCase):
+    def test_ring_completes_when_the_inbox_closes_before_the_half_close(self):
+        """Darwin reports ENOTCONN when half-closing after the peer closed; Linux returns 0."""
+        from types import SimpleNamespace
+        from floati import claude_inbox
+
+        closed, frames = threading.Event(), []
+        test = self
+        with tempfile.TemporaryDirectory(prefix="ci-", dir=REAL_TEMP_ROOT) as temporary,\
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            path = os.path.join(temporary, "inbox.sock")
+            listener.bind(path)
+            listener.listen(1)
+            listener.settimeout(10)
+
+            def serve():
+                connection, _ = listener.accept()
+                with connection:
+                    data = b""
+                    while not data.endswith(b"\n"):
+                        fragment = connection.recv(4096)
+                        if not fragment:
+                            break
+                        data += fragment
+                    frames.append(data)
+                closed.set()
+
+            class Ordered(socket.socket):
+                def sendall(self, data, *args):
+                    super().sendall(data, *args)
+                    # The inbox reads its line and closes before the doorbell half-closes.
+                    test.assertTrue(closed.wait(10), "the inbox never closed")
+
+            server = threading.Thread(target=serve, daemon=True)
+            server.start()
+            namespace = SimpleNamespace(socket=Ordered, AF_UNIX=socket.AF_UNIX, SOCK_STREAM=socket.SOCK_STREAM,
+                                        SHUT_WR=socket.SHUT_WR)
+            try:
+                with mock.patch.object(claude_inbox, "socket", namespace):
+                    claude_inbox._ring({"socket": path})
+            finally:
+                server.join(10)
+        self.assertEqual(1, len(frames))
+        self.assertTrue(frames[0].endswith(b"\n"))
+
+    def test_ring_still_raises_every_other_half_close_error(self):
+        import errno
+        from types import SimpleNamespace
+        from floati import claude_inbox
+
+        for code in (errno.ENOTCONN, errno.EBADF, errno.EPIPE):
+            class Connection:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+                def settimeout(self, value):
+                    pass
+
+                def connect(self, path):
+                    pass
+
+                def sendall(self, data):
+                    pass
+
+                def shutdown(self, how, code=code):
+                    raise OSError(code, os.strerror(code))
+
+            namespace = SimpleNamespace(socket=lambda *_: Connection(), AF_UNIX=socket.AF_UNIX,
+                                        SOCK_STREAM=socket.SOCK_STREAM, SHUT_WR=socket.SHUT_WR)
+            with self.subTest(errno=errno.errorcode[code]), mock.patch.object(claude_inbox, "socket", namespace):
+                if code == errno.ENOTCONN:
+                    self.assertIsNone(claude_inbox._ring({"socket": "unused"}))
+                else:
+                    with self.assertRaises(OSError) as raised:
+                        claude_inbox._ring({"socket": "unused"})
+                    self.assertEqual(code, raised.exception.errno)

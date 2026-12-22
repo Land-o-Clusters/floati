@@ -145,11 +145,26 @@ contract for each.
   lifecycle receipts retain their separate thirty-day default. Automatic rolls
   carry pending messages and their native proof; an unchanged nonreclaimable
   carried set does not produce repeated archives. Recovery precedes another
-  automatic roll and refuses differing live history. Existing exact uncompressed
-  archives remain retained; this feature performs no compression or expiry.
+  automatic roll and refuses differing live history.
   The epoch lock is fair to exclusive callers: while one waits, new shared
   callers queue behind it for up to half their own wait budget, so an
   exclusive wait ends when the shared work already in front of it does.
+- <a id="archive-retention"></a>**Archive retention** <!-- DRAFT-OPUS 2026-12-11 -->
+  Maintenance compresses rolled archives.
+  <!-- DRAFT-OPUS 2026-12-11 -->
+  By default, archives expire 30 days after the roll.
+  <!-- DRAFT-OPUS 2026-12-11 -->
+  Maintenance records a receipt before removing expired archives.
+  <!-- DRAFT-OPUS 2026-12-11 -->
+  Pending mail survives archive removal.
+  <!-- DRAFT-OPUS 2026-12-11 -->
+  After a removal receipt, backup returns `no_result`.
+  <!-- DRAFT-OPUS 2026-12-11 -->
+  To prevent expiry, put `{"schema_version":1,"keep_forever":true}` in `ROOT/state/archive-policy.json`.
+  <!-- DRAFT-OPUS 2026-12-11 -->
+  Before expiry, run `floati backup DIR --root ROOT --epoch EPOCH_ID`.
+  <!-- DRAFT-OPUS 2026-12-11 -->
+  Use the roll receipt’s epoch ID and a new directory outside `ROOT`.
 - **Confluence:** `confluence {grant|revoke|status|bundle}` — the read
   seam for a consuming observer app: one explicit per-root, per-consumer
   read grant; the bundle materializes the receipts-read surface under the
@@ -196,6 +211,11 @@ contract for each.
   undeclared bus in the parent of the live root, and asks before adopting.
 - **Lifecycle:** `install` · `update` · `update rollback --to SHA` · `uninstall` (see Install above) · `purge`
   (moves only explicitly named roots to Trash; never deletes).
+
+<!-- DRAFT-OPUS 2026-12-11 -->
+
+See the [roadmap](ROADMAP.md) for this version’s supported workflows,
+rollback requirements and outstanding tests.
 
 After updating an installation, prepare each existing fleet root before its
 first send. Run `floati update prepare --root /absolute/fleet` until its

@@ -34,6 +34,7 @@ from .seat_declaration import (
 )
 
 _RECEIPT = '.floati-setup.json'
+_WAITER_OWNER = '.floati-setup-owner.json'
 _CONFIRMATION = re.compile(r'([0-9a-f]{12})-([0-9a-f]{32})-([0-9a-f]{64})')
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _LAST_TIMESTAMP_MS = (datetime.max.replace(tzinfo=timezone.utc) - _EPOCH) // timedelta(milliseconds=1)
@@ -246,8 +247,10 @@ def _plan_hook(plan):
     plan.file(root / WORKSPACE_MAP_RELATIVE, plan.map_bytes)
     coordinates = dict(workspace=workspace, root=root, node=name, runtime=REPOSITORY_ROOT, plan=plan)
     if name == 'codex':
+        waiter = plan.home / '.local/share/floati/waiter'
+        plan.json(waiter / _WAITER_OWNER, {'root': str(root), 'seed': plan.seed})
         installer = CodexHookInstaller(source_root=REPOSITORY_ROOT, bus_home=root,
-            hooks_path=plan.codex_home / 'hooks.json', destination=plan.home / '.local/share/floati/waiter')
+            hooks_path=plan.codex_home / 'hooks.json', destination=waiter)
         plan.hooks[name] = installer.install(workspace, name, hook_timeout_seconds=1800,
             wait_deadline_seconds=1500, plan=plan)
     elif name == 'claude':
@@ -370,7 +373,145 @@ def _publish(plan):
         raise
 
 
-def _restore(root, home, codex_home):
+def _unwire_changed(path):
+    raise ProtocolRefusal('setup_teardown_changed', f'Cannot identify unchanged demo wiring at {path}.',
+        remedy='Preserve your changes and compare the named file with the setup receipt before unwiring.')
+
+
+def _without_demo_hook(path, current, before, after, root, waiter):
+    """Remove exactly the installed Stop group, retaining foreign JSON spans."""
+    from .codex_hook_install import (
+        CodexHookInstaller, _array_value_spans, _decode_hooks_document, _object_value_span,
+    )
+    from .codex_hook_trust import _codex_waiter_group_candidate
+
+    if current is None or current == before:
+        return current
+    if current.file_type != 'file':
+        _unwire_changed(path)
+    installer = CodexHookInstaller(source_root=REPOSITORY_ROOT, bus_home=root,
+                                   hooks_path=path, destination=waiter)
+    planned = installer.plan_stop_definition(hook_timeout_seconds=1800,
+        before=before.content if before else b'{"hooks":{}}\n')
+    if planned['state'] != 'installed' or _sha(planned['after']) != after.get('sha256'):
+        _unwire_changed(path)
+    if current.artifact() == after:
+        return before
+    try:
+        text, document = _decode_hooks_document(current.content)
+        groups = document['hooks'].get('Stop', [])
+        if not isinstance(groups, list):
+            _unwire_changed(path)
+        candidates = [i for i, group in enumerate(groups) if _codex_waiter_group_candidate(group)]
+        if not candidates:
+            return current
+        if len(candidates) != 1 or groups[candidates[0]] != planned['block']:
+            _unwire_changed(path)
+        index = candidates[0]
+        hooks, _ = _object_value_span(text, 0, 'hooks')
+        stop_start, stop_end = _object_value_span(text, hooks, 'Stop')
+        spans = _array_value_spans(text, stop_start, stop_end)
+        start, end = spans[index]
+        if index:
+            start = spans[index - 1][1]
+        elif len(spans) > 1:
+            end = spans[1][0]
+        return Image('file', (text[:start] + text[end:]).encode(), current.mode)
+    except (KeyError, ValueError, IndexError, ProtocolRefusal):
+        _unwire_changed(path)
+
+
+def _unwire(root, codex_home, waiter, targets, directories, seed):
+    from .codex_hook_install import STABLE_LAUNCHER_DIRECTORY
+    from .seat_waiter_lifecycle import preflight_retire_waiter, retire_waiter
+
+    fleet = FloatiRoot.open_direct_home(root)
+    workspace = root / 'nodes/codex'
+    hooks = codex_home / 'hooks.json'
+    mapping = root / WORKSPACE_MAP_RELATIVE
+    consent = root / CodexWaitConsentLedger._relative('codex')
+    key = 'setup-unwire-' + seed
+    local = {workspace / _MCP_PATHS['codex'], workspace / _SKILL_DIRS['codex'] / 'floati/SKILL.md'}
+    if not (local | {hooks, mapping, consent, waiter / STABLE_LAUNCHER_DIRECTORY}) <= targets.keys():
+        _unwire_changed(root / _RECEIPT)
+    preflight_retire_waiter(fleet, 'codex', workspace)
+    # The original arm and our own disarm are the only consent this setup owns.
+    # A replay must never remove a subsequent installation at the same paths.
+    ledger = _image(consent)
+    if ledger is None or ledger.file_type != 'file':
+        _unwire_changed(consent)
+    rows = ledger.content.splitlines(keepends=True)
+    if not rows or Image('file', rows[0], ledger.mode).artifact() != targets[consent][1]:
+        _unwire_changed(consent)
+    if len(rows) > 1:
+        if len(rows) != 2:
+            _unwire_changed(consent)
+        disarm = json.loads(rows[1])
+        if (disarm['idempotency_key'] != key or disarm['state'] != 'disarmed'
+                or disarm['workspace'] != str(workspace)):
+            _unwire_changed(consent)
+        # Retirement appends before unmapping. Complete an interrupted
+        # removal only if the original map is still present.
+        current = _image(mapping)
+        if current is not None:
+            if current.artifact() != targets[mapping][1]:
+                _unwire_changed(mapping)
+            retire_waiter(fleet, 'codex', workspace, key)
+        return {'state': 'unwired', 'root': str(root), 'consent_receipt_id': disarm['id']}
+
+    # A different Codex home can install the same runtime at the same HOME.
+    # Compare the setup-specific owner before changing even the old hook.
+    owner = waiter / _WAITER_OWNER
+    expected = Image('file', _json({'root': str(root), 'seed': seed}), 0o600)
+    if owner.is_relative_to(root) or owner not in targets or targets[owner][1] != expected.artifact():
+        _unwire_changed(owner)
+    installed = _image(owner)
+    if installed is not None and installed != expected:
+        _unwire_changed(owner)
+
+    # Never enumerate the used fleet for deletion. Release the owner last,
+    # so a retry without it may only finish the original local retirement.
+    owned = [path for path in targets if path in local or (not path.is_relative_to(root) and (
+        path.is_relative_to(waiter) or path.is_relative_to(codex_home / 'skills')))]
+    owned.remove(owner)
+    for path in [mapping, *owned]:
+        current = _image(path)
+        if current is None:
+            continue
+        if current.artifact() != targets[path][1] or (installed is None and path != mapping):
+            _unwire_changed(path)
+    current = _image(hooks)
+    before, after = targets[hooks]
+    replacement = _without_demo_hook(hooks, current, before, after, root, waiter)
+    if installed is None:
+        if replacement != current:
+            _unwire_changed(hooks)
+        retired = retire_waiter(fleet, 'codex', workspace, key)
+        return {'state': 'unwired', 'root': str(root), 'consent_receipt_id': retired['consent_receipt_id']}
+    if replacement != current:
+        if replacement is None:
+            if _image(hooks) != current:
+                _unwire_changed(hooks)
+            hooks.unlink()
+        else:
+            _write(hooks, replacement, seed, previous=current, teardown=True)
+    for path in [*reversed(owned), owner]:
+        current = _image(path)
+        if current is not None:
+            if current.artifact() != targets[path][1]:
+                _unwire_changed(path)
+            path.unlink()
+    parents = {parent for path in owned for parent in path.parents if parent != workspace and
+               (workspace in parent.parents or parent.is_relative_to(waiter)
+                or parent.is_relative_to(codex_home / 'skills'))}
+    for directory in sorted(directories & parents, key=lambda path: -len(path.parts)):
+        if directory.is_dir() and not directory.is_symlink() and not any(directory.iterdir()):
+            directory.rmdir()
+    retired = retire_waiter(fleet, 'codex', workspace, key)
+    return {'state': 'unwired', 'root': str(root), 'consent_receipt_id': retired['consent_receipt_id']}
+
+
+def _restore(root, home, codex_home, *, unwire=False):
     receipt_path = root / _RECEIPT
     receipt_image = _image(receipt_path)
     if receipt_image is None or receipt_image.file_type != 'file' or receipt_image.mode != 0o600:
@@ -415,6 +556,12 @@ def _restore(root, home, codex_home):
         raise ProtocolRefusal('setup_receipt_invalid', 'The setup receipt is inconsistent.',
             remedy='Preserve the receipt and check the fleet and account paths.') from exc
 
+    if unwire:
+        if hook != 'codex':
+            raise ProtocolRefusal('setup_teardown_arguments', 'Unwiring requires a Codex hook installation.',
+                remedy='Select the fleet created with --seat codex --hook codex.')
+        return _unwire(root, codex_home, waiter, targets, directories, seed)
+
     known = directories | set(targets) | {receipt_path}
     # Check the immediate children of every created directory. An unowned file
     # anywhere inside the fleet or a new harness directory stops the teardown.
@@ -452,7 +599,7 @@ def _restore(root, home, codex_home):
 
 
 def setup(root_path, *, seat=None, session=None, executable=None, hook=None,
-          confirmation=None, teardown=False):
+          confirmation=None, teardown=False, unwire=False):
     root = _absolute(Path(root_path).expanduser())
     validate_identifier(root.name, 'direct_home_tenant')
     home = Path.home().resolve(strict=True)
@@ -462,13 +609,16 @@ def setup(root_path, *, seat=None, session=None, executable=None, hook=None,
         raise ProtocolRefusal('setup_confirmation_invalid', 'The setup confirmation token is invalid.',
             remedy='Use the confirmation from a setup preview.')
     try:
-        if teardown:
+        if teardown or unwire:
+            if unwire and any(value is not None for value in (seat, session, executable, hook)):
+                raise ProtocolRefusal('setup_teardown_arguments', 'Unwiring takes its seat from the setup receipt.',
+                    remedy='Pass only --root and --unwire.')
             if any(value is not None for value in (seat, session, executable, hook)):
                 raise ProtocolRefusal('setup_teardown_arguments', 'Teardown takes its seat from the setup receipt.',
                     remedy='Pass only --root and --teardown.')
             with _lock_home(home), without_epoch_turnstile_creation(), epoch_guard(
                     FloatiRoot.open_direct_home(root), exclusive=True):
-                return _restore(root, home, codex_home)
+                return _restore(root, home, codex_home, unwire=unwire)
         if seat not in SEAT_COMMAND_HARNESSES or session is None:
             raise ProtocolRefusal('setup_seat_required', 'The setup seat or session is missing.',
                 remedy='Choose one harness with --seat and supply its --session.')

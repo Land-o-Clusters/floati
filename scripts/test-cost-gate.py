@@ -39,6 +39,12 @@ _spec.loader.exec_module(_validation)
 _validation.worker_limit = lambda: sys.maxsize
 reconcile = _validation.reconcile
 
+# The duplicate review list reads both trees from Git source; it never runs a test.
+_duplicates_spec = importlib.util.spec_from_file_location(
+    "_test_duplicate_report", Path(__file__).with_name("test-duplicate-report.py"))
+_duplicates = importlib.util.module_from_spec(_duplicates_spec)
+_duplicates_spec.loader.exec_module(_duplicates)
+
 REGISTRY = "scripts/test-cost-registry.csv"
 ALLOWANCE = "scripts/test-cost-allowance.json"
 QUIET_LOAD15 = 8
@@ -199,6 +205,23 @@ def car_check(before, after, exemptions):
             "reasons": reasons, "test_limit_seconds": 5, "car_limit_seconds": 60}
 
 
+def duplicate_review(before, after):
+    """Prior owners of every new or changed binding: a review list, never a budget verdict.
+
+    Both receipts' measured IDs are the populations the static census must
+    reproduce, so a partial static reading reports review-required.
+    """
+    try:
+        result = _duplicates.review(
+            _duplicates.Tree(".", before["head"]), _duplicates.Tree(".", after["head"]),
+            {**before["durations"], **after["durations"]},
+            base_population=before["durations"], head_population=after["durations"])
+    except Exception as exc:  # a broken review list must not decide a budget
+        return {"status": "review-required", "reasons": ["duplicate_report_unavailable: " + str(exc)],
+                "exact_collisions": []}
+    return {key: value for key, value in result.items() if not key.startswith("_")}
+
+
 def public_receipt(receipt):
     return {key: value for key, value in receipt.items() if key != "durations"}
 
@@ -287,6 +310,12 @@ def main(argv=None):
                 report["status"] = "not_comparable_load"
             elif report["delta_seconds"] > ceiling:
                 report["reasons"].append("train_budget_exceeded")
+        # Review list at the car gate and over the composed tree. Only an exact binding
+        # collision new to this tree refuses: the hygiene suite and native runner already fail it.
+        report["duplicate_review"] = duplicate_review(before, after)
+        if any(item.get("new") for item in report["duplicate_review"]["exact_collisions"]):
+            report["reasons"].append("exact_test_binding_collision")
+            report["status"] = "refused"
         report.update(mode=args.mode,
                       status=report.get("status", "refused" if report["reasons"] else "ok"),
                       policy_ref=policy_ref, native_successful=after["native_successful"],

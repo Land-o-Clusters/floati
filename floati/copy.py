@@ -393,6 +393,14 @@ TUI_DOOR_COPY = {
 def copy_ledger_markdown() -> str:
     from . import brand  # noqa: F401 - import registers brand labels
     from . import colleague_frame  # noqa: F401 - import registers the presentation frame
+    from . import cross_address  # noqa: F401 - import registers the peer ask and send copy
+    from . import cross_channel  # noqa: F401 - import registers the reply channel refusal copy
+    from . import cross_inbox  # noqa: F401 - import registers the remote message presentation copy
+    from . import cross_journal  # noqa: F401 - import registers the restored-root refusal copy
+    from . import cross_listen  # noqa: F401 - import registers the listen plan, panel and listener copy
+    from . import cross_unit  # noqa: F401 - import registers C3's listener variants, status rows, uninstall
+    from . import cross_pair_installed  # noqa: F401 - import registers the unpair and status copy
+    from . import cross_ssh_producer  # noqa: F401 - import registers the SSH qualification copy
     from . import graph_render  # noqa: F401 - import registers graph labels
     from . import helptext  # noqa: F401 - import registers the static help bank
     from . import registry  # noqa: F401 - import registers retirement refusal copy

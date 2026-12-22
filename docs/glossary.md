@@ -26,6 +26,18 @@ One local command that records an addressed question and returns the linked answ
 - Nearest standard term: request-reply
 - Where it differs: the question and its answer, decline, or timeout are linked ledger records on this machine; answered is reported only together with the answer receipt; a timeout or an unreadable answer is UNKNOWN, and the command opens no listener.
 
+### backup
+
+<!-- DRAFT-OPUS 2026-12-11 -->
+`floati backup` copies one retained epoch into a new directory outside the fleet root.
+
+<!-- DRAFT-OPUS 2026-12-11 -->
+- The standard term is a backup copy.
+<!-- DRAFT-OPUS 2026-12-11 -->
+- The roll receipt identifies the epoch.
+  <!-- DRAFT-OPUS 2026-12-11 -->
+  [Keep or back up archives before expiry](AGENT-OPERATIONS.md#archive-retention).
+
 ### board
 
 The live fleet picture as a terminal chart — or, as a verb, to attach a session to its seat, take over the wake claim and drain.
@@ -284,6 +296,16 @@ The needs-you inbox: what agents have raised for a person (reviews, approvals, q
 
 - Nearest standard term: review queue
 - Where it differs: an item that names a coordinate goes stale by itself when that coordinate moves and says what moved; marking it read is a person's act at a controlling terminal.
+
+### no_result
+
+<!-- DRAFT-OPUS 2026-12-11 -->
+Floati returns `no_result` and exit code 32 when a query finds no match.
+
+<!-- DRAFT-OPUS 2026-12-11 -->
+- The standard term is an empty result.
+<!-- DRAFT-OPUS 2026-12-11 -->
+- For backups, a removal receipt or an unknown epoch ID produces this result.
 
 ### node
 

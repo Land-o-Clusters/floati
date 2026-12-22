@@ -1013,6 +1013,17 @@ class EffectReconciliationExecTests(unittest.TestCase):
         self.assertEqual(opened, set(closed))
         self.assertEqual(len(opened), len(closed))
 
+    def assert_local_observation(self, result, repository, digest):
+        from tests.test_effect_reconciliation_observer import local_git_supports_ref_probe
+
+        self.assertEqual("unknown", result.outcome)
+        if local_git_supports_ref_probe(repository):
+            self.assertEqual("reconciliation_inconclusive", result.reason_code)
+            self.assertEqual({"observed_ref_digest": digest}, result.observation)
+        else:
+            self.assertEqual("git_observation_unavailable", result.reason_code)
+            self.assertIsNone(result.observation)
+
     def test_exec_local_repository_is_the_only_optional_child_descriptor(self) -> None:
         """Catches fd 6 crossing exec for any adapter except git_local."""
         if self.untrusted_host_refuses_reconciliation():
@@ -1033,10 +1044,7 @@ class EffectReconciliationExecTests(unittest.TestCase):
         observed = self.observe(
             self.request_local(repository, digest), spawn=capture_then_spawn,
         )
-        self.assertEqual(
-            ("unknown", "reconciliation_inconclusive"),
-            (observed.outcome, observed.reason_code),
-        )
+        self.assert_local_observation(observed, repository, digest)
         self.assertEqual([{3, 4, 5}, {3, 4, 5, 6}], target_sets)
 
     def test_exec_local_repository_refuses_symlinked_ancestor_and_accepts_canonical_path(self) -> None:
@@ -1047,10 +1055,7 @@ class EffectReconciliationExecTests(unittest.TestCase):
         ):
             return
         canonical = self.observe(self.request_local(repository, digest))
-        self.assertEqual(
-            ("unknown", "reconciliation_inconclusive"),
-            (canonical.outcome, canonical.reason_code),
-        )
+        self.assert_local_observation(canonical, repository, digest)
 
         ancestor_alias = self.base / "repository-parent-alias"
         ancestor_alias.symlink_to(repository.parent, target_is_directory=True)
@@ -1475,14 +1480,7 @@ class EffectReconciliationExecTests(unittest.TestCase):
         if self.untrusted_host_refuses_reconciliation(request):
             return
         result = self.observe(request)
-        self.assertEqual(
-            ("unknown", "reconciliation_inconclusive"),
-            (result.outcome, result.reason_code),
-        )
-        self.assertEqual(
-            request.expected_confirmation["expected_digest"],
-            result.observation["observed_ref_digest"],
-        )
+        self.assert_local_observation(result, repository, digest)
         self.assertIsNone(result.confirmation)
         self.assertIsNone(result.measured_spend)
 

@@ -186,7 +186,10 @@ class BusScaleRefreshPopulationTests(unittest.TestCase):
         self.assertTrue(scope["excluded"]["quiet release"].startswith("Out of bus-scale scope:"))
         amendment = json.loads(commands._TRAIN_AMENDMENT.read_bytes())
         amended_paths = {" ".join(row["path"]) for row in amendment["commands"]} - {"work add"}
-        pairing_admin = {"cross pair show", "cross pair join"}
+        # The train 1214a composition adds node questions as reviewed administration (OPUS-RULED).
+        # NET-CROSS-PRUNE-1 adds cross prune, a person's class-L act (design l.2882).
+        pairing_admin = {"cross pair show", "cross pair join", "cross status", "cross unpair", "cross listen",
+                         "cross prune", "cross qualify-ssh", "node questions"}
         self.assertEqual(EXECUTABLE_COUNT + 10 + len(amended_paths) + len(pairing_admin), len(scope["inventory"]))
         admin = commands.classify_contract(scope["inventory"])["administration"]
         self.assertEqual(ADMINISTRATION_COUNT + 8 + len(pairing_admin), len(admin))

@@ -32,6 +32,7 @@ history withholds all of that node's mail until a person repairs it.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -414,8 +415,29 @@ def _envelopes(root: FloatiRoot, node: str) -> List[dict]:
     frames = recipient_frames(root, node, read_only=True)
     retracted = {str(row.get("retracted_message_id")) for row in frames
                  if row.get("kind") == "message_retracted"}
-    return [row for row in frames if row.get("kind") == "message_envelope"
-            and row.get("recipient") == node and row.get("id") not in retracted]
+    local = [row for row in frames if row.get("kind") == "message_envelope"
+             and row.get("recipient") == node and row.get("id") not in retracted]
+    # R5.6: the decision candidates are the local envelopes plus the accepted remote items, as P.
+    from .cross_inbox import remote_envelopes
+    return local + remote_envelopes(root, node)
+
+
+@contextmanager
+def settled_decision(root: FloatiRoot, candidate) -> object:
+    """The cross journal's hold source: the exact settled rejection a remote accounting record names.
+
+    It is entered under the cross-journal lock and takes this node's ledger lock second,
+    the order R6.5 fixes for an operation that needs both.
+    """
+    node = validate_identifier(str(candidate.get("recipient")), "node")
+    relative = _relative(node)
+    path = root.resolve_relative(relative)
+    with _locked_path(path.with_name(path.name + ".lock"), exclusive=True,
+                      relative=relative.as_posix() + ".lock"):
+        rows, partial, _exists = _read(root, node)
+        yield None if partial else next(
+            (row for row in rows if row.get("id") == candidate.get("decision_id") and row.get("phase") == "rejected"),
+            None)
 
 
 def inbound_hold_projection(root: FloatiRoot, node: str, now: Optional[datetime] = None) -> dict:
@@ -715,7 +737,8 @@ def _complete_rows(root: FloatiRoot, node: str) -> List[dict]:
     return rows
 
 
-def _confirmed_append(root: FloatiRoot, node: str, verb: str, lines: List[str], decide) -> dict:
+def _confirmed_append(root: FloatiRoot, node: str, verb: str, lines: List[str], decide,
+                      recorded_line=None) -> dict:
     """Show the exact panel at the controlling terminal; append only on its code."""
     descriptor = _terminal()
     try:
@@ -730,24 +753,36 @@ def _confirmed_append(root: FloatiRoot, node: str, verb: str, lines: List[str], 
                                   remedy="Run the command again and type the code it shows.")
         rendered = hashlib.sha256(panel.encode("utf-8")).hexdigest()
         recorded = _append(root, node, lambda current: decide(current, rendered))
-        _say(descriptor, "Recorded " + recorded["phase"] + " " + recorded["id"] + ".\n")
+        line = None if recorded_line is None else recorded_line(recorded)
+        _say(descriptor, (line if line is not None else "Recorded " + recorded["phase"] + " " + recorded["id"] + ".")
+             + "\n")
         return recorded
     finally:
         os.close(descriptor)
 
 
 def decide_item(root: FloatiRoot, node: str, message_id: str, key: str, action: str,
-                *, cwd: Optional[Path] = None) -> dict:
+                *, cwd: Optional[Path] = None, open_peer=None) -> dict:
     if action not in DECISIONS:
         raise ProtocolRefusal("inbound_hold_decision_invalid", "a decision is approved or rejected")
     node = _require_node(root, node)
     _refuse_seat_context(root, cwd)
     rows = _complete_rows(root, node)
     matches = lambda row: row["phase"] == action and row["message_id"] == message_id
+    remote = message_id.startswith("rmsg-")
     prior = _replay(rows, key, matches)
     if prior is not None:
+        if remote:
+            _account_remote_rejection(root, node, prior, open_peer)
         return prior
-    message = next((row for row in _envelopes(root, node) if row.get("id") == message_id), None)
+    if remote:
+        # R6.5: fetch the exact accepted bytes P names and refuse what cannot be verified.
+        from .cross_inbox import stored, unverifiable
+        state, stored_row, message = stored(root, node, message_id)
+        if state == "unverifiable":
+            raise unverifiable(message_id)
+    else:
+        message = next((row for row in _envelopes(root, node) if row.get("id") == message_id), None)
     if message is None:
         raise ProtocolRefusal("inbound_hold_item_unknown", "no envelope to this node has that id",
                               remedy="List held items: " + shlex.join(
@@ -761,9 +796,15 @@ def decide_item(root: FloatiRoot, node: str, message_id: str, key: str, action: 
         raise ProtocolRefusal("inbound_hold_already_decided", "this item already has a decision",
                               remedy="A decision is final; replay it by its original key.")
     digest = envelope_digest(message)
+    shown = message
+    provenance = []
+    if remote:
+        from .cross_inbox import panel
+        provenance, shown = panel(stored_row, node)
     lines = [
         "Inbound hold " + hold_id + " is holding this item for " + node + ":",
-        json.dumps(message, ensure_ascii=True, sort_keys=True, indent=2),
+        *provenance,
+        json.dumps(shown, ensure_ascii=True, sort_keys=True, indent=2),
         "Envelope sha256 " + digest,
         ("Approving presents this item to " + node + " at its next presentation."
          if action == "approved" else "Rejecting means this item is never presented to " + node + "."),
@@ -779,11 +820,43 @@ def decide_item(root: FloatiRoot, node: str, message_id: str, key: str, action: 
         if _policy_from(current, 0).interval(message) != hold_id:
             raise ProtocolRefusal("inbound_hold_changed", "the hold changed while the item was shown",
                                   remedy="Run the command again to see the current hold.")
+        if remote:
+            # Refetch under the lock: the decision binds the bytes that were shown.
+            from .cross_inbox import stored, unverifiable
+            if stored(root, node, message_id)[2] != message:
+                raise unverifiable(message_id)
         return _row(root, node, action, key, hold_id=hold_id, message_id=message_id,
                     envelope_digest=digest, decided_at="now",
                     human_act={"channel": HUMAN_ACT_CHANNEL, "rendered_digest": rendered}), None
 
-    return _confirmed_append(root, node, "approve" if action == "approved" else "reject", lines, decide)
+    line = None
+    if remote and action == "rejected":
+        from .cross_inbox import rejected_line
+        line = lambda recorded: rejected_line(stored_row)
+    recorded = _confirmed_append(root, node, "approve" if action == "approved" else "reject", lines, decide,
+                                 recorded_line=line)
+    if remote:
+        _account_remote_rejection(root, node, recorded, open_peer)
+    return recorded
+
+
+def _account_remote_rejection(root: FloatiRoot, node: str, decision: dict, open_peer=None) -> None:
+    """Record a remote rejection in the cross journal; a replay of the decision retries it.
+
+    The hold ledger already withholds the item, so a refusal here (today: the closed gate)
+    changes nothing a person sees.
+    """
+    if decision.get("phase") != "rejected":
+        return
+    from .cross_inbox import account_rejection, stored
+    from .cross_optin import open_peer as default_open_peer
+    state, row, _ = stored(root, node, str(decision.get("message_id")))
+    if state != "verified":
+        return
+    try:
+        account_rejection((open_peer or default_open_peer)(root).journal, row, decision)
+    except (ProtocolRefusal, IntegrityFailure, DurabilityFailure, OSError):
+        return
 
 
 # ---------------------------------------------------------------------------

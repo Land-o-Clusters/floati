@@ -47,6 +47,24 @@ Bootstrap selects the installed uv-managed Python 3.12.13 and creates an
 isolated `.venv` from `scripts/agent-test-requirements.txt`. If Doctor finds
 an older environment, move `.venv` aside and run bootstrap again.
 
+### Durable record changes
+
+Every change to `floati/records.py` must pass the full validator
+differential on Linux before review. Run it from the worktree root with
+the base and candidate commits available locally.
+
+```sh
+.venv/bin/python -B scripts/validate_record_differential.py --base BASE_SHA --tip TIP_SHA
+```
+
+The tool records inputs from the base tests and fixtures, adds one-field
+mutations in both integrity modes, and checks canonical accepted values
+and exact refusal types and messages on both commits. Keep its commit
+IDs, outcome count, and exit status with the change evidence. An
+input-only capture may be replayed with `--seed-file` for an exact
+comparison across retries. The repository's sampled golden runs in
+unittest. Run the full comparison as a separate gate.
+
 ### T3 worktrees on the Harbor Mac
 
 Repository setup takes its test packages from the worktree lock. The host

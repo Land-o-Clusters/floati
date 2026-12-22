@@ -277,8 +277,16 @@ class SeatTeardownActivityTests(unittest.TestCase):
         self._git(self.repo, "push", "-u", "origin", "main")
 
     def _git(self, root, *args):
+        environment = fixed_git_environment("/usr/bin/git")
+        if (args == ("push", "-u", "origin", "main") and root == self.repo
+                and self._git(root, "remote", "get-url", "--push", "--all", "origin") == str(self.remote)):
+            environment["GIT_ALLOW_PROTOCOL"] = "file"
+        if (args[:1] == ("clone",) and root == self.repo and args in (
+                ("clone", str(self.remote), str(self.home / "projects/independent")),
+                ("clone", str(self.remote), str(self.home / "extra")))):
+            environment["GIT_ALLOW_PROTOCOL"] = "file"
         return subprocess.run(fixed_git_command("/usr/bin/git", root, args),
-                              env=fixed_git_environment("/usr/bin/git"),
+                              env=environment,
                               check=True, capture_output=True, text=True,
                               timeout=20).stdout.strip()
 

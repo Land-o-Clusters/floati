@@ -688,6 +688,15 @@ class UninstallWriter:
 
     def run(self) -> Dict[str, Any]:
         destination = self._destination()
+        if self.wake_sweep:
+            # NET-LAN-1b-ii: never strand a cross-machine listener. Refuse, dry run included, removing nothing.
+            from .cross_unit import uninstall_refusal
+
+            refusal = uninstall_refusal(
+                destination, (self.launch_agents_directory, self.user_units_directory)
+            )
+            if refusal is not None:
+                raise refusal
         entries, identities, metadata_receipt = self._load_manifest(destination)
         owned_paths = [entry["path"] for entry in entries]
         receipts = [*entries, metadata_receipt]

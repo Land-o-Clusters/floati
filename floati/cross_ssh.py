@@ -17,6 +17,7 @@ from .errors import ProtocolRefusal
 
 
 _SSH_EXECUTABLE = "/usr/bin/ssh"
+UNQUALIFIED = "The selected SSH client and mode have not been qualified."
 
 
 def _invalid():
@@ -253,8 +254,9 @@ class SshProcess:
 class SshRuntime:
     """Machine-local qualification for the installed client and isolated helper configuration."""
     qualify: object
+    unqualified_detail: str = UNQUALIFIED
 
     def open(self, target, *, bootstrap):
         if not callable(self.qualify) or self.qualify(_SSH_EXECUTABLE, target, bootstrap) is not True:
-            raise ProtocolRefusal("cross_runtime_unsupported", "The selected SSH client and mode have not been qualified.")
+            raise ProtocolRefusal("cross_runtime_unsupported", self.unqualified_detail)
         return SshProcess(target, bootstrap=bootstrap)

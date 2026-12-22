@@ -9,6 +9,7 @@ import re
 import select
 import signal
 import shutil
+import stat
 import sys
 import termios
 import tty
@@ -172,15 +173,15 @@ def _observer_directory_snapshot(root: Path, path: Path):
             try:
                 value = entry.stat(follow_symlinks=False)
             except FileNotFoundError:
-                if probe:
-                    continue  # A completed transient probe may vanish during the scan.
-                raise
+                # The directory watch is armed before this scan. A writer
+                # can already have renamed this entry into its final name.
+                continue
             entries.append((entry.name, value.st_dev, value.st_ino, value.st_mode,
                 value.st_uid, value.st_gid, value.st_size, value.st_mtime_ns, value.st_ctime_ns))
     return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, tuple(sorted(entries)))
 
 
-def _selected_watch_paths(root: Path, paths: tuple[Path, ...]) -> tuple[Path, ...]:
+def _selected_watch_paths(root: Path, paths: tuple[Path, ...], *, refuse_alias=False) -> tuple[Path, ...]:
     """Watch named inputs and their existing parents, never discover a tree."""
     selected = {root}
     for target in paths:
@@ -191,16 +192,33 @@ def _selected_watch_paths(root: Path, paths: tuple[Path, ...]) -> tuple[Path, ..
             target = target.parent
         for path in reversed(chain):
             if path.is_symlink():
+                # Stop at an unselected prefix. Only an explicitly selected
+                # input must itself be bound without following an alias.
+                if refuse_alias and path in paths:
+                    raise ProtocolRefusal("board_event_watch_unavailable",
+                                          BOARD_EVENT_WATCH_UNAVAILABLE_DETAIL)
                 break
             if path.exists():
                 selected.add(path)
     return tuple(selected)
 
 
+class _SelectedFileReplaced(OSError):
+    """Only a transition between two owned regular files admits a rebind."""
+
+
+def _check_selected_identity(opened, named):
+    if os.path.samestat(opened, named) and (
+            stat.S_ISREG(opened.st_mode) or stat.S_ISDIR(opened.st_mode)):
+        return
+    if (stat.S_ISREG(opened.st_mode) and stat.S_ISREG(named.st_mode)
+            and opened.st_uid == named.st_uid == os.getuid()):
+        raise _SelectedFileReplaced(errno.ESTALE, "selected watch path changed")
+    raise OSError(errno.ESTALE, "selected watch path changed")
+
+
 def _open_selected_watch_path(root: Path, path: Path) -> int:
     """Bind an input watch without following a substituted path component."""
-    import stat
-
     path.relative_to(root)
     parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     descriptor = None
@@ -215,9 +233,7 @@ def _open_selected_watch_path(root: Path, path: Path) -> int:
                              dir_fd=parent)
         opened = os.fstat(descriptor)
         named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-        if (not (stat.S_ISREG(opened.st_mode) or stat.S_ISDIR(opened.st_mode))
-                or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
-            raise OSError(errno.ESTALE, "selected watch path changed")
+        _check_selected_identity(opened, named)
         result, descriptor = descriptor, None
         return result
     finally:
@@ -227,9 +243,10 @@ def _open_selected_watch_path(root: Path, path: Path) -> int:
 
 
 class _KqueueBoardFilesystemWakeup:
-    def __init__(self, root: Path, *, paths=None) -> None:
+    def __init__(self, root: Path, *, paths=None, directories=()) -> None:
         self._root = root
         self._paths = paths
+        self._directories = directories
         self._queue = select.kqueue()
         self._descriptors: dict[Path, int] = {}
         self._closed = False
@@ -244,32 +261,7 @@ class _KqueueBoardFilesystemWakeup:
     def fileno(self) -> int:
         return self._queue.fileno()
 
-    def _refresh(self) -> None:
-        current = set(_board_watch_paths(self._root) if self._paths is None
-                      else _selected_watch_paths(self._root, self._paths))
-        if self._root not in current:
-            raise ProtocolRefusal(
-                "board_event_watch_unavailable",
-                BOARD_EVENT_WATCH_UNAVAILABLE_DETAIL,
-            )
-        for path in tuple(self._descriptors):
-            if path not in current:
-                self.coverage_lost = True
-                os.close(self._descriptors.pop(path))
-            elif self._paths is not None:
-                try:
-                    current_descriptor = _open_selected_watch_path(self._root, path)
-                    try:
-                        named = os.fstat(current_descriptor)
-                        watched = os.fstat(self._descriptors[path])
-                        if (named.st_dev, named.st_ino) != (watched.st_dev, watched.st_ino):
-                            self.coverage_lost = True
-                            os.close(self._descriptors.pop(path))
-                    finally:
-                        os.close(current_descriptor)
-                except OSError as exc:
-                    raise ProtocolRefusal("board_event_watch_unavailable",
-                                          BOARD_EVENT_WATCH_UNAVAILABLE_DETAIL) from exc
+    def _arm(self, descriptor: int) -> None:
         flags = (
             select.KQ_NOTE_WRITE
             | select.KQ_NOTE_EXTEND
@@ -279,39 +271,105 @@ class _KqueueBoardFilesystemWakeup:
             | select.KQ_NOTE_DELETE
             | select.KQ_NOTE_REVOKE
         )
-        for path in sorted(current - self._descriptors.keys()):
+        event = select.kevent(
+            descriptor,
+            filter=select.KQ_FILTER_VNODE,
+            flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+            fflags=flags,
+        )
+        try:
+            self._queue.control([event], 0, 0)
+        except OSError as exc:
+            # Even ENOENT from registration is a backend failure, distinct
+            # from a directory entry vanishing before open.
+            raise ProtocolRefusal("board_event_watch_unavailable",
+                                  BOARD_EVENT_WATCH_UNAVAILABLE_DETAIL) from exc
+
+    def _bind_selected(self, path: Path, directory: bool) -> bool:
+        """Return whether this drain saw a new binding or replacement."""
+        old = self._descriptors.get(path)
+        replaced = False
+        expected = stat.S_ISDIR if directory else stat.S_ISREG
+        for _ in range(3):
+            descriptor = None
             try:
-                descriptor = (os.open(path, getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_NONBLOCK)
-                              if self._paths is None else _open_selected_watch_path(self._root, path))
+                descriptor = _open_selected_watch_path(self._root, path)
+                opened = os.fstat(descriptor)
+                if not expected(opened.st_mode) or opened.st_uid != os.getuid():
+                    raise OSError(errno.EPERM, "invalid selected watch input")
+                if old is not None and os.path.samestat(os.fstat(old), opened):
+                    return replaced
+                self._arm(descriptor)
+                # A rename may also land between validation and EV_ADD.
+                named = path.lstat()
+                if named.st_uid != os.getuid():
+                    raise OSError(errno.EPERM, "invalid selected watch input")
+                _check_selected_identity(opened, named)
+                self._descriptors[path], descriptor = descriptor, None
+                if old is not None:
+                    os.close(old)
+                    if directory:
+                        self.coverage_lost = True
+                return True
+            except _SelectedFileReplaced:
+                if directory:
+                    raise
+                replaced = True
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+        # Parent vnodes are armed first. A replacement queues another
+        # directory event, so leave no stale file binding and yield now.
+        if old is not None:
+            os.close(self._descriptors.pop(path))
+        return True
+
+    def _refresh(self) -> bool:
+        current = set(_board_watch_paths(self._root) if self._paths is None
+                      else _selected_watch_paths(self._root, self._paths, refuse_alias=True))
+        if self._root not in current:
+            raise ProtocolRefusal(
+                "board_event_watch_unavailable",
+                BOARD_EVENT_WATCH_UNAVAILABLE_DETAIL,
+            )
+        changed = False
+        for path in self._descriptors.keys() - current:
+            self.coverage_lost = True
+            os.close(self._descriptors.pop(path))
+        if self._paths is not None:
+            directories = {self._root, *getattr(self, "_directories", ())}
+            for target in self._paths:
+                directories.update(target.parents)
+        pending = current if self._paths is not None else current - self._descriptors.keys()
+        for path in sorted(pending):
+            try:
+                if self._paths is not None:
+                    changed |= self._bind_selected(path, path in directories)
+                else:
+                    descriptor = os.open(path, getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_NONBLOCK)
+                    try:
+                        self._arm(descriptor)
+                    except BaseException:
+                        os.close(descriptor)
+                        raise
+                    self._descriptors[path] = descriptor
             except FileNotFoundError:
                 if self._paths is not None:
                     self.coverage_lost = True
+                    if path in self._descriptors:
+                        os.close(self._descriptors.pop(path))
                 continue
             except OSError as exc:
                 raise ProtocolRefusal(
                     "board_event_watch_unavailable",
                     BOARD_EVENT_WATCH_UNAVAILABLE_DETAIL,
                 ) from exc
-            event = select.kevent(
-                descriptor,
-                filter=select.KQ_FILTER_VNODE,
-                flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                fflags=flags,
-            )
-            try:
-                self._queue.control([event], 0, 0)
-            except OSError as exc:
-                os.close(descriptor)
-                raise ProtocolRefusal(
-                    "board_event_watch_unavailable",
-                    BOARD_EVENT_WATCH_UNAVAILABLE_DETAIL,
-                ) from exc
-            self._descriptors[path] = descriptor
         self._observer_snapshots = {
             path: _observer_directory_snapshot(self._root, path)
             for path in self._descriptors
             if _host_observer_directory(self._root, path) and path.is_dir()
         }
+        return changed
 
     def drain(self) -> bool:
         prior_observers = dict(getattr(self, "_observer_snapshots", {}))
@@ -328,6 +386,17 @@ class _KqueueBoardFilesystemWakeup:
             if event.fflags
             & (select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE | select.KQ_NOTE_REVOKE)
         }
+        # DELETE on the displaced vnode is normal for atomic replacement.
+        # Keep it for identity comparison. Missing paths still lose coverage.
+        displaced = {}
+        for event in events:
+            path = paths_by_descriptor.get(event.ident)
+            if (self._paths is not None and path in self._paths
+                    and event.fflags & select.KQ_NOTE_DELETE
+                    and not event.fflags & (select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE)
+                    and stat.S_ISREG(os.fstat(event.ident).st_mode)):
+                displaced[path] = event.ident
+                invalid.discard(event.ident)
         if invalid or any(getattr(event, "flags", 0) & select.KQ_EV_ERROR for event in events):
             self.coverage_lost = True
             changed = True
@@ -354,10 +423,14 @@ class _KqueueBoardFilesystemWakeup:
                 os.close(descriptor)
                 del self._descriptors[path]
         try:
-            self._refresh()
+            changed = self._refresh() or changed
         except (OSError, ProtocolRefusal):
             self.coverage_lost = True
             raise
+        for path, descriptor in displaced.items():
+            if self._descriptors.get(path) == descriptor:
+                self.coverage_lost = True
+                os.close(self._descriptors.pop(path))
         if self._paths is None and getattr(self, "_observer_snapshots", {}) != prior_observers:
             changed = True
         return changed
@@ -530,7 +603,7 @@ class _InotifyBoardFilesystemWakeup:
 class BoardFilesystemWakeup:
     """Selectable, timer-free durable-root change source for the live Board."""
 
-    def __init__(self, root: Path, *, _paths=None) -> None:
+    def __init__(self, root: Path, *, _paths=None, _directories=()) -> None:
         candidate = Path(root)
         try:
             resolved = candidate.resolve(strict=True)
@@ -550,7 +623,7 @@ class BoardFilesystemWakeup:
             )
         try:
             if hasattr(select, "kqueue"):
-                self._backend = _KqueueBoardFilesystemWakeup(resolved, paths=_paths)
+                self._backend = _KqueueBoardFilesystemWakeup(resolved, paths=_paths, directories=_directories)
             elif sys.platform.startswith("linux"):
                 self._backend = _InotifyBoardFilesystemWakeup(resolved, paths=_paths)
             else:

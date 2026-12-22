@@ -85,13 +85,14 @@ class WaiterLockRetryTests(unittest.TestCase):
             with self.assertRaises(BlockingIOError, msg="native fixture lock must remain held"):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def held_lock(self, relative, seconds=None, *, unlocked=None):
+    def held_lock(self, relative, seconds=None, *, unlocked=None, contended=None):
         """Hold until release; timed contention begins at a real failed probe."""
         path = self.root.resolve_relative(relative)
         path.parent.mkdir(parents=True, exist_ok=True)
         ready = threading.Event()
         release = threading.Event()
-        contended = threading.Event()
+        if contended is None:
+            contended = threading.Event()
         identity = []
         original_flock = fcntl.flock
 
@@ -360,26 +361,46 @@ class WaiterLockRetryTests(unittest.TestCase):
         self.assertIn("integrity refusal", json.loads(self.output.getvalue())["reason"])
 
     def test_cursor_native_peek_recovers_after_lock_release(self):
-        from floati.cursor_wait import run_cursor_stop_wait
+        from floati.waiter_lock_retry import WaiterLockWindow
         Registry(self.root).register("cursor-seat", "Cursor")
         self.workspace = self.base / "cursor-workspace"
         self.workspace.mkdir()
         arm_waiter_consent(self.root.path, self.workspace, "cursor-seat", "Cursor", 10, 3)
         envelope = EventLog(self.root).send("sender", "cursor-seat", "repo", "a" * 40,
                                             "docs/proof.md", "cursor mail")
-        self.held_lock("events.jsonl.lock", 1.35)
-        status = self.cursor_at(root=self.root.path, node="cursor-seat", runtime=Path.cwd(),
-            deadline_seconds=3, poll_seconds=0.02, hook_timeout_seconds=10,
-            payload={"status": "completed", "conversation_id": "cursor-session", "cwd": str(self.workspace)},
-            stdout=self.output, stderr=self.errors)
+        contended, unlocked = threading.Event(), threading.Event()
+        release = self.held_lock("events.jsonl.lock", unlocked=unlocked, contended=contended)
+        native_retry = WaiterLockWindow.retry
+        retries = []
+
+        def release_after_timeout(window, failure, *args, **kwargs):
+            # The advisory hint can fail immediately. Keep the holder until
+            # the full ledger read times out and unwinds to the native retry.
+            self.assertTrue(contended.is_set())
+            self.assertIsInstance(failure.__cause__, BlockingIOError)
+            self.assertEqual(3, window.deadline - window.started)
+            self.assertGreaterEqual(window.clock() - window.started, 1)
+            retries.append(failure.code)
+            release.set()
+            wait_event(unlocked, "Cursor event lock released before native retry")
+            return native_retry(window, failure, *args, **kwargs)
+
+        with self.lock_clock() as timing, mock.patch.object(
+                WaiterLockWindow, "retry", release_after_timeout):
+            status = self.invoke_cursor(self.workspace, clock=timing.clock, sleep=timing.sleep)
+        self.assertEqual(["ledger_lock_timeout"], retries)
+        self.assertLess(timing.clock(), 3)
         self.assertEqual(0, status)
+        self.assertEqual(1, len(self.output.getvalue().splitlines()), self.errors.getvalue())
         self.assertNotIn("unreadable", self.output.getvalue())
         self.assertIn("followup_message", json.loads(self.output.getvalue()))
         self.assertIn("inbox", json.loads(self.output.getvalue())["followup_message"])
+        self.assertIn(envelope["id"], json.loads(self.output.getvalue())["followup_message"])
         deliveries = read_records_snapshot(self.root, "receipts/deliveries/cursor-seat.jsonl",
                                             allowed_kinds=set(WAKE_HOLD_KINDS))
         self.assertEqual(1, len(deliveries))
         self.assertEqual([envelope["id"]], deliveries[0]["item_ids"])
+        self.assertIn(deliveries[0]["kind"], {"delivery_receipt", "delivered_unpresented"})
 
     def test_delayed_native_start_metadata_retains_original_expiry(self):
         unlocked = threading.Event()

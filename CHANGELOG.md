@@ -4,7 +4,34 @@ All notable changes to Floati are recorded here, by hand. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the rules in
 [RELEASING.md](RELEASING.md). Every release below names its receipt.
 
-## [Unreleased]
+## [0.2.4] — 2026-12-22
+
+Ledger contract: `c7.51`.
+
+Floati 2.0 cross-machine work continues behind the closed production gate: pairing, asks and answers between paired machines with receipts, the LAN listener, history pruning, and history usage in cross status. None of it is enabled in this release.
+
+<!-- DRAFT-OPUS 2026-12-08 -->
+
+### Added
+
+- **`floati node questions` lists open questions, including renewed waits, without acknowledging them.** [Ask tests](tests/test_net_ask_1.py) <!-- DRAFT-OPUS 2026-12-14 -->
+- **Remove Codex demo wiring with `floati setup --unwire` and keep your fleet records.** This works for demos created with 0.2.4 or later. [Setup tests](tests/test_net_setup.py) <!-- DRAFT-OPUS 2026-12-14 -->
+
+### Corrected
+
+- **Floati could report a confirmation as missing when it was there.** If Git cannot tell, Floati now says so. [Reconciliation tests](tests/test_effect_reconciliation_observer.py) <!-- DRAFT-OPUS 2026-12-22 -->
+- **Floati now keeps the work folder if it cannot check origin.** A failed check could put a clean folder with locally merged but unpushed work on the removal list. The default only lists folders. `--apply` removed them without asking again. [Tree retirement tests](tests/test_f2_row_tree_retire.py) <!-- DRAFT-OPUS 2026-12-22 -->
+- **Fleet updates now require Git to confirm that the source is detached.** Any Git error used to pass that check. [Fleet update tests](tests/test_fu1_g0.py) <!-- DRAFT-OPUS 2026-12-22 -->
+- **Floati has seven outbound paths, not five.** The 0.2.3 README left out the check of your own Git remote and the direct TCP client for cross-machine work, which installed commands refuse. In a partial clone, Git could also contact your remote during a local check. It no longer does. [Outbound tests](tests/test_truth_pin.py) · [Remote contact tests](tests/test_outbound_promises.py) <!-- DRAFT-OPUS 2026-12-22 -->
+
+### Changed
+
+- **Record validation is organized by record family.** 6,770 sampled cases are accepted or refused exactly as before. [Validator tests](tests/test_validate_record_golden.py) <!-- DRAFT-OPUS 2026-12-22 -->
+- **Waiting agents check for mail a little more cheaply.** On one quiet Linux machine, a repeat check took a median 9.81 ms against 11.71 ms for a direct read with Codex. Any code or binding change still forces a fresh read. [Waiter memo tests](tests/test_memo_key_closure.py) <!-- DRAFT-OPUS 2026-12-22 -->
+- **Committed wakes and their budget charges survive restarts.** [Wake tests](tests/test_wake_daemon.py) <!-- DRAFT-OPUS 2026-12-14 -->
+- **Doctor attributes session activity only to evidence it has validated.** [Doctor tests](tests/test_doctor_scope.py) <!-- DRAFT-OPUS 2026-12-14 -->
+- **Archive expiry is described once.** The guide, help and operations docs now agree on expiry and removal. See [how to prevent expiry or back up before removal](docs/AGENT-OPERATIONS.md#archive-retention). [Retention tests](tests/test_archive_retention.py) <!-- DRAFT-OPUS 2026-12-14 -->
+- **The quickstart and Linux guides say exactly what to use.** The quickstart names both identities; the Linux guides name the real work folder. [Quickstart tests](tests/test_quickstart_identity.py) <!-- DRAFT-OPUS 2026-12-14 -->
 
 ## [0.2.3] — 2026-12-02
 

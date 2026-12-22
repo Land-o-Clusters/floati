@@ -501,6 +501,21 @@ class CursorPresentationLedger:
         return Path("state/cursor-wait") / validate_identifier(node, "node") / "presentation-history.v1.json"
 
     def _memo_semantics(self):
+        if self._waiter_contract is None:
+            # Resolve the owners of imported holds, carried envelopes and
+            # native delivery suffixes before recording the first lineage.
+            # Loading these after _load would change its binding closure.
+            from . import (archive_survivor_sources, bridge_publication,
+                cursor_prefix, epoch_teardown, presenter_liveness, seat_teardown_prefix)
+            # deepcopy lazily installs __slotnames__ on these classes. Prime
+            # that metadata where supported, keeping it visible to the key.
+            import copyreg
+            from .wake_hold import WakeItemState
+            from .epoch_prefix import _ArchivePrefixProjection
+            slotnames = getattr(copyreg, "_slotnames", None)
+            if slotnames is not None:
+                slotnames(WakeItemState)
+                slotnames(_ArchivePrefixProjection)
         from .memo_key_closure import projection_binding_snapshot
         from .epoch_carry import ArchiveProofResolver
         from .epoch_prefix import _projection_contract
@@ -548,16 +563,17 @@ class CursorPresentationLedger:
 
     def _memo_inputs_unchanged(self, node):
         try:
-            contract = self._memo_semantics()
-            if self._waiter_contract != contract:
-                self._discard_waiter_admission()
-                self._waiter_contract = contract
             memo = self._load_memo
             lineage = self._admission_lineage
             if lineage is None or lineage[0] != node:
                 self._discard_waiter_admission()
                 return False
+            # Dependencies end with a live semantic read, after every
+            # physical check. Compare that same contract before any reuse.
             current = self._memo_dependencies(node)
+            if self._waiter_contract != current[0]:
+                self._discard_waiter_admission()
+                return False
             if memo is not None and memo[0] == node and memo[1] == current:
                 return True
             if lineage[1] == current or self._monotone_input_growth(lineage[1], current):
@@ -1331,9 +1347,9 @@ class CursorPresentationLedger:
                     # Source-only lineage is not permission to skip _load. It
                     # permits supported suffix extension after first witness
                     # creation, whose native readback is deliberately physical.
+                    self._waiter_contract = dependencies[0]
                     self._admission_lineage = node, dependencies, self._current_physical_sources(node)
                 if dependencies is not None and self._load_admission_matches(admission_before, dependencies, node):
-                    self._waiter_contract = dependencies[0]
                     self._load_memo = node, dependencies, loaded
                     self._waiter_completed_load = (node, dependencies, _clone_native(loaded),
                         self._current_physical_sources(node), self._history_cache[0], archives)
@@ -1529,11 +1545,19 @@ class CursorPresentationLedger:
         from . import cut_prefix, jsonl
         from .bus_epoch import observe_epoch_roll_state
         if ((self._epoch_resolver is not None and self._epoch_resolver.frozen is not None)
-                or not (self.root.tenant_home / cut_prefix.cache_name()).is_dir()
-                or observe_epoch_roll_state(self.root)["classification"] != "absent"):
+                or not (self.root.tenant_home / cut_prefix.cache_name()).is_dir()):
             return None
         relative = cut_prefix.RELATIVE
         identity = self._coordinate_identity(relative)
+        # certified_source always declines a roll head. If this is still
+        # the admitted rolled file, go directly to _load, which rechecks
+        # the entire lineage (including archives and current semantics).
+        memo = self._load_memo
+        if (memo is not None and memo[0] == node and memo[1][2]
+                and memo[1][1][0] == (str(relative), identity)):
+            return None
+        if observe_epoch_roll_state(self.root)["classification"] != "absent":
+            return None
         path, _ = self._paths._path(relative)
         _, coordinate = jsonl._lock_beside(path, relative)
         events = cut_prefix.certified_source(self.root, node,

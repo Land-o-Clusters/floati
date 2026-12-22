@@ -5,6 +5,7 @@ from __future__ import annotations
 from tests.readiness import wait_until
 
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -15,6 +16,13 @@ from floati.adapters.headless_template import HarnessProfile, HeadlessProfileAda
 from floati.worker_errors import WorkerAdapterFailure
 from tests.temp_roots import REAL_TEMP_ROOT
 from tests.test_headless_worker_protocol import headless_adapter_types
+
+
+# spawn() takes one deadline for workspace setup (git init) and the provider.
+# Tests state the provider's own time at drive(), so this only bounds setup.
+# It exceeds the silent provider's 10 s elapsed bound, so that bound cannot be
+# met by waiting out the spawn deadline instead of drive's.
+SETUP_SECONDS = 30
 
 
 class AdhocStage2TemplateTests(unittest.TestCase):
@@ -35,7 +43,7 @@ class AdhocStage2TemplateTests(unittest.TestCase):
             if any(getattr(adapter, method) is not getattr(HeadlessProfileAdapter, method)
                    for method in transport))]
 
-    def spawn(self, adapter_type, body, *, duration=5, isolate=True):
+    def spawn(self, adapter_type, body, *, isolate=True):
         label = adapter_type.__name__
         script = self.directory / (label + ".py")
         script.write_text(body, encoding="utf-8")
@@ -45,21 +53,55 @@ class AdhocStage2TemplateTests(unittest.TestCase):
         self.addCleanup(adapter.cancel)
         item = {"id": "work-" + label, "workspace": str(self.parent / ("work-" + label)),
                 "title": "disposable bound probe"}
-        handle = adapter.spawn(item, deadline_seconds=duration)
+        handle = adapter.spawn(item, deadline_seconds=SETUP_SECONDS)
         return adapter, handle
 
-    def test_silent_native_provider_cannot_wait_past_its_deadline(self):
+    def git_on_path(self, body):
+        # An executable `git` first on PATH, found the way the product finds it.
+        tools = self.directory / "tools"
+        tools.mkdir()
+        shim = tools / "git"
+        shim.write_text("#!/usr/bin/python3\nimport os, sys, time\n" + body, encoding="utf-8")
+        shim.chmod(0o700)
+        return mock.patch.dict(os.environ,
+            {"PATH": str(tools) + os.pathsep + os.environ.get("PATH", os.defpath)})
+
+    def assert_silent_provider_is_cut_off(self, adapter_type):
         # A blocking stdout read would wait for the provider's sleep instead.
+        adapter, handle = self.spawn(adapter_type, "import time\ntime.sleep(30)\n")
+        started = time.monotonic()
+        with self.assertRaises(WorkerAdapterFailure) as caught:
+            adapter.drive(handle, deadline_seconds=0.25)
+        self.assertEqual("deadline_exceeded", caught.exception.code)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIsNotNone(handle.process.returncode)
+
+    def test_silent_native_provider_cannot_wait_past_its_deadline(self):
         for adapter_type in self.population():
             with self.subTest(adapter=adapter_type.__name__):
-                adapter, handle = self.spawn(adapter_type,
-                    "import time\ntime.sleep(30)\n", duration=0.25)
-                started = time.monotonic()
-                with self.assertRaises(WorkerAdapterFailure) as caught:
-                    adapter.drive(handle, deadline_seconds=0.25)
-                self.assertEqual("deadline_exceeded", caught.exception.code)
-                self.assertLess(time.monotonic() - started, 10)
-                self.assertIsNotNone(handle.process.returncode)
+                self.assert_silent_provider_is_cut_off(adapter_type)
+
+    def test_slow_workspace_setup_does_not_spend_the_provider_deadline(self):
+        # git init alone now takes longer than the provider's whole 0.25 s.
+        real_git = shutil.which("git")
+        calls = self.directory / "slow-git-calls"
+        record = f"open({str(calls)!r}, 'a').write('x')\n"
+        resume = f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n"
+        with self.git_on_path(record + "time.sleep(0.5)\n" + resume):
+            for adapter_type in self.population():
+                with self.subTest(adapter=adapter_type.__name__):
+                    self.assert_silent_provider_is_cut_off(adapter_type)
+        # Without this, a product that stopped using PATH would skip the delay.
+        self.assertGreaterEqual(len(calls.read_text()), len(self.population()))
+
+    def test_failing_git_in_setup_is_still_reported_as_a_git_failure(self):
+        with self.git_on_path("sys.stderr.write('fatal: planted\\n')\nsys.exit(128)\n"):
+            for adapter_type in self.population():
+                with self.subTest(adapter=adapter_type.__name__):
+                    with self.assertRaises(WorkerAdapterFailure) as caught:
+                        self.spawn(adapter_type, "raise SystemExit(0)\n")
+                    self.assertEqual("git_finalize_failed", caught.exception.code)
+                    self.assertEqual("fatal: planted", caught.exception.detail)
 
     def test_stderr_overflow_cannot_be_a_success_or_unbounded_evidence(self):
         # Success-shaped stdout cannot hide a separate stderr byte overflow.

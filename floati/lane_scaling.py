@@ -17,7 +17,7 @@ from .admin_registry import RegistryAdminBackend
 from .bus_epoch import shared_epoch_operation
 from .errors import ProtocolRefusal
 from .events import EventLog
-from .git_process import GIT_MAINTENANCE_OPTIONS
+from .git_process import GIT_MAINTENANCE_OPTIONS, LOCAL_GIT_ENV
 from .ids import uuid7_hex
 from .jsonl import read_records_snapshot, transact, transact_records
 from .worktree_safety import require_worktree_commits_referenced
@@ -591,6 +591,7 @@ class LaneScalingService:
                 text=True,
                 timeout=5,
                 env={
+                    **LOCAL_GIT_ENV,
                     "PATH": "/usr/bin:/bin", "HOME": "/var/empty", "LANG": "C",
                     "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",

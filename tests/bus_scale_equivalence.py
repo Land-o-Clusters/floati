@@ -399,14 +399,16 @@ def _status(result, root, workspace, begin, end, canonical, notes):
     canonical_snapshot, canonical_mode = projection._snapshot(canonical)
     from floati.fleet_presence import presence_status
     presence = presence_status(root)
+    from tests.bus_scale_commands import status_live_reads
+    live = status_live_reads(root)  # The reviewed status amendment: projected on read, never cached.
     expected = {"status_schema_version": 1, "kind": "fleet_status",
                 "root": str(root.path), "tenant_id": root.tenant_id,
                 "mode": own_mode, **own_snapshot, "scope": scope.evidence(),
-                "fleet_presence": presence}
+                "fleet_presence": presence, **live}
     projected = {"status_schema_version": 1, "kind": "fleet_status",
                  "root": str(root.path), "tenant_id": root.tenant_id,
                  "mode": canonical_mode, **canonical_snapshot, "scope": scope.evidence(),
-                 "fleet_presence": presence}
+                 "fleet_presence": presence, **live}
     _check(evidence, expected, "full status snapshot")
     clocks = {("observed_at",)}
     for index, _node in enumerate(own_snapshot["nodes"]):

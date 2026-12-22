@@ -274,6 +274,13 @@ def git(cwd, *arguments):
     from floati.git_process import fixed_git_command, fixed_git_environment
 
     environment = fixed_git_environment("/usr/bin/git")
+    if arguments == ("clone", str(cwd / "origin.git"), str(cwd / "seat/repo")):
+        environment["GIT_ALLOW_PROTOCOL"] = "file"
+    if (arguments == ("push", "--set-upstream", "origin", "main")
+            and cwd == cwd.parent.parent / "seat/repo"
+            and git(cwd, "remote", "get-url", "--push", "--all", "origin")
+            == str(cwd.parent.parent / "origin.git")):
+        environment["GIT_ALLOW_PROTOCOL"] = "file"
     environment.update({"HOME": os.environ["HOME"],
         "GIT_AUTHOR_NAME": "Floati scratch demonstration",
         "GIT_AUTHOR_EMAIL": "scratch@example.invalid",

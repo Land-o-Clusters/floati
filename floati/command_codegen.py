@@ -8,6 +8,8 @@ from __future__ import annotations
 import argparse
 import json
 import pprint
+import sys
+from itertools import groupby
 from pathlib import Path
 
 BEGIN = '<!-- BEGIN GENERATED COMMAND TABLE -->'
@@ -32,8 +34,9 @@ def _registry(parser):
 
 
 def _formatter():
-    # Width is fixed: neither terminal dimensions nor COLUMNS affect artifacts.
-    return argparse.HelpFormatter('floati', width=10000)
+    # Neither terminal dimensions nor Python 3.14's color defaults belong in artifacts.
+    options = {'color': False} if sys.version_info >= (3, 14) else {}
+    return argparse.HelpFormatter(prog='', width=10000, **options)
 
 
 def _invocation(action):
@@ -51,8 +54,19 @@ def _arguments(parser):
 
 
 def _grammar(parser, include_children=True):
-    arguments = _formatter()._format_actions_usage(_arguments(parser), parser._mutually_exclusive_groups)
-    children = []
+    # A single usage render moves all options ahead of positionals. Render
+    # consecutive runs in declaration order, keeping exclusive groups intact.
+    groups = parser._mutually_exclusive_groups
+    membership = {action: group for group in groups for action in group._group_actions}
+
+    def run_key(action):
+        return membership.get(action, bool(action.option_strings))
+
+    parts = []
+    for _, run in groupby(_arguments(parser), key=run_key):
+        formatter = _formatter()
+        formatter.add_usage(None, list(run), groups, prefix='')
+        parts.append(formatter.format_help().strip())
     if include_children:
         for action in parser._actions:
             if isinstance(action, argparse._SubParsersAction):
@@ -60,8 +74,8 @@ def _grammar(parser, include_children=True):
                          if getattr(child, 'floati_public', True)]
                 if names:
                     choices = '{' + '|'.join(names) + '}'
-                    children.append(choices if action.required else '[' + choices + ']')
-    return ' '.join(part for part in (arguments, *children) if part)
+                    parts.append(choices if action.required else '[' + choices + ']')
+    return ' '.join(filter(None, parts))
 
 
 def _synopsis(topic, current, chain):
@@ -98,6 +112,8 @@ def help_pages(parser):
             raise ValueError('help metadata has unregistered options for ' + topic + ': ' + ', '.join(sorted(stale_options)))
         details = []
         for action in actions:
+            if action.help is argparse.SUPPRESS:
+                continue
             invocation = _invocation(action)
             qualifiers = []
             if action.required:

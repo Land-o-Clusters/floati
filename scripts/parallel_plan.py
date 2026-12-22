@@ -375,7 +375,17 @@ def reconcile(census: dict, plan: dict, results: list[dict]) -> dict:
     return aggregate
 
 
-def reconcile_shards(reports, count, head, *, plan_only=False):
+def _shard_python(report):
+    # Runner paths and kernel builds may differ between independent VMs.
+    identity = _mapping(report.get("interpreter"), "shard interpreter")
+    implementation = _string(identity.get("implementation"), "interpreter implementation")
+    version = _string(identity.get("version"), "interpreter version").partition(" ")[0]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("invalid shard interpreter version")
+    return implementation, version
+
+
+def reconcile_shards(reports, count, head, *, plan_only=False, python_version=None):
     """Verify independent discovery and the exact multiset of native callbacks."""
     if len(reports) != count or count < 1:
         raise ValueError("missing or extra shard receipt")
@@ -393,7 +403,13 @@ def reconcile_shards(reports, count, head, *, plan_only=False):
     source = reports[0]["source"]
     if source["head"] != head:
         raise ValueError("unexpected source commit")
+    python = _shard_python(reports[0])
+    if python_version is not None:
+        version = python[1]
+        if python[0] != "cpython" or python_version not in (version, version.rsplit(".", 1)[0]):
+            raise ValueError("unexpected shard interpreter")
     indices, selected, started, stopped, rows = [], [], [], [], []
+    units, classes = [], []
     for report in reports:
         shard = report["shard"]
         indices.append(shard["index"])
@@ -402,22 +418,37 @@ def reconcile_shards(reports, count, head, *, plan_only=False):
             raise ValueError("shards disagree on source or full discovery")
         if report["status"] != ("planned" if plan_only else "complete"):
             raise ValueError("incomplete shard")
-        if not report["cleanup"]["successful"]:
+        if report["cleanup"]["successful"] is not True:
             raise ValueError("shard cleanup failed")
-        ids = report["census"]["ids"]
+        if _shard_python(report) != python:
+            raise ValueError("shards disagree on interpreter")
+        census = report["census"]
+        ids = census["ids"]
         selected.extend(ids)
         successful = report["successful"]
-        if not plan_only:
-            result = reconcile(report["census"], report["plan"], report["results"])
-            if result["successful"] != successful or result != report["aggregate"]:
+        if plan_only:
+            validate_plan(census, report["plan"])
+        else:
+            result = reconcile(census, report["plan"], report["results"])
+            if result["successful"] is not successful or result != report["aggregate"]:
                 raise ValueError("shard verdict disagrees with worker results")
             started.extend(result["started_ids"])
             stopped.extend(result["stopped_ids"])
+        for record in [census, *report["results"]]:
+            if record.get("source") != source:
+                raise ValueError("shard source mismatch within receipt")
+            if record.get("interpreter") != report["interpreter"]:
+                raise ValueError("shard interpreter mismatch within receipt")
+        for unit in census["units"]:
+            units.append(unit["key"])
+            classes.extend(unit["classes"])
         rows.append({"index": shard["index"], "count": len(ids),
                      "successful": successful, "wall_seconds": report["wall_seconds"],
                      "estimates": report.get("estimates")})
     _same_multiset(range(1, count + 1), indices, "shard index")
     _same_multiset(full, selected, "selected shard ID")
+    if len(set(units)) != len(units) or len(set(classes)) != len(classes):
+        raise ValueError("split fixture across shards")
     if not plan_only:
         _same_multiset(full, started, "started shard ID")
         _same_multiset(full, stopped, "stopped shard ID")

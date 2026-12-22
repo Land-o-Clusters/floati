@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
+from floati.workflow_runner_fence import load_workflow
+
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+HISTORY_CHECK = (
+    'set -euo pipefail\n'
+    'test "$(git rev-parse --is-shallow-repository)" = false || '
+    '{ echo "Full Git history required. Use fetch-depth 0." >&2; exit 1; }'
+)
 EXPECTED_TAXONOMY = (
     "area:board",
     "area:bus",
@@ -116,6 +124,60 @@ class PublicRepositoryHygieneTests(unittest.TestCase):
         self.assertTrue((REPOSITORY_ROOT / "CONTRIBUTING.md").is_file())
         self.assertTrue((REPOSITORY_ROOT / "SECURITY.md").is_file())
 
+    def test_writer_jobs_check_full_history_before_the_suite(self) -> None:
+        workflows = REPOSITORY_ROOT / ".github/workflows"
+        checked = set()
+        for path in sorted(workflows.iterdir()):
+            if path.suffix not in (".yml", ".yaml"):
+                continue
+            jobs = load_workflow(path.read_text(encoding="utf-8"))["jobs"]
+            for name, job in jobs.items():
+                steps = job.get("steps", [])
+                for index, step in enumerate(steps):
+                    run = step.get("run", "")
+                    if "-m floati.selftest" not in run and "test-parallel.py run" not in run:
+                        continue
+                    checked.add((path.name, name))
+                    with self.subTest(workflow=path.name, job=name, step=index):
+                        directory = step.get("working-directory", ".")
+                        checkouts = [
+                            i for i, earlier in enumerate(steps[:index])
+                            if earlier.get("uses", "").startswith("actions/checkout@")
+                            and earlier.get("with", {}).get("path", ".") == directory
+                        ]
+                        self.assertTrue(checkouts, f"missing checkout for {directory}")
+                        checkout = steps[checkouts[-1]]
+                        self.assertNotIn("if", checkout)
+                        depth = checkout.get("with", {}).get("fetch-depth")
+                        self.assertEqual("0", str(depth), "writer requires fetch-depth 0")
+                        guards = [
+                            earlier for earlier in steps[checkouts[-1] + 1:index]
+                            if earlier.get("working-directory", ".") == directory
+                            and earlier.get("run", "").strip() == HISTORY_CHECK
+                        ]
+                        self.assertEqual(1, len(guards), "missing full-history preflight")
+                        self.assertNotIn("if", guards[0])
+                        self.assertFalse(guards[0].get("continue-on-error", False))
+                        self.assertEqual("bash", guards[0].get("shell"))
+        self.assertIn(("release-gate.yml", "full-selftest"), checked)
+
+    def test_history_check_accepts_only_a_complete_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            full, shallow = root / "full", root / "shallow"
+            git = ["/usr/bin/git", "-c", "user.name=Test", "-c", "user.email=test@example.org"]
+            subprocess.run([*git, "init", "-q", full], check=True)
+            for message in ("base", "tip"):
+                subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", message],
+                               cwd=full, check=True)
+            subprocess.run([*git, "clone", "-q", "--no-local", "--depth=1", full, shallow],
+                           check=True)
+            for directory, success in ((full, True), (shallow, False), (root, False)):
+                with self.subTest(directory=directory.name):
+                    result = subprocess.run(["bash", "-c", HISTORY_CHECK], cwd=directory,
+                                            capture_output=True, text=True)
+                    self.assertEqual(success, result.returncode == 0, result.stderr)
+
     def test_release_gate_runs_full_selftest_and_public_fences(self) -> None:
         """Dropping a platform or allowing fence success without selftest is rejected.
 
@@ -151,13 +213,14 @@ class PublicRepositoryHygieneTests(unittest.TestCase):
         self.assertEqual({"PYTHONDONTWRITEBYTECODE": "1"}, selftest["env"])
         self.assertEqual(
             [
-                {"uses": "actions/checkout@v4"},
+                {"uses": "actions/checkout@v4", "with": {"fetch-depth": 0}},
                 {"uses": "actions/setup-python@v5", "with": {"python-version": "3.9"}},
             ],
             [step for step in selftest["steps"] if "uses" in step],
         )
         self.assertEqual(
             [
+                HISTORY_CHECK,
                 'set -euo pipefail\npython3 -m pip install --disable-pip-version-check --quiet pillow jsonschema\nif [ "${RUNNER_OS}" = "Linux" ]; then\n  sudo apt-get update -qq\n  sudo apt-get install -y -qq minisign\nelse\n  brew install minisign\nfi\nminisign -v',
                 'python3 -m floati.selftest',
             ],

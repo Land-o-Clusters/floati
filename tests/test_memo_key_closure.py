@@ -28,6 +28,132 @@ def _values(snapshot):
 
 
 class MemoKeyClosureTests(unittest.TestCase):
+    def test_watched_code_change_readmits_native_load(self):
+        from pathlib import Path
+        import tempfile
+        from floati.cursor_presentations import CursorPresentationLedger
+        from tests import probe_waiter_projection_memo as probe
+        from tests.temp_roots import REAL_TEMP_ROOT
+
+        # A watched leaf keeps the snapshot lookup roots, the function
+        # object and the method binding identical throughout the swap.
+        def refusing_load(self, node, *, materialize=True):
+            raise RuntimeError("changed native load")
+
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary:
+            fixture = probe.NativeFixture(Path(temporary) / "watched", "codex")
+            fixture.seed_rolled()
+            expected = probe.wire(fixture.select())
+            admitted = fixture.plane._load_memo
+            self.assertIsNotNone(admitted)
+            self.assertEqual(probe.wire(fixture.select()), expected)
+            self.assertIs(fixture.plane._load_memo, admitted)
+            load = CursorPresentationLedger._load_native
+            code = load.__code__
+            try:
+                load.__code__ = refusing_load.__code__
+                self.assertIs(CursorPresentationLedger._load_native, load)
+                with self.assertRaisesRegex(RuntimeError, "changed native load"):
+                    fixture.select()
+                self.assertIsNone(fixture.plane._load_memo)
+                with self.assertRaisesRegex(RuntimeError, "changed native load"):
+                    fixture.select(native=True)
+            finally:
+                load.__code__ = code
+            self.assertEqual(probe.wire(fixture.select()), expected)
+
+    def test_warm_callable_and_descriptor_mutations(self):
+        module = _module("floati.memo_callable", """
+def make():
+    cell = 1
+    def leaf(arg=2, *, kw=3): return cell + arg + kw
+    return leaf
+leaf = make()
+def other(*args): return 0
+class Holder:
+    method = staticmethod(leaf)
+    field = property(leaf, leaf, leaf)
+def root(): return Holder.method()
+""")
+        leaf = module.leaf
+        method = vars(module.Holder)["method"]
+        field = module.Holder.field
+        cases = (
+            ("defaults", lambda: setattr(leaf, "__defaults__", (4,))),
+            ("kwdefaults", lambda: setattr(leaf, "__kwdefaults__", {"kw": 5})),
+            ("cell", lambda: setattr(leaf.__closure__[0], "cell_contents", 6)),
+            ("descriptor", lambda: method.__init__(module.other)),
+            ("getter", lambda: field.__init__(module.other, leaf, leaf)),
+            ("setter", lambda: field.__init__(module.other, module.other, leaf)),
+            ("deleter", lambda: field.__init__(module.other, module.other, module.other)),
+            ("function module", lambda: setattr(leaf, "__module__", "outside")),
+        )
+        self._assert_warm_mutations(module, cases)
+
+    def test_warm_container_mutations(self):
+        module = _module("floati.memo_containers", """
+TABLE = {"a": 1}
+ITEMS = [1]
+KINDS = {"a", "b"}
+def root(): return TABLE, ITEMS, KINDS
+""")
+        cases = (
+            ("map key", lambda: module.TABLE.update(b=module.TABLE.pop("a"))),
+            ("map value", lambda: module.TABLE.update(b=2)),
+            ("map size", lambda: module.TABLE.update(c=3)),
+            ("list item", lambda: module.ITEMS.__setitem__(0, 2)),
+            ("list size", lambda: module.ITEMS.append(3)),
+            ("set size", lambda: module.KINDS.remove("a")),
+            ("set member", lambda: module.KINDS.symmetric_difference_update({"b", "c"})),
+        )
+        self._assert_warm_mutations(module, cases)
+
+    def _assert_warm_mutations(self, module, cases):
+        for guard, mutate in cases:
+            with self.subTest(guard=guard):
+                before = binding_snapshot([module.root])
+                self.assertTrue(binding_snapshot([module.root]) is before, "expected a warm hit")
+                mutate()
+                self.assertTrue(binding_snapshot([module.root]) != before, guard)
+
+    def test_warm_class_discovery(self):
+        module = _module("floati.memo_classes", """
+class Left: rule = "left"
+class Right: rule = "right"
+class Watched(Left): own = 1
+def root(): return Watched.rule
+""")
+        watched = module.Watched
+        watched.__module__ = "outside"
+        before = binding_snapshot([module.root])
+        watched.__module__ = module.__name__
+        owned = binding_snapshot([module.root])
+        self.assertTrue(owned != before, "class module")
+        watched.__qualname__ = "Renamed"
+        self.assertTrue(binding_snapshot([module.root]) != owned, "qualified name")
+        watched.__qualname__ = "Watched"
+        self.assertEqual(binding_snapshot([module.root]), owned)
+        self.assertEqual(module.root(), "left")
+        watched.__bases__ = (module.Right,)
+        self.assertEqual(module.root(), "right")
+        self.assertTrue(binding_snapshot([module.root]) != owned, "method resolution order")
+
+    def test_detached_namespace_drops_the_old_import_edge(self):
+        owner = types.ModuleType("floati.memo_alias_owner")
+        owner.RULE = "first"
+        consumer = _module("floati.memo_alias_consumer", 'def root(): return ALIAS["RULE"]')
+        consumer.ALIAS = vars(owner)
+        with patch.dict(sys.modules, {owner.__name__: owner}):
+            original = binding_snapshot([consumer.root])
+            self.assertIn(("global", owner.__name__, "RULE"), dict(original))
+            del sys.modules[owner.__name__]
+            detached = binding_snapshot([consumer.root])
+            self.assertTrue(detached != original)
+            self.assertFalse(("unresolved", owner.__name__) in dict(detached),
+                "detached alias still treated as an import")
+            owner.RULE = "second"
+            self.assertTrue(binding_snapshot([consumer.root]) != detached)
+
     def test_indirect_namespace_bindings_keep_semantic_changes_visible(self):
         sources = {
             "container": 'ALIASES = [None]\ndef root(): return ALIASES[0]["RULE"]',

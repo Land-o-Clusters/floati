@@ -16,7 +16,7 @@ from typing import Dict, Mapping, Optional, Sequence
 from . import mail_summary, send_prefix
 from .errors import ProtocolRefusal
 from .events import EventLog
-from .git_process import GIT_MAINTENANCE_OPTIONS
+from .git_process import GIT_MAINTENANCE_OPTIONS, LOCAL_GIT_ENV
 from .ids import uuid7_hex
 from .jsonl import append_record
 from .worktree_safety import require_worktree_commits_referenced
@@ -169,7 +169,7 @@ class DeliveryVerifier:
                 capture_output=True,
                 check=False,
                 timeout=self._remaining(deadline),
-                env=self._environment(),
+                env={**self._environment(), **LOCAL_GIT_ENV},
             )
         except subprocess.TimeoutExpired as exc:
             raise _Unrunnable(
@@ -222,7 +222,8 @@ class DeliveryVerifier:
         if exists.returncode != 0:
             raise _Unrunnable(
                 "sha_absent",
-                f"run git fetch --all in {repository}, then send a corrected or newly banked claim",
+                f"commit unavailable locally, possibly not fetched. Run git fetch --all in {repository}, "
+                "then verify the commit and send a corrected or newly banked claim",
             )
         banked = self._git(
             repository,

@@ -22,6 +22,7 @@ from floati.fleet_presence import presence_status
 from floati.jsonl import MAX_LEDGER_BYTES
 from floati.projection import FleetProjection
 from floati.root import FloatiRoot
+from tests.bus_scale_commands import status_live_reads
 from tests.bus_scale_durable import normalize_durable_delta as _normalize_durable_delta, normalize_timing_delta
 from tests.bus_scale_wait_effects import normalize_wait_delta
 
@@ -193,6 +194,9 @@ def _validate(home, stdout_artifact):
     scope = CommandScope(root=str(root.path), tenant=root.tenant_id, root_source="explicit")
     _native_fields(evidence.get("scope"), scope.evidence(), "stdout scope")
     _equal(evidence.get("fleet_presence"), presence_status(root), "live fleet presence")
+    live = status_live_reads(root)  # The reviewed status amendment: projected on read, never cached.
+    for key, value in live.items():
+        _equal(evidence.get(key), value, "live " + key)
     nodes = evidence.get("nodes")
     if type(nodes) is not list or not nodes:
         raise ValueError("status clock has no native node testimony")
@@ -214,6 +218,8 @@ def _validate(home, stdout_artifact):
     del returned["scope"]
     del returned["installer_shadow"]
     del returned["fleet_presence"]
+    for key in live:
+        del returned[key]
     returned["status_schema_version"] = 0
     _equal(cached, returned, "complete cached/stdout semantic artifact")
     # All reads above must refer to the same retained cache/source generation.

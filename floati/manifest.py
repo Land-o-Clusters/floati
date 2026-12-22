@@ -291,7 +291,7 @@ def _verify_manifest_document(
 
 
 def _staged_manifest_and_digests(root: Path, git_executable: str) -> tuple[Optional[bytes], Dict[str, str]]:
-    environment = fixed_git_environment(git_executable, local_only=True)
+    environment = fixed_git_environment(git_executable)
     # Partial commits can supply a temporary index. Use the one Git passed
     # to this hook, including when the checkout itself is a linked worktree.
     if "GIT_INDEX_FILE" in os.environ:

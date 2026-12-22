@@ -495,8 +495,20 @@ class LifecyclePromptTests(unittest.TestCase):
         optin_names = {"cross", "cross-disable", "cross-enable", "disable", "enable"}
         ssh_names = {"endpoint", "pair", "cross-endpoint", "cross-pair", "cross-pair-relay"}
         pairing_names = {"cross-pair-show", "cross-pair-join", "join"}
-        self.assertTrue(optin_names | ssh_names | pairing_names <= reserved)
-        reserved = reserved - pairing_names
+        # Installed pairing reserves cross-status, cross-unpair and unpair; status was already reserved.
+        installed_pairing_names = {"cross-status", "cross-unpair", "unpair"}
+        # The installed LAN listener (NET-LAN-1b) reserves cross-listen and listen.
+        listener_names = {"cross-listen", "listen"}
+        # NET-CROSS-PRUNE-1 reserves cross-prune and prune (counted at the wave-3 composition).
+        prune_names = {"cross-prune", "prune"}
+        qualification_names = {"cross-qualify-ssh", "qualify-ssh"}
+        self.assertTrue(qualification_names <= reserved)
+        reserved = reserved - qualification_names
+        self.assertTrue(optin_names | ssh_names | pairing_names | installed_pairing_names | listener_names
+                        | prune_names <= reserved)
+        question_names = {"questions", "node-questions"}
+        self.assertTrue(question_names <= reserved)
+        reserved = reserved - pairing_names - question_names - installed_pairing_names - listener_names - prune_names
         self.assertEqual(len(reserved - ssh_names), 310, sorted(reserved - ssh_names))
         self.assertEqual(len(reserved - optin_names - ssh_names), 305,
                          sorted(reserved - optin_names - ssh_names))

@@ -46,9 +46,6 @@ _CHECKING_CACHE = set()
 _CALLABLE_CACHE = {}
 _PROPERTY_CACHE = {}
 _IMPORT_CACHE = {}
-_REF_CACHE = {}
-_DESCRIPTOR_CACHE = {}
-_STRUCTURE_CACHE = {}
 _NAMESPACE_CACHE = {}
 _FLAT_CACHE = object()
 _EMPTY_CELL = ("empty-cell",)
@@ -213,7 +210,8 @@ def _freeze_function(original, fn, seen, namespaces):
     kw = fn.__kwdefaults__
     closure = fn.__closure__
     cached = _CALLABLE_CACHE.get(marker)
-    if cached is not None and cached[0] is defaults and cached[1] is kw and cached[2] is closure:
+    if (cached is not None and cached[0] is defaults and cached[1] is kw and cached[2] is closure
+            and cached[3][-2] is fn and cached[3][-1] is fn.__code__):
         if (
             kw is None
             and closure is None
@@ -246,7 +244,7 @@ def _freeze_function(original, fn, seen, namespaces):
         cell_token = tuple(cells)
     else:
         cell_token = None
-    token = ("callable", original, frozen_defaults, frozen_kw, cell_token)
+    token = ("callable", original, frozen_defaults, frozen_kw, cell_token, fn, fn.__code__)
     _CALLABLE_CACHE[marker] = (defaults, kw, closure, token, frozen_defaults, frozen_kw, cell_token)
     return token
 
@@ -305,35 +303,128 @@ def _bound_function(value, seen=None):
     return _bound_function(wrapped, seen)
 
 
-def _live_stamp(globals_dict):
-    module_name = globals_dict.get("__name__")
-    stamped = []
-    for key, value in globals_dict.items():
-        if _skipped_name(key):
-            continue
-        unwrapped = _unwrap(value)
-        if not (isinstance(value, (types.ModuleType, type))
-                or isinstance(unwrapped, types.FunctionType)
-                or _module_namespace(value) is not None):
-            continue
-        extra = ()
-        if isinstance(value, type) and getattr(value, "__module__", None) == module_name:
-            extra = tuple(
-                (attr, id(raw)) for attr, raw in value.__dict__.items() if not _skipped_name(attr)
-            )
-        stamped.append((key, id(value), extra))
-    return tuple(stamped)
+class _ModuleBindings:
+    """One module's discovery and frozen rows, with a live check for every edge.
 
+    Keep references, not hashes or ids. A shallow map copy alone would miss
+    mutations below a default, a property or a nested grammar container.
+    Record the mutable parts once and check them in tight loops on reuse.
+    """
 
-def _cached_refs(globals_dict):
-    stamp = _live_stamp(globals_dict)
-    marker = id(globals_dict)
-    cached = _REF_CACHE.get(marker)
-    if cached is not None and cached[0] == stamp:
-        return cached[1], cached[2]
-    refs, failed = _compute_refs(globals_dict)
-    _REF_CACHE[marker] = (stamp, refs, failed)
-    return refs, failed
+    def __init__(self, namespace):
+        self.namespace = namespace
+        self.maps = []
+        self.sequences = []
+        self.sets = []
+        self.functions = []
+        self.descriptors = []
+        self.properties = []
+        self.cells = []
+        self.classes = []
+        self.aliases = []
+        self.rows = None
+        seen = set()
+        self._bindings(namespace, seen)
+        self.refs, self.failed = _compute_refs(namespace)
+
+    def _bindings(self, mapping, seen):
+        items = tuple(mapping.items())
+        self.maps.append((mapping, items))
+        for name, value in items:
+            if not _skipped_name(name):
+                self._watch(value, seen)
+
+    def _watch(self, value, seen):
+        if id(value) in seen:
+            return
+        seen.add(id(value))
+        if isinstance(value, type):
+            self.classes.append((value, value.__module__, value.__qualname__, value.__mro__))
+            if value.__module__ == self.namespace.get("__name__"):
+                self._bindings(vars(value), seen)
+        elif isinstance(value, property):
+            self.properties.append((value, value.fget, value.fset, value.fdel))
+            for accessor in (value.fget, value.fset, value.fdel):
+                self._watch(accessor, seen)
+        elif isinstance(value, (staticmethod, classmethod, types.MethodType)):
+            self.descriptors.append((value, value.__func__))
+            self._watch(value.__func__, seen)
+        elif isinstance(value, types.FunctionType):
+            self.functions.append((value, value.__module__, value.__code__,
+                                   value.__defaults__, value.__kwdefaults__))
+            self._watch(value.__defaults__, seen)
+            self._watch(value.__kwdefaults__, seen)
+            for cell in value.__closure__ or ():
+                try:
+                    current = cell.cell_contents
+                except ValueError:
+                    current = _EMPTY_CELL
+                self.cells.append((cell, current))
+                self._watch(current, seen)
+        elif isinstance(value, dict):
+            owner = _module_namespace(value)
+            if owner is not None:
+                # Such aliases are safe only while the owner is itself
+                # checked in this closure. Otherwise _freeze walks the dict.
+                self.aliases.append((owner.__name__, value))
+                return
+            items = tuple(value.items())
+            self.maps.append((value, items))
+            for key, child in items:
+                self._watch(key, seen)
+                self._watch(child, seen)
+        elif isinstance(value, (tuple, list, set)):
+            items = tuple(value)
+            if isinstance(value, list):
+                self.sequences.append((value, items))
+            elif isinstance(value, set):
+                self.sets.append((value, {id(item): item for item in items}))
+            for child in items:
+                self._watch(child, seen)
+
+    def unchanged(self):
+        for mapping, items in self.maps:
+            if len(mapping) != len(items):
+                return False
+            for (key, value), (old_key, old_value) in zip(mapping.items(), items):
+                if key is not old_key or value is not old_value:
+                    return False
+        for sequence, items in self.sequences:
+            if len(sequence) != len(items):
+                return False
+            for value, old in zip(sequence, items):
+                if value is not old:
+                    return False
+        for values, members in self.sets:
+            if len(values) != len(members):
+                return False
+            for value in values:
+                if id(value) not in members:
+                    return False
+        for cls, module, name, mro in self.classes:
+            if cls.__module__ != module or cls.__qualname__ != name or cls.__mro__ is not mro:
+                return False
+        for fn, module, code, defaults, kw in self.functions:
+            if (fn.__module__ is not module or fn.__code__ is not code
+                    or fn.__defaults__ is not defaults or fn.__kwdefaults__ is not kw):
+                return False
+        for descriptor, function in self.descriptors:
+            if descriptor.__func__ is not function:
+                return False
+        for prop, get, set_, delete in self.properties:
+            if prop.fget is not get or prop.fset is not set_ or prop.fdel is not delete:
+                return False
+        for cell, previous in self.cells:
+            try:
+                current = cell.cell_contents
+            except ValueError:
+                current = _EMPTY_CELL
+            if current is not previous:
+                return False
+        for name, namespace in self.aliases:
+            if getattr(sys.modules.get(name), "__dict__", None) is not namespace:
+                return False
+        return True
 
 
 def _compute_refs(globals_dict):
@@ -559,7 +650,8 @@ def _child_module(prefix, child):
     return False
 
 
-def _closure(root_globals, incomplete):
+def _closure(root_globals, incomplete, previous):
+    plans = {}
     namespaces = {}
     unresolved = set()
     seen = set()
@@ -587,10 +679,13 @@ def _closure(root_globals, incomplete):
                 continue
             seen.add(id(globals_dict))
             namespaces[name] = globals_dict
-            refs, failed = _cached_refs(globals_dict)
-            if failed:
+            plan = previous.get(name)
+            if plan is None or plan.namespace is not globals_dict or not plan.unchanged():
+                plan = _ModuleBindings(globals_dict)
+            plans[name] = plan
+            if plan.failed:
                 over = True
-            for ref in refs:
+            for ref in plan.refs:
                 if ref in namespaces or ref in unresolved:
                     continue
                 loaded = sys.modules.get(ref)
@@ -603,123 +698,24 @@ def _closure(root_globals, incomplete):
         # not loaded yet stays unresolved; the next snapshot includes it once
         # ordinary execution has loaded it.
         break
-    return namespaces, tuple(sorted(unresolved))
+    return plans, namespaces, tuple(sorted(unresolved))
 
 
-def _name_stamp(globals_dict):
-    module_name = globals_dict.get("__name__")
-    stamped = []
-    for key, value in globals_dict.items():
+def _module_rows(name, plan, namespaces):
+    recorded = set()
+    for key, value in plan.namespace.items():
         if _skipped_name(key):
             continue
-        if isinstance(value, type) and getattr(value, "__module__", None) == module_name:
-            attrs = tuple(attr for attr in value.__dict__ if not _skipped_name(attr))
-            stamped.append((key, attrs))
-        else:
-            stamped.append(key)
-    return tuple(stamped)
-
-
-def _descriptor_tuple(namespaces, unresolved):
-    stamp = (
-        tuple((name, _name_stamp(namespaces[name])) for name in sorted(namespaces)),
-        unresolved,
-    )
-    cached = _DESCRIPTOR_CACHE.get(stamp)
-    if cached is not None:
-        return cached
-    recorded = set()
-    for module_name, globals_dict in namespaces.items():
-        defined = globals_dict.get("__name__")
-        for name, value in globals_dict.items():
-            if _skipped_name(name):
-                continue
-            recorded.add(("global", module_name, name))
-            if isinstance(value, type) and getattr(value, "__module__", None) == defined:
-                qualname = value.__qualname__
-                for attr in value.__dict__:
-                    if _skipped_name(attr):
-                        continue
-                    recorded.add(("attr", module_name, qualname, attr))
-    for name in unresolved:
-        recorded.add(("unresolved", name))
-    descriptors = tuple(sorted(recorded, key=_order))
-    _DESCRIPTOR_CACHE[stamp] = descriptors
-    return descriptors
-
-
-def _loaded_floati_sig():
-    count = 0
-    sig = 0
-    for key, loaded in sys.modules.items():
-        if isinstance(key, str) and (key == "floati" or key.startswith("floati.")):
-            count += 1
-            sig ^= hash(key) ^ id(loaded)
-    return count, sig
-
-
-def _name_skipped(name):
-    return (
-        name in _SKIP_NAMES
-        or name == "_CACHE"
-        or (isinstance(name, str) and name.endswith("_CACHE"))
-    )
-
-
-def _globals_sig(globals_dict):
-    """Order-independent signature of the names and callable identities in one module.
-
-    Keyword defaults and container contents are not part of the signature. The
-    value read still sees those. A new name, or a replaced function or class,
-    changes the signature so discovery runs again.
-    """
-    sig = len(globals_dict)
-    module_name = globals_dict.get("__name__")
-    for key, value in globals_dict.items():
-        if _name_skipped(key):
-            continue
-        sig ^= hash(key)
-        kind = type(value)
-        if _module_namespace(value) is not None:
-            sig ^= id(value)
-        if kind is types.ModuleType or kind is type or kind is types.FunctionType or kind is types.MethodType or kind is staticmethod or kind is classmethod:
-            sig ^= id(value)
-        if kind is type and getattr(value, "__module__", None) == module_name:
-            for attr, raw in value.__dict__.items():
-                if _name_skipped(attr):
-                    continue
-                sig ^= hash(attr)
-                raw_kind = type(raw)
-                if raw_kind is type or raw_kind is types.FunctionType or raw_kind is types.MethodType or raw_kind is staticmethod or raw_kind is classmethod or raw_kind is types.ModuleType:
-                    sig ^= id(raw)
-    return sig
-
-
-def _reuse_closure(code_key, root_globals, incomplete):
-    if incomplete:
-        return None
-    loaded_sig = _loaded_floati_sig()
-    root_ids = tuple(sorted(id(item) for item in root_globals))
-    held = _STRUCTURE_CACHE.get(code_key)
-    if held is None or held[0] != loaded_sig or held[1] != root_ids:
-        return None
-    namespaces, sigs = held[2], held[5]
-    for name, globals_dict in namespaces.items():
-        if _globals_sig(globals_dict) != sigs.get(name):
-            return None
-    return held
-
-
-def _store_closure(code_key, root_globals, namespaces, unresolved, descriptors):
-    sigs = {name: _globals_sig(globals_dict) for name, globals_dict in namespaces.items()}
-    _STRUCTURE_CACHE[code_key] = (
-        _loaded_floati_sig(),
-        tuple(sorted(id(item) for item in root_globals)),
-        namespaces,
-        unresolved,
-        descriptors,
-        sigs,
-    )
+        recorded.add(("global", name, key))
+        if isinstance(value, type) and getattr(value, "__module__", None) == name:
+            for attr in vars(value):
+                if not _skipped_name(attr):
+                    recorded.add(("attr", name, value.__qualname__, attr))
+    rows = tuple((key, _read(key, namespaces)) for key in sorted(recorded, key=_order))
+    # Reassigning __bases__ changes inherited bindings while the class and
+    # every entry in its own namespace can stay identical. Keep the MRO
+    # captured during discovery so the rebuilt key differs in that case.
+    return rows + ((("classes", name), tuple(plan.classes)),)
 
 
 def _root_globals(functions):
@@ -759,30 +755,37 @@ def binding_snapshot(roots):
                 standins.append((index, root))
     root_globals, incomplete = _root_globals(functions)
     code_key = tuple(sorted(id(function.__code__) for function in functions))
-    held = _reuse_closure(code_key, root_globals, incomplete)
-    if held is None:
-        namespaces, unresolved = _closure(root_globals, incomplete)
-        descriptors = _descriptor_tuple(namespaces, unresolved)
-        _store_closure(code_key, root_globals, namespaces, unresolved, descriptors)
-    else:
-        namespaces, unresolved, descriptors = held[2], held[3], held[4]
-    width = len(descriptors) + len(standins)
-    previous = _SNAPSHOT_CACHE.get(code_key)
-    if previous is not None and previous[0] == descriptors and len(previous[1]) == width:
-        cached = previous[1]
-        for index, descriptor in enumerate(descriptors):
-            if _read(descriptor, namespaces) is not cached[index][1]:
+    previous, missing, snapshot = _SNAPSHOT_CACHE.get(code_key, ({}, None, None))
+    plans, namespaces, unresolved = _closure(root_globals, incomplete, previous)
+    unchanged = missing == unresolved and len(plans) == len(previous)
+    for name, plan in plans.items():
+        if plan is not previous.get(name) or plan.rows is None:
+            unchanged = False
+        for alias, mapping in plan.aliases:
+            if namespaces.get(alias) is not mapping:
+                # The namespace is an indirect container here, so every
+                # binding (including otherwise excluded names) must be read.
+                plan.rows = None
+                unchanged = False
                 break
-        else:
-            for offset, (_index, root) in enumerate(standins):
-                if cached[len(descriptors) + offset][1] is not root:
-                    break
+    if not unchanged:
+        rows = []
+        for name in sorted(plans):
+            plan = plans[name]
+            if plan.rows is None:
+                frozen = _module_rows(name, plan, namespaces)
+                if all(namespaces.get(alias) is value for alias, value in plan.aliases):
+                    plan.rows = frozen
             else:
-                return cached
-    snapshot = tuple((descriptor, _read(descriptor, namespaces)) for descriptor in descriptors)
+                frozen = plan.rows
+            rows.extend(frozen)
+        for name in unresolved:
+            descriptor = ("unresolved", name)
+            rows.append((descriptor, _read(descriptor, namespaces)))
+        snapshot = tuple(rows)
+        _SNAPSHOT_CACHE[code_key] = (plans, unresolved, snapshot)
     if standins:
-        snapshot = snapshot + tuple((("root", index), root) for index, root in standins)
-    _SNAPSHOT_CACHE[code_key] = (descriptors, snapshot)
+        return snapshot + tuple((("root", index), root) for index, root in standins)
     return snapshot
 
 

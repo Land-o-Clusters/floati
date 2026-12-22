@@ -29,6 +29,7 @@ import stat
 import os
 import re
 import secrets
+import shlex
 import sys
 import threading
 from contextlib import ExitStack, contextmanager
@@ -62,6 +63,8 @@ from .cross_dial import DIAL_FAILURES, DirectBind, SshRelay, grant_target, missi
 from .cross_records import pair_seen_record, priced_frame, validate_pair_activation, validate_pair_revocation
 from .cross_reserve import (
     obligations,
+    _apply,
+    ControlState,
     CONTROL_BUDGET,
     CONTROL_KINDS,
     CONTROLLER_KINDS,
@@ -83,6 +86,7 @@ from .cross_reserve import (
     retained,
     trust_head,
 )
+from .copy import register
 from .errors import IntegrityFailure, ProtocolRefusal
 from .framing import FrameError, decode_frames, encode_frame
 from .jsonl import _durability_failure, _locked_path
@@ -108,12 +112,33 @@ BALLAST = "closeout.ballast"
 BALLAST_INVENTORY = "closeout.ballast.inventory"
 BALLAST_BYTES = 1024 * 1024
 _BALLAST_HEADER = b"floati-cross-ballast-v2\0"
+_BALLAST_REPIN = ".closeout.ballast.inventory.repin"
+_RESTORED = "cross_enable_inventory_unproved, when only the reserve file's identity moved; DRAFT-OPUS 2026-12-14"
+_RESTORED_DETAIL = register(
+    "cross.restore.ballast.detail",
+    "This folder was restored or copied, so Floati cannot confirm its cross-machine reserve file.",
+    _RESTORED + " (detail)",
+)
+_RESTORED_REMEDY = register(
+    "cross.restore.ballast.remedy",
+    "Run floati cross status --root {root} --repair to check it again, "
+    "or floati cross disable --root {root} to turn cross-machine off.",
+    _RESTORED + " (remedy)",
+)
 _TEARDOWN_PLAN = "closeout.inventory"
 _ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _TEARDOWN_CHECKS = {"unit_absent", "unit_not_loadable", "no_listener", "no_live_endpoint"}
+_TEARDOWN_LAST = ("configuration",)
 _SENDER_KINDS = {"remote_outbound", "remote_attempt", "remote_transport_attempt"}
 MAX_RECORD_BYTES = 65536
 MAX_SEQUENCE = 2**53
+# FLOATI-20-JOURNAL-COLD-1: "these exact bytes passed this validator", reused across processes. A cache, not a
+# record: written only by a class-L or class-M exclusive writer, never synced, ignored on any mismatch.
+_MARKER = "journal.validated"
+_MARKER_FORMAT = "floati-cross-validated-v1"
+_VALIDATING = ("cross_journal", "cross_delivery", "cross_records", "cross_attended", "cross_gate", "cross_dial",
+               "cross_coordinates", "cross_reserve", "cross_anchor", "framing")
+_VALIDATOR: List[Optional[str]] = []
 
 _JOURNAL_FILE = re.compile(r"journal-g([1-9][0-9]{0,8})\.jsonl\Z")
 _TEMPORARY = re.compile(r"\.journal\.commit(\.seal)?\.tmp\Z")
@@ -129,6 +154,26 @@ _COMPACTION_FIELDS = frozenset({
 })
 
 KNOWN_KINDS = CONTROL_KINDS | DATA_KINDS | CONTROLLER_KINDS
+
+
+def _validator_digest() -> Optional[str]:
+    """SHA-256 over the source of every module that validates journal records: other code, another digest.
+
+    None when a source cannot be read; then no marker is written or trusted.
+    """
+    if not _VALIDATOR:
+        import importlib
+
+        hasher = hashlib.sha256()
+        try:
+            for name in _VALIDATING:
+                source = Path(importlib.import_module("." + name, __package__).__file__).read_bytes()
+                hasher.update(len(name).to_bytes(4, "big") + name.encode() + len(source).to_bytes(8, "big") + source)
+        except (OSError, TypeError, ImportError):
+            _VALIDATOR.append(None)
+        else:
+            _VALIDATOR.append(hasher.hexdigest())
+    return _VALIDATOR[0]
 
 
 def _sha256(data: bytes) -> str:
@@ -300,6 +345,44 @@ class Storage:
                 self.fcntl_call(descriptor, getattr(fcntl, "F_FULLFSYNC", 51))
             except OSError:
                 self._full_sync_failures += 1
+
+
+# The prune refusals' remedies (copy accepted 2026-12-14). `cross_pair_installed` registers the same words as
+# copy rows; a test keeps the two homes byte-equal, since this module does not import the copy module.
+PRUNE_ARCHIVE_EXISTS_REMEDY = "Choose a new file name."
+PRUNE_ARCHIVE_INVALID_REMEDY = "Name a file in an existing folder outside Floati's cross-machine folder."
+PRUNE_PAIR_UNKNOWN_REMEDY = "floati cross status --root ROOT lists the pairs this machine holds."
+
+
+class NamedArchive:
+    """The person's archive file for a prune (`CrossJournal.named_archive`): its folder pinned by descriptor, the
+    file created exclusively in it at the first append and written only through that descriptor."""
+
+    def __init__(self, folder: int, name: str) -> None:
+        self.folder, self.name, self.descriptor = folder, name, None
+
+    def append(self, data: bytes) -> None:
+        if self.descriptor is None:
+            try:
+                self.descriptor = os.open(self.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                          0o600, dir_fd=self.folder)
+            except FileExistsError:
+                raise ProtocolRefusal("cross_prune_archive_exists", "the named archive already exists",
+                                      remedy=PRUNE_ARCHIVE_EXISTS_REMEDY) from None
+        Storage._write_all(self.descriptor, data)
+        for descriptor in (self.descriptor, self.folder):
+            os.fsync(descriptor)
+            if Storage.full_sync:  # As Storage.sync: the full flush on Darwin, after fsync.
+                try:
+                    fcntl.fcntl(descriptor, getattr(fcntl, "F_FULLFSYNC", 51))
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        for descriptor in (self.descriptor, self.folder):
+            if descriptor is not None:
+                os.close(descriptor)
+        self.descriptor = self.folder = None
 
 
 @dataclass(frozen=True)
@@ -485,17 +568,31 @@ def verify_prefix(data: bytes, journal_id: str) -> Tuple[List[Dict[str, object]]
     Pure: it reads nothing and writes nothing, so every reader can use it.
     """
 
+    records, head, _, _ = _verify_frames(data, journal_id)
+    return records, head
+
+
+def _verify_frames(data: bytes, journal_id: str, resume=None):
+    """Verify `data`, which follows `resume = (count, head, seen, activations, trust)` when given.
+
+    The resumed state must come from a full verification of the `count`
+    records before `data`; this function never reads them again, and it adds
+    to `seen` and `activations` in place. It returns `data`'s own records,
+    the head, each record's frame size and the trust coordinate of the whole.
+    """
     if data and not data.endswith(b"\n"):
         raise _corrupt("the committed prefix does not end at a frame boundary")
     try:
         decoded = decode_frames(data)
     except FrameError as exc:
         raise _corrupt(exc.detail) from exc
-    head = genesis_head(journal_id)
+    if resume is None:
+        count, head, seen, activations, trust = 0, genesis_head(journal_id), set(), {}, None
+    else:
+        count, head, seen, activations, trust = resume
     records: List[Dict[str, object]] = []
-    seen = set()
-    activations = {}
-    for index, (record, line) in enumerate(zip(decoded, data.split(b"\n")), start=1):
+    sizes: List[int] = []
+    for index, (record, line) in enumerate(zip(decoded, data.split(b"\n")), start=count + 1):
         if not isinstance(record, dict) or encode_frame(record) != line + b"\n":
             raise _corrupt(f"frame {index} is not one canonical object")
         if type(record.get("seq")) is not int or record["seq"] != index or record.get("prev") != head:
@@ -553,9 +650,303 @@ def verify_prefix(data: bytes, journal_id: str) -> Tuple[List[Dict[str, object]]
                 raise _corrupt("the attended pair revocation is malformed") from exc
         seen.add(record.get("id"))
         records.append(record)
+        sizes.append(len(line) + 1)
         head = line_digest(line)
-    trust_coordinate(records)
-    return records, head
+    trust = trust_coordinate(records) if resume is None else _trust_after(trust, records)
+    return records, head, sizes, trust
+
+
+def _trust_after(previous, rows):
+    """`trust_coordinate(prefix + rows)`, given `previous = trust_coordinate(prefix)` of a verified prefix.
+
+    The fold restarts at the last ordered checkpoint, so a checkpoint carrying
+    `previous` stands for the prefix exactly: every coordinate a fold yields
+    passes the checkpoint's own checks (its count is at least 1, because the
+    `enable_started` row that opens it is itself a step), and the prefix's
+    rows were checked when it was verified.
+    """
+    if previous is None:
+        return trust_coordinate(rows)
+    enable_id, epoch, count, head = previous
+    seed = {"kind": "cross_trust_checkpoint", "schema_version": 1, "enable_id": enable_id,
+            "enable_generation": epoch, "trust_count": count, "trust_head": head}
+    return trust_coordinate([seed, *rows])
+
+
+class _Frozen(dict):
+    """A verified record the in-process cache shares: a change in place raises.
+
+    `copy`, `deepcopy` and `pickle` give plain, mutable copies.
+    """
+
+    __slots__ = ()
+
+    def _refuse(self, *args, **kwargs):
+        raise TypeError("a verified cross-journal record is shared and cannot change in place")
+
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _refuse
+
+    def __copy__(self):
+        return dict(self)
+
+    def __deepcopy__(self, memo):
+        return _thaw(self)
+
+    def __reduce_ex__(self, protocol):
+        return dict, (_thaw(self),)
+
+
+class _FrozenList(list):
+    """A list the cache shares, inside a record or as a view of records; see `_Frozen`."""
+
+    __slots__ = ()
+    _refuse = _Frozen._refuse
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = _refuse
+    append = clear = extend = insert = pop = remove = reverse = sort = _refuse
+
+    def __copy__(self):
+        return list(self)
+
+    def __deepcopy__(self, memo):
+        return _thaw(self)
+
+    def __reduce_ex__(self, protocol):
+        return list, (_thaw(self),)
+
+
+def _freeze(value):
+    if isinstance(value, dict):
+        return _Frozen((key, _freeze(member)) for key, member in value.items())
+    if isinstance(value, list):
+        return _FrozenList(_freeze(member) for member in value)
+    return value
+
+
+def _thaw(value):
+    if isinstance(value, dict):
+        return {key: _thaw(member) for key, member in value.items()}
+    if isinstance(value, list):
+        return [_thaw(member) for member in value]
+    return value
+
+
+def _state_copy(state: ControlState) -> ControlState:
+    """A projection a caller may change: `ControlState.copy`, with each pair body copied too."""
+    copied = state.copy()
+    copied.active_pairs = {pair: dict(body) for pair, body in state.active_pairs.items()}
+    copied.pair_history = {key: dict(body) for key, body in state.pair_history.items()}
+    return copied
+
+
+class _Records(_FrozenList):
+    """The cache's shared view of one verified prefix: its frozen records, and what it knows about them."""
+
+    def __init__(self, prefix):
+        super().__init__(prefix.rows)
+        self.prefix = prefix
+        self.head, self.trust, self.start = prefix.head, prefix.trust, prefix.start
+
+
+class _SenderScope:
+    """`_verify_sender_coverage` for one sender scope, with the rows it covered."""
+
+    def __init__(self, through, floor, live, replay, count):
+        self.through, self.floor, self.live, self.replay, self.count = through, floor, live, replay, count
+        self.unsettled = any(row["result"] is None for row in replay.values())
+
+    def advance(self, rows, scope) -> bool:
+        """Cover the rows appended since; False unless each is outside the scope or a fresh, next outbound."""
+        for row in rows[self.through:]:
+            kind = row["kind"]
+            if kind == "remote_outbound" and row.get("schema_version") != 2:
+                return False  # Any legacy outbound decides the scope's verdict in full.
+            if (kind not in {"remote_outbound", "remote_sender_replay", "cross_sender_floor"}
+                or (row.get("enable_id"), row.get("enable_generation"), row.get("pair_id"), row.get("direction"))
+                != scope):
+                continue
+            if kind != "remote_outbound":
+                return False
+            key = row["envelope"]["sender_node"], row["idempotency_key"]
+            if key in self.live or key in self.replay or row["delivery_seq"] != self.floor + self.count + 1:
+                return False
+            self.live[key] = row
+            self.count += 1
+        self.through = len(rows)
+        return True
+
+
+class _Prefix:
+    """The longest prefix of one journal file this process has verified, and what it derived from it.
+
+    In process only, never persisted. Each record is frozen when it is
+    verified and then shared through `view`, which only the allocation path
+    reads. The trust coordinate, the id index and the last `enable_started`
+    advance with each verified suffix; the control projection and each sender
+    scope advance lazily, over rows they have not seen. A lock serializes every
+    change, because a reader on another thread may hold a view of this prefix.
+    """
+
+    def __init__(self, key, journal_id):
+        self.key = key
+        # The verified bytes: `data` from the last full read, then each tail verified since, in order.
+        self.data, self.tails, self.length = b"", [], 0
+        self.held = None  # The exclusive hold that last compared the whole file with these bytes.
+        self.head = genesis_head(journal_id)
+        self.seen, self.activations, self.trust = set(), {}, None
+        self.rows, self.sizes, self.ids, self.start = [], [], {}, None
+        self.state, self.projected, self.senders = ControlState(), 0, {}
+        self.lock, self.buffer = threading.Lock(), None
+        # SHA-256 of exactly the verified bytes, kept running; `marked` rows are covered by the marker on disk.
+        self.hasher, self.marked = hashlib.sha256(), 0
+        self.view = _Records(self)
+
+    def trust_validated(self, prefix: bytes, journal_id: str, marker: Mapping[str, object]) -> bool:
+        """Load bytes a marker says this validator already validated: decoded, without the structural checks.
+
+        The caller has proved the bytes hash to the marker's digest. The trust fold still runs, and the head and
+        count must equal the marker's. False, or a raised refusal, means: validate these bytes in full.
+        """
+        with self.lock:
+            try:
+                records = decode_frames(prefix)
+            except FrameError:
+                return False
+            lines = prefix.split(b"\n")[:-1]
+            if len(records) != len(lines) or not all(isinstance(record, dict) for record in records):
+                return False
+            for record, line in zip(records, lines):
+                self.seen.add(record.get("id"))
+                if record.get("kind") == "cross_pair_active" and record.get("schema_version") != 0:
+                    self.activations[record.get("id")] = semantic(record)
+                row = _freeze(record)
+                self.rows.append(row)
+                self.ids[row.get("id")] = row
+                if row.get("phase") == "enable_started":
+                    self.start = row
+                self.sizes.append(len(line) + 1)
+            self.trust = trust_coordinate(records)
+            self.head = line_digest(lines[-1]) if lines else self.head
+            self.data, self.length = prefix, len(prefix)
+            self.hasher = hashlib.sha256(prefix)
+            self.marked = len(self.rows)
+            self.view = _Records(self)
+            return self.head == marker.get("head_sha256") and len(self.rows) == marker.get("through_seq")
+
+    def marker(self, name: str) -> Optional[Dict[str, object]]:
+        """The marker body for these verified bytes, or None when the marker on disk already covers them."""
+        with self.lock:
+            if len(self.rows) <= self.marked:
+                return None
+            journal_id, device, inode = self.key
+            return {"format": _MARKER_FORMAT, "journal_file": name, "journal_id": journal_id,
+                    "dev": device, "ino": inode, "byte_length": self.length, "through_seq": len(self.rows),
+                    "head_sha256": self.head, "prefix_sha256": self.hasher.hexdigest(),
+                    "validator_sha256": _validator_digest()}
+
+    def matches(self, data: bytes) -> bool:
+        """Whether `data` begins with exactly the bytes this prefix verified."""
+        if not data.startswith(self.data):
+            return False
+        offset = len(self.data)
+        for tail in self.tails:
+            if not data.startswith(tail, offset):
+                return False
+            offset += len(tail)
+        return True
+
+    def extend(self, prefix: bytes, journal_id: str) -> None:
+        """Verify a full read past the bytes verified so far; the caller has proved it begins with them."""
+        with self.lock:
+            if len(prefix) > self.length:
+                self._verify(prefix[self.length:], journal_id)
+            self.data, self.tails = prefix, []
+
+    def extend_tail(self, tail: bytes, journal_id: str) -> None:
+        """Verify the bytes past the verified prefix, read on their own under an exclusive hold."""
+        with self.lock:
+            self._verify(tail, journal_id)
+            self.tails.append(tail)
+            if len(self.tails) >= 64:  # One copy of the whole prefix per 64 tails keeps comparison flat.
+                self.data, self.tails = self.data + b"".join(self.tails), []
+
+    def compare(self, handle) -> bool:
+        """Read the file's first `length` bytes in chunks, into one reused buffer, and compare them with these."""
+        with self.lock:
+            if self.buffer is None:
+                self.buffer = bytearray(1 << 20)
+            view = memoryview(self.buffer)
+            offset = 0
+            while offset < len(self.data):
+                count = handle.readinto(view[:min(len(view), len(self.data) - offset)])
+                if not count or not self.data.startswith(view[:count], offset):
+                    return False
+                offset += count
+            tails = b"".join(self.tails)
+            return handle.read(len(tails)) == tails
+
+    def _verify(self, suffix, journal_id):
+        records, head, sizes, trust = _verify_frames(
+            suffix, journal_id, (len(self.rows), self.head, self.seen, self.activations, self.trust))
+        for record in records:
+            row = _freeze(record)
+            self.rows.append(row)
+            self.ids[row.get("id")] = row
+            if row.get("phase") == "enable_started":
+                self.start = row
+        self.sizes += sizes
+        self.length += len(suffix)
+        self.hasher.update(suffix)
+        self.head, self.trust = head, trust
+        self.view = _Records(self)
+
+    def projection(self, view) -> Optional[ControlState]:
+        """`project(view)` from the state advanced so far; None for a view this prefix has outgrown."""
+        with self.lock:
+            if view is not self.view:
+                return None
+            try:
+                while self.projected < len(self.rows):
+                    _apply(self.state, self.rows[self.projected], self.sizes[self.projected])
+                    self.projected += 1
+            except BaseException:
+                self.state, self.projected = ControlState(), 0
+                raise
+            return _state_copy(self.state)
+
+    def sender(self, view, scope, compute) -> _SenderScope:
+        """The scope's coverage of `view`, advanced over fresh outbound rows, else `compute()` in full."""
+        with self.lock:
+            if view is not self.view:
+                return compute()
+            cached = self.senders.pop(scope, None)
+            if cached is None or not cached.advance(self.rows, scope):
+                cached = compute()
+            self.senders[scope] = cached
+            return cached
+
+
+def _project(records):
+    """`project(records)`, from the cache's projection when `records` is its current view."""
+    prefix = getattr(records, "prefix", None)
+    state = prefix.projection(records) if prefix is not None else None
+    return project(records) if state is None else state
+
+
+def _trust(records):
+    return records.trust if isinstance(records, _Records) else trust_coordinate(records)
+
+
+def _last_start(records):
+    if isinstance(records, _Records):
+        return records.start
+    return next((row for row in reversed(records) if row.get("phase") == "enable_started"), None)
+
+
+def _by_id(records, record_id):
+    if isinstance(records, _Records):
+        row = records.prefix.ids.get(record_id)
+        return row if row is not None and row["seq"] <= len(records) else None
+    return next((row for row in records if row.get("id") == record_id), None)
 
 
 def _integer(value: object, low: int, high: int) -> bool:
@@ -753,6 +1144,8 @@ class CrossJournal:
         self._root_provenance = None
         self._enable_ballast_scope = None
         self._synced_enable_ballast = None
+        # In process only, never persisted: the longest verified prefix of the current journal file (`_Prefix`).
+        self._prefix_cache = None
         self._pending_dials = set()
         self._live_streams = {}
         self._pending_outputs = set()
@@ -793,12 +1186,30 @@ class CrossJournal:
     @contextmanager
     def _lock(self, *, exclusive: bool, _open_handle=None):
         with _locked_path(self.directory / LOCK, exclusive=exclusive, relative=self.lock_relative,
-                          _open_handle=_open_handle):
+                          _open_handle=_open_handle or self._private_lock_handle):
             self._lock_context.token = object() if exclusive else None
             try:
                 yield
             finally:
                 self._lock_context.token = None
+
+    def _private_lock_handle(self):
+        """Open the cross lock owner-only, whatever the umask, and repair a loose one this user owns.
+
+        The shared `_locked_path` opener creates its lock with the process umask,
+        which on Ubuntu (0002) leaves it group-writable.
+        """
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(self.directory / LOCK,
+                             os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            info = os.fstat(descriptor)
+            if info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) & 0o077:
+                os.fchmod(descriptor, 0o600)
+            return os.fdopen(descriptor, "a+b")
+        except BaseException:
+            os.close(descriptor)
+            raise
 
     def _exclusive_token(self):
         return getattr(self._lock_context, "token", None)
@@ -843,15 +1254,163 @@ class CrossJournal:
             _JOURNAL_FILE.fullmatch(name) for name in self.storage.names()
         )
 
-    def _verified(self, position: Mapping[str, object]) -> Tuple[List[Dict[str, object]], bytes]:
-        data = self.storage.read(str(position["journal_file"])) or b""
+    def _verified(self, position: Mapping[str, object], *, shared: bool = False,
+                  data_needed: bool = True) -> Tuple[List[Dict[str, object]], Optional[bytes]]:
+        """The verified records of a checkpoint position, and the journal file's bytes.
+
+        A caller gets fresh records of its own, unless it passes `shared`:
+        then it gets the cache's view, whose frozen records it may only read.
+        Only the allocation path and `_maintenance_due` (which keeps them to
+        itself) do that. A shared caller that passes `data_needed=False` may
+        get None for the bytes.
+        """
+        name, journal_id = str(position["journal_file"]), str(position["journal_id"])
         length = int(position["byte_length"])
-        if len(data) < length:
-            raise _corrupt("the journal is shorter than its checkpoint")
-        records, head = verify_prefix(data[:length], str(position["journal_id"]))
+        view, data = (self._unread_view(name, journal_id, length) if shared and not data_needed else None), None
+        if view is None:
+            data = self.storage.read(name) or b""
+            if len(data) < length:
+                raise _corrupt("the journal is shorter than its checkpoint")
+            view = self._verified_view(name, journal_id, data, length)
+        if view is None:
+            records, head = verify_prefix(data[:length], journal_id)
+        elif shared:
+            records, head = view, view.head
+        else:
+            try:
+                records, head = decode_frames(data[:length]), view.head
+            except FrameError as exc:
+                raise _corrupt(exc.detail) from exc
         if head != position["head_sha256"] or len(records) != position["through_seq"]:
             raise _corrupt("the checkpoint is not an exact chained prefix of its journal")
         return records, data
+
+    def _verified_view(self, name, journal_id, data, length):
+        """Verify `data[:length]` past the cached prefix and return the cache's view; None to verify it uncached.
+
+        The cache holds the longest prefix of one journal file this process
+        has verified, keyed by the journal id and the file's device and inode.
+        A hit needs the file to begin with exactly the cached bytes, so a byte
+        changed anywhere inside them is a miss; the caller still checks the
+        head and count against the checkpoint. A miss or any failure drops the
+        cache and verifies in full. A request shorter than the cached prefix
+        is verified uncached and leaves the cache as it is.
+        """
+        try:
+            info = os.stat(Path(getattr(self.storage, "directory", self.directory)) / name)
+            key = (journal_id, info.st_dev, info.st_ino)
+        except OSError:
+            return None
+        cached, self._prefix_cache = self._prefix_cache, None
+        if cached is not None and (cached.key != key or not cached.matches(data)):
+            cached = None
+        if cached is not None and length < cached.length:
+            self._prefix_cache = cached
+            return None
+        prefix = cached
+        if prefix is None:
+            prefix = self._marked_prefix(name, key, data, length) or _Prefix(key, journal_id)
+        prefix.extend(data if length == len(data) else data[:length], journal_id)
+        prefix.held = self._exclusive_token()
+        self._prefix_cache = prefix
+        return prefix.view
+
+    def _marker_path(self) -> Path:
+        return Path(getattr(self.storage, "directory", self.directory)) / _MARKER
+
+    def _marked_prefix(self, name, key, data, length) -> Optional[_Prefix]:
+        """A prefix loaded from the marker's bytes without structural validation, or None to validate in full.
+
+        Trusted only when the marker names this journal file, its device and inode, this journal id and this
+        validator, covers at most `length` bytes, and those exact bytes hash to its digest. Any doubt is a None.
+        """
+        try:
+            marker, = decode_frames(self._marker_path().read_bytes())
+        except (OSError, FrameError, ValueError):
+            return None
+        if not isinstance(marker, dict):
+            return None
+        journal_id, device, inode = key
+        validator = _validator_digest()
+        covered = marker.get("byte_length")
+        if (validator is None or marker.get("format") != _MARKER_FORMAT or marker.get("validator_sha256") != validator
+                or marker.get("journal_file") != name or marker.get("journal_id") != journal_id
+                or marker.get("dev") != device or marker.get("ino") != inode
+                or type(covered) is not int or not 0 < covered <= length
+                or hashlib.sha256(data[:covered]).hexdigest() != marker.get("prefix_sha256")):
+            return None
+        prefix = _Prefix(key, journal_id)
+        try:
+            return prefix if prefix.trust_validated(data[:covered], journal_id, marker) else None
+        except (IntegrityFailure, ProtocolRefusal):
+            return None  # Validated in full, the same bytes refuse with their exact cause.
+
+    def _mark_validated(self, position: Mapping[str, object]) -> None:
+        """Record that the cached prefix of the current journal file passed this validator.
+
+        Only the class-L allocation calls this, under its exclusive hold, after a committed append. A read never
+        does, and neither does any path the endpoint process runs (the R5.3 dataflow fence). Not synced: a lost or
+        torn marker only costs a full validation.
+        """
+        prefix = self._prefix_cache
+        name = str(position["journal_file"])
+        if self._exclusive_token() is None or prefix is None or prefix.key[0] != str(position["journal_id"]):
+            return
+        body = prefix.marker(name)
+        if body is None or body["validator_sha256"] is None:
+            return
+        path = self._marker_path()
+        temporary = path.with_name("." + _MARKER + ".tmp")
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                Storage._write_all(descriptor, encode_frame(body))
+            finally:
+                os.close(descriptor)
+            os.replace(temporary, path)
+        except OSError:
+            return
+        with prefix.lock:
+            prefix.marked = max(prefix.marked, body["through_seq"])
+
+    def _unread_view(self, name, journal_id, length):
+        """The cache's view of the first `length` bytes, never holding the whole file in memory; None to read it.
+
+        Only under an exclusive hold, when the caller needs no bytes. The
+        hold's first call streams the file and compares it with every cached
+        byte, so a byte changed between holds is still a miss. Under its
+        exclusive hold only this process writes the journal, and it never
+        rewrites a byte of a verified prefix (it appends; a tail repair
+        truncates only past the checkpoint), so later calls in the same hold
+        read only the bytes past the cached prefix. A miss drops the cache;
+        the caller then reads and verifies the file in full.
+        """
+        token, prefix = self._exclusive_token(), self._prefix_cache
+        if token is None or prefix is None:
+            return None
+        path = Path(getattr(self.storage, "directory", self.directory)) / name
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        if prefix.key != (journal_id, info.st_dev, info.st_ino) or not prefix.length <= length <= info.st_size:
+            return None
+        self._prefix_cache = None
+        try:
+            with open(path, "rb", buffering=0) as handle:
+                if prefix.held is not token and not prefix.compare(handle):
+                    return None
+                handle.seek(prefix.length)
+                tail = handle.read(length - prefix.length)
+        except OSError:
+            return None
+        if len(tail) != length - prefix.length:
+            return None
+        if tail:
+            prefix.extend_tail(tail, journal_id)
+        prefix.held = token
+        self._prefix_cache = prefix
+        return prefix.view
 
     def _missing_view(self, require_settled: bool, *, uncertain: bool = False,
                       root_excluded: bool = False) -> CommittedView:
@@ -958,7 +1517,8 @@ class CrossJournal:
                 )
             else:
                 raise pending_refusal()
-            records, data = self._verified(position)
+            # A read shares the cache's frozen records: no re-decode, and no reader can change them in place.
+            records, data = self._verified(position, shared=True)
             pending = (
                 pending
                 or (not disk_only and (self._anchor_pending(checkpoint, raw, records) or self._quota_pending(checkpoint, data)))
@@ -1031,7 +1591,7 @@ class CrossJournal:
 
     @staticmethod
     def _anchor_coordinate(checkpoint, raw, records) -> Optional[Anchor]:
-        trust = trust_coordinate(records) if checkpoint["format"] in _MODERN_FORMATS else None
+        trust = _trust(records) if checkpoint["format"] in _MODERN_FORMATS else None
         if trust is None:
             return None
         return Anchor(trust, checkpoint["generation"], checkpoint.get("opening_sha256", _sha256(raw)))
@@ -1196,10 +1756,10 @@ class CrossJournal:
             current = self._observed_store()
         except (OSError, ProtocolRefusal):
             return True
-        if current is None and (inert or self._fixture_mode) and "disable_started" in project(records).phases:
+        if current is None and (inert or self._fixture_mode) and "disable_started" in _project(records).phases:
             return False
         if not self._fixture_mode and not inert:
-            start = next((row for row in reversed(records) if row.get("phase") == "enable_started"), None)
+            start = _last_start(records)
             if start is None or start.get("schema_version") not in (1, 2):
                 return True
         return current != self._anchor_coordinate(checkpoint, raw, records)
@@ -1346,6 +1906,14 @@ class CrossJournal:
     def _enable_inventory_refusal():
         return ProtocolRefusal("cross_enable_inventory_unproved", "the original enable inventory is unproved")
 
+    def _inventory_item_refusal(self, item, start):
+        """Name the cause when the only fault is a restored reserve file; otherwise refuse as before."""
+        if item == "ballast" and self._ballast_restored(start):
+            root = shlex.quote(str(self.directory.parent))
+            return ProtocolRefusal("cross_enable_inventory_unproved", _RESTORED_DETAIL,
+                                   _RESTORED_REMEDY.format(root=root))
+        return self._enable_inventory_refusal()
+
     def _inventory_rows(self, start, h1):
         if self._enable_inventory is None:
             raise self._enable_inventory_refusal()
@@ -1371,7 +1939,7 @@ class CrossJournal:
             if observed != ("owned", intent["proof_sha256"]) and (
                 complete or observed != ("safe_absent", None)
             ):
-                raise self._enable_inventory_refusal()
+                raise self._inventory_item_refusal(item, start)
 
     def _inventory_prefix(self, records, start, required):
         scope = start["enable_id"], start["enable_generation"]
@@ -1469,7 +2037,7 @@ class CrossJournal:
         for item in _ENABLE_ITEMS:
             expected = self._enable_inventory.expected(item, start)
             if not _SHA256.fullmatch(str(expected)) or self._enable_inventory.read(item, start) != ("owned", expected):
-                raise self._enable_inventory_refusal()
+                raise self._inventory_item_refusal(item, start)
 
     def _require_completed_inventory(self, records, start, h1):
         required = list(self._inventory_rows(start, h1))
@@ -1509,7 +2077,7 @@ class CrossJournal:
         if current == observed:
             return
         if current is None:
-            if "disable_started" in project(records).phases:
+            if "disable_started" in _project(records).phases:
                 return
             if (initial and observed is not None and observed.trust[2] == 1
                 and records and records[-1].get("schema_version") == 0):
@@ -1524,6 +2092,8 @@ class CrossJournal:
             return
         handoff = current.handoff if isinstance(current, NarrowingHandoff) else current
         if isinstance(handoff, Handoff):
+            if data is None:
+                data = self.storage.read(str(checkpoint["journal_file"])) or b""
             position = self._position_key(checkpoint)
             if (
                 position == handoff.successor and "opening_sha256" not in checkpoint
@@ -1750,7 +2320,13 @@ class CrossJournal:
                 raise _corrupt("an established journal has no checkpoint")
             return False
         checkpoint, raw = loaded
-        records, data = self._verified(checkpoint)
+        # Under an exclusive hold the file cannot change, so only its size is read again; a bound quota needs the bytes.
+        unread = self._exclusive_token() is not None and checkpoint["format"] != BOUND_QUOTA_FORMAT
+        records, data = self._verified(checkpoint, shared=True, data_needed=not unread)
+        if data is None:
+            size = os.stat(Path(getattr(self.storage, "directory", self.directory)) / str(checkpoint["journal_file"])).st_size
+        else:
+            size = len(data)
         return (
             self._anchor_pending(checkpoint, raw, records, inert=inert)
             or self._quota_pending(checkpoint, data)
@@ -1758,7 +2334,7 @@ class CrossJournal:
             or checkpoint["repair_intent"] is not None
             or checkpoint["compaction_intent"] is not None
             or "completion_repair" in checkpoint
-            or len(data) > int(checkpoint["byte_length"])
+            or size > int(checkpoint["byte_length"])
             or any(_JOURNAL_FILE.fullmatch(name) and name != checkpoint["journal_file"]
                    for name in self.storage.names())
         )
@@ -2073,7 +2649,7 @@ class CrossJournal:
         self.storage.sync(name)
         self.storage.sync_directory()
 
-    def prune_receiver(self, capability: Capability, direction: str, through: int) -> dict:
+    def prune_receiver(self, capability: Capability, direction: str, through: int, *, archive=None) -> dict:
         """Archive and retire an exact confirmed receiver prefix."""
         pair = capability.pair_id
         if (capability.writer != "L" or capability.verb != "prune" or not isinstance(pair, str)
@@ -2093,7 +2669,8 @@ class CrossJournal:
             frontier = min(through, retirable_through(prior, inbounds, scoped))
             if frontier <= prior:
                 return {"state": "unchanged", "frontier": prior}
-            result = self._compact_locked("L", f"prune-receiver:{pair}:{direction}:{frontier}")
+            with self._exporting(archive):
+                result = self._compact_locked("L", f"prune-receiver:{pair}:{direction}:{frontier}")
             return dict(result, frontier=frontier)
 
     @staticmethod
@@ -2133,6 +2710,23 @@ class CrossJournal:
             raise ProtocolRefusal("cross_delivery_history_lost", "the scoped sender map is incomplete")
         return replay, suffix
 
+    def _sender_scope(self, records, scope) -> _SenderScope:
+        """One sender scope's verified coverage, advanced from the cache's view when `records` is it."""
+        def compute():
+            enable, epoch, pair, direction = scope
+            scoped = [row for row in records
+                      if row["kind"] in {"remote_outbound", "remote_sender_replay", "cross_sender_floor"}
+                      and (row.get("enable_id"), row.get("enable_generation"), row.get("pair_id"), row.get("direction"))
+                      == scope]
+            replay, suffix = self._verify_sender_coverage(records, scoped, enable, epoch, pair, direction)
+            # The coverage passed, so every outbound row here is immutable (schema 2) and its key is unique.
+            live = {(row["envelope"]["sender_node"], row["idempotency_key"]): row
+                    for row in scoped if row["kind"] == "remote_outbound"}
+            return _SenderScope(len(records), self._sender_floor(scoped), live, replay, len(suffix))
+
+        prefix = getattr(records, "prefix", None)
+        return compute() if prefix is None else prefix.sender(records, scope, compute)
+
     def _sender_prune_inputs(self, records, reason):
         pair, direction, target = _SENDER_PRUNE.fullmatch(reason).groups()
         target = int(target)
@@ -2157,31 +2751,90 @@ class CrossJournal:
         for row in outbounds:
             if row["delivery_seq"] > target:
                 break
-            if row.get("schema_version") != 2:
-                raise ProtocolRefusal("cross_delivery_history_lost", "the original authenticated request is unproved")
-            witness = next((candidate for candidate in records if candidate["kind"] == "remote_peer_receipt"
-                            and candidate.get("envelope_id") == row["envelope_id"]
-                            and isinstance(candidate.get("receipt_body"), dict)), None)
-            if witness is None:
-                raise ProtocolRefusal("cross_prune_frontier_unproved", "the sender has no exact retained receipt")
-            replay = sender_replay(row, witness["receipt_body"].get("result"))
-            receipt, receipt_hash = sender_receipt(replay, replay["result"])
-            if receipt != witness["receipt_body"] or receipt_hash != witness.get("receipt_digest"):
-                raise ProtocolRefusal("cross_prune_frontier_unproved", "the sender receipt conflicts with its immutable source")
-            if row["envelope"]["kind"] != "message" and (
-                self._sender_dependencies is None
-                or self._sender_dependencies(semantic(row), receipt) is not True
-            ):
-                raise ProtocolRefusal("cross_prune_frontier_unproved", "the sender still has a local ask or reply dependency")
-            replacements.append(replay)
+            replacements.append(self._sender_retirement(row, records))
             if not row["replay_retained"]:
                 removed.add(row["id"])
+        removed |= self._replaced_group(records, scoped, removed)
         marker = {"kind": "cross_sender_floor", "schema_version": 1, "enable_id": enable,
                   "enable_generation": epoch, "pair_id": pair, "direction": direction, "floor": target}
         marker["id"] = "cross-sender-floor-" + _sha256(encode_frame(marker))
         return removed, [*replacements, marker]
 
-    def prune_sender(self, capability: Capability, direction: str, through: int) -> dict:
+    def _sender_retirement(self, row, records):
+        """The replay row for one retirable outbound, or the refusal that stops retirement at it."""
+        if row.get("schema_version") != 2:
+            raise ProtocolRefusal("cross_delivery_history_lost", "the original authenticated request is unproved")
+        witness = next((candidate for candidate in records if candidate["kind"] == "remote_peer_receipt"
+                        and candidate.get("envelope_id") == row["envelope_id"]
+                        and isinstance(candidate.get("receipt_body"), dict)), None)
+        if witness is None:
+            raise ProtocolRefusal("cross_prune_frontier_unproved", "the sender has no exact retained receipt")
+        replay = sender_replay(row, witness["receipt_body"].get("result"))
+        receipt, receipt_hash = sender_receipt(replay, replay["result"])
+        if receipt != witness["receipt_body"] or receipt_hash != witness.get("receipt_digest"):
+            raise ProtocolRefusal("cross_prune_frontier_unproved", "the sender receipt conflicts with its immutable source")
+        if row["envelope"]["kind"] != "message" and (
+            self._sender_dependencies is None
+            or self._sender_dependencies(semantic(row), receipt) is not True
+        ):
+            raise ProtocolRefusal("cross_prune_frontier_unproved", "the sender still has a local ask or reply dependency")
+        return replay
+
+    @staticmethod
+    def _replaced_group(records, scoped, outbound_ids):
+        """(A2, OPUS-RULED 2026-12-14) The rest of each replaced source group, and the sessions only it named.
+
+        R8.3 l.1037: the replay row replaces "the priced, disjoint source group for this key", which holds the
+        outbound "at minimum". It also holds the key's attempts and transport attempts (a retired key never dials
+        again, l.1035) and its peer receipts (the replay commits to the receipt digest and outcome, l.1033). A
+        session row goes too once only those attempts name it; prune carries its maxima (R5.4 l.2318). A
+        replay-retained source is not in `outbound_ids`, so its whole group stays (l.1037: "retain the whole
+        required group").
+        """
+        envelopes = {row["envelope_id"] for row in scoped if row["id"] in outbound_ids}
+        group = {row["id"] for row in scoped
+                 if (row["kind"] in {"remote_attempt", "remote_transport_attempt"} and row.get("outbound_id") in outbound_ids)
+                 or (row["kind"] == "remote_peer_receipt"
+                     and (row.get("outbound_id") in outbound_ids or row.get("envelope_id") in envelopes))}
+        named = {row.get("open_id") for row in records if row["id"] in group and row["kind"] == "remote_attempt"}
+        sessions = {row["id"] for row in records if row["kind"] == "remote_session_opened" and row["id"] in named}
+        gone = outbound_ids | group | sessions
+        still_named = {value for row in records if row["id"] not in gone for value in row.values() if isinstance(value, str)}
+        return group | (sessions - still_named)
+
+    def sender_retirable(self, pair: str, direction: str) -> Tuple[int, int, int]:
+        """`(floor, target, highest)` for this sender scope: `target` is the largest retirable number, read only.
+
+        Retirement may reach the peer's witnessed frontier, and only across outbound rows that would each retire
+        (`_sender_retirement`): the first that would not stops it. `target == floor` means nothing can retire yet.
+        """
+        records = self.read_committed(require_settled=True).records
+        trust = trust_coordinate(records)
+        if trust is None:
+            raise ProtocolRefusal("cross_delivery_history_lost", "retirement requires a verified sender enable")
+        enable, epoch = trust[:2]
+        scoped = [row for row in self._receiver_scope(records, pair, direction)
+                  if (row.get("enable_id"), row.get("enable_generation")) == (enable, epoch)]
+        floor = self._sender_floor(scoped)
+        sender_rows = [row for row in scoped if row["kind"] in {"remote_outbound", "remote_sender_replay", "cross_sender_floor"}]
+        _, suffix = self._verify_sender_coverage(records, sender_rows, enable, epoch, pair, direction)
+        highest = floor + len(suffix)
+        witnessed = max((row["frontier"] for row in records if row["kind"] == "remote_reconcile_frontier"
+                         and row.get("pair_id") == pair and row.get("direction") == direction), default=0)
+        target = floor
+        if witnessed <= highest:
+            for row in sorted((row for row in scoped if row["kind"] == "remote_outbound" and row["delivery_seq"] > floor),
+                              key=lambda row: row["delivery_seq"]):
+                if row["delivery_seq"] > witnessed or row["delivery_seq"] != target + 1:
+                    break
+                try:
+                    self._sender_retirement(row, records)
+                except ProtocolRefusal:
+                    break
+                target = row["delivery_seq"]
+        return floor, target, highest
+
+    def prune_sender(self, capability: Capability, direction: str, through: int, *, archive=None) -> dict:
         pair = capability.pair_id
         if (capability.writer != "L" or capability.verb != "prune" or not isinstance(pair, str)
             or not _ENABLE_ID.fullmatch(pair) or direction not in ("S-to-T", "T-to-S")
@@ -2190,8 +2843,78 @@ class CrossJournal:
         self._origin = capability.writer
         with self._lock(exclusive=True):
             self._maintain_as(capability)
-            result = self._compact_locked("L", f"prune-sender:{pair}:{direction}:{through}")
+            with self._exporting(archive):
+                result = self._compact_locked("L", f"prune-sender:{pair}:{direction}:{through}")
             return dict(result, floor=through)
+
+    @contextmanager
+    def named_archive(self, path):
+        """The file a person names for a prune's retired rows (l.2263, l.4211), checked once and pinned.
+
+        Its folder is opened here and held by descriptor, and must not be this journal's folder or inside it; the
+        file itself is created exclusively in that pinned folder at the first export. A folder swapped or a file
+        placed after this check is never followed or appended to.
+        """
+        path = Path(path)
+        if path.name in ("", ".", ".."):
+            raise ProtocolRefusal("cross_prune_archive_invalid", "the archive must name a file",
+                                  remedy=PRUNE_ARCHIVE_INVALID_REMEDY)
+        if os.path.lexists(path):
+            raise ProtocolRefusal("cross_prune_archive_exists", "the named archive already exists",
+                                  remedy=PRUNE_ARCHIVE_EXISTS_REMEDY)
+        try:
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            raise ProtocolRefusal("cross_prune_archive_invalid", "the archive folder must exist",
+                                  remedy=PRUNE_ARCHIVE_INVALID_REMEDY) from None
+        archive = NamedArchive(folder, path.name)
+        try:
+            if self._beneath_journal(folder):
+                raise ProtocolRefusal("cross_prune_archive_invalid", "the archive must be outside the cross folder",
+                                      remedy=PRUNE_ARCHIVE_INVALID_REMEDY)
+            yield archive
+        finally:
+            archive.close()
+
+    def _beneath_journal(self, folder: int) -> bool:
+        """Whether the pinned folder is this journal's folder or below it, walked upward by descriptor."""
+        own = os.stat(self.directory)
+        target = (own.st_dev, own.st_ino)
+        current = os.dup(folder)
+        try:
+            while True:
+                here = os.fstat(current)
+                if (here.st_dev, here.st_ino) == target:
+                    return True
+                parent = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=current)
+                os.close(current)
+                current = parent
+                above = os.fstat(current)
+                if (above.st_dev, above.st_ino) == (here.st_dev, here.st_ino):
+                    return False
+        finally:
+            os.close(current)
+
+    @contextmanager
+    def _exporting(self, archive):
+        """For one prune under this thread's lock: the person's archive (`named_archive`) for the rows it retires."""
+        if archive is not None and not isinstance(archive, NamedArchive):
+            raise ProtocolRefusal("cross_prune_archive_invalid", "the archive must come from named_archive",
+                                  remedy=PRUNE_ARCHIVE_INVALID_REMEDY)
+        self._lock_context.export = archive
+        try:
+            yield
+        finally:
+            self._lock_context.export = None
+
+    def _export_archive(self, data: bytes) -> None:
+        """Append retired rows to the person's archive and sync it and its folder (l.2263, l.4211, l.2217).
+
+        Runs before the successor is published, so a prune never retires a row its archive does not hold.
+        """
+        archive = getattr(self._lock_context, "export", None)
+        if archive is not None and data:
+            archive.append(data)
 
     def compact(self, capability: Union[str, Capability] = "L", reason: str = "explicit") -> Dict[str, object]:
         capability = as_capability(capability)
@@ -2242,7 +2965,11 @@ class CrossJournal:
                          resource="data" if pruning or _SENDER_PRUNE.fullmatch(reason) else "control")
         if pruning:
             _, archive, retirement = self._receiver_prune_inputs(records, reason)
+            self._export_archive(archive)
             self._sync_prune_archive(retirement, archive)
+        elif _SENDER_PRUNE.fullmatch(reason):
+            retired, _ = self._sender_prune_inputs(records, reason)
+            self._export_archive(b"".join(_frame(row) for row in records if row["id"] in retired))
         self.census.append((writer, writer, "compaction"))
         replacement = prior = None
         if self._anchor_store is not None:
@@ -2968,13 +3695,18 @@ class CrossJournal:
             self._origin = capability.writer
             return self._append_with_reserve_file(capability, record)
 
-    def lookup_pair(self, pair_id: str) -> dict:
-        """Read local publication and the immutable pair and revocation identities."""
+    def lookup_pair(self, pair_id: str, *, view: Optional[CommittedView] = None) -> dict:
+        """Read local publication and the immutable pair and revocation identities, from `view` when given.
+
+        Every state has the same keys. A pending view withholds the identities (None), never the keys: a
+        reader of this row must not crash on a state it was told about (FLOATI-CROSS-STATUS-ACTIVATION-KEYERROR-1).
+        """
         if not isinstance(pair_id, str) or _ENABLE_ID.fullmatch(pair_id) is None:
             raise self._pair_material_refusal()
-        view = self.read_committed()
+        if view is None:
+            view = self.read_committed()
         if view.pending:
-            return {"state": "pending", "pair_id": pair_id}
+            return {"state": "pending", "pair_id": pair_id, "activation": None, "review": None, "revocation": None}
         rows = {row["kind"]: semantic(row) for row in view.records if row.get("pair_id") == pair_id
                 and row["kind"] in {"cross_pair_active", "cross_pair_revoked"}}
         activation = rows.get("cross_pair_active")
@@ -3665,37 +4397,33 @@ class CrossJournal:
             loaded = self._load()
             if loaded is None:
                 raise ProtocolRefusal("cross_journal_absent", "this root has no cross journal")
-            records, _ = self._verified(loaded[0])
-            state = project(records)
+            records, _ = self._verified(loaded[0], shared=True, data_needed=False)
+            state = _project(records)
             self._require_admitting_pair(state, pair, *loaded, records)
             check_data_scope(state, {"kind": "remote_outbound", "pair_id": pair}, pair)
             if "enable_complete" not in state.phases or pair not in state.active_pairs:
                 raise ProtocolRefusal("cross_pair_scope_refused", "the allocation requires an active pair")
-            trust = trust_coordinate(records)
+            trust = _trust(records)
             if trust is None:
                 raise ProtocolRefusal("cross_legacy_admission_fenced", "delivery numbers require a verified enable coordinate")
             enable, epoch = trust[:2]
-            scoped = [row for row in records if row["kind"] in {"remote_outbound", "remote_sender_replay", "cross_sender_floor"}
-                      and (row.get("enable_id"), row.get("enable_generation"), row.get("pair_id"), row.get("direction"))
-                      == (enable, epoch, pair, direction)]
-            replay, suffix = self._verify_sender_coverage(records, scoped, enable, epoch, pair, direction)
-            retired = replay.get((fields["sender_node"], key))
+            sender = self._sender_scope(records, (enable, epoch, pair, direction))
+            retired = sender.replay.get((fields["sender_node"], key))
             if retired is not None:
                 if retired["request_sha256"] != commitment:
                     raise ProtocolRefusal("cross_record_id_conflict", "this key names another outbound request")
                 status = "outcome_unknown" if retired["result"] is None else "existing"
                 return AppendResult(status, f"remote-outbound-{enable}-{retired['envelope_id']}",
-                                    retired["seq"], delivery_seq=retired["delivery_seq"], outcome=retired["result"])
-            for row in scoped:
-                if row["kind"] == "remote_outbound" and row["idempotency_key"] == key and (
-                    row["envelope"]["sender_node"] == fields["sender_node"]
-                ):
-                    if row["request_sha256"] != commitment:
-                        raise ProtocolRefusal("cross_record_id_conflict", "this key names another outbound request")
-                    return AppendResult("existing", row["id"], row["seq"], delivery_seq=row["delivery_seq"])
-            if any(row["result"] is None for row in replay.values()):
+                                    retired["seq"], delivery_seq=retired["delivery_seq"], outcome=_thaw(retired["result"]))
+            row = sender.live.get((fields["sender_node"], key))
+            if row is not None:
+                if row["request_sha256"] != commitment:
+                    raise ProtocolRefusal("cross_record_id_conflict", "this key names another outbound request")
+                return AppendResult("existing", row["id"], row["seq"], delivery_seq=row["delivery_seq"])
+            if sender.unsettled:
                 raise ProtocolRefusal("cross_delivery_history_lost", "new allocation needs a proved delivery suffix")
-            sequence = next_sequence(self._sender_floor(scoped), suffix)
+            # The coverage proved the suffix is exactly floor+1 .. floor+count.
+            sequence = next_sequence(sender.floor + sender.count, ())
             wire_id = envelope_id(pair, direction, sequence)
             envelope = dict(fields, seq=sequence, envelope_id=wire_id, sender_timestamp=timestamp)
             body = {
@@ -3709,7 +4437,10 @@ class CrossJournal:
             body["replay_price"] = sender_replay_price(body)
             validate_outbound(body)
             check(capability, body)
-            return self._append_with_reserve_file(capability, body)
+            result = self._append_with_reserve_file(capability, body)
+            if result.status == "committed":
+                self._mark_validated(self._load()[0])
+            return result
 
     def provision_reserve_file(self, size: int = BALLAST_BYTES) -> None:
         """Enable's physical reserve: synced bytes close-out may release on disk full."""
@@ -3740,6 +4471,79 @@ class CrossJournal:
     @staticmethod
     def _ballast_scope(attended, proof) -> str:
         return _sha256(encode_frame({"start": dict(attended), "proof_sha256": proof}))
+
+    def _ballast_restored(self, start) -> bool:
+        """The scoped bytes are exact and their intent was created; only the file identity moved."""
+        try:
+            proof = self._enable_inventory.expected("ballast", start)
+            scope = self._ballast_scope(start, proof)
+            receipt = self._ballast_file(BALLAST_INVENTORY)
+            return (receipt is not None
+                    and self._ballast_file(BALLAST) == self._ballast_bytes(scope, BALLAST_BYTES)
+                    and not self._ballast_identity(scope).startswith(receipt)
+                    and "created" in self._ballast_intent(start, proof))
+        except (OSError, ProtocolRefusal, AttributeError):
+            return False
+
+    @staticmethod
+    def _allocated(path) -> bool:
+        info = path.lstat()
+        return stat.S_ISREG(info.st_mode) and info.st_blocks * 512 >= info.st_size
+
+    def _repin_ballast(self, start, proof) -> bool:
+        """Re-pin a restored scoped ballast: its exact bytes, allocated, under the identity it has now.
+
+        Only the maintenance pass and disable call this; a start or a read never
+        does. Exact bytes in a sparse file are rewritten allocated first.
+        """
+        scope = self._ballast_scope(start, proof)
+        wanted = self._ballast_bytes(scope, BALLAST_BYTES)
+        if self._ballast_file(BALLAST) != wanted or "created" not in self._ballast_intent(start, proof):
+            return False
+        path = self.directory / BALLAST
+        if not self._allocated(path):
+            descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                view, offset = memoryview(wanted), 0
+                while offset < len(wanted):
+                    offset += os.pwrite(descriptor, view[offset:], offset)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            if not self._allocated(path) or self._ballast_file(BALLAST) != wanted:
+                return False
+        if self.storage.read(_BALLAST_REPIN) is not None:
+            self.storage.unlink(_BALLAST_REPIN)
+        identity = self._ballast_identity(scope)
+        self.storage.create(_BALLAST_REPIN, identity)
+        self.storage.sync(_BALLAST_REPIN)
+        self.storage.rename(_BALLAST_REPIN, BALLAST_INVENTORY)
+        self.storage.sync_directory()
+        return self._ballast_file(BALLAST_INVENTORY) == self._ballast_identity(scope)
+
+    def repair_restored_ballast(self) -> str:
+        """The maintenance pass's re-pin (`cross status --repair`).
+
+        Returns "current", "repinned", "refused", or "none" when this root has
+        no enabled reserve to check.
+        """
+        if self._enable_inventory is None or not self.directory.is_dir():
+            return "none"
+        with self._lock(exclusive=True):
+            loaded = self._load()
+            if loaded is None:
+                return "none"
+            records, _ = self._verified(loaded[0])
+            start = next((semantic(row) for row in reversed(records) if row.get("phase") == "enable_started"), None)
+            if start is None or start.get("schema_version") not in (1, 2):
+                return "none"
+            state = self.inspect_enable_ballast(start)[0]
+            if state == "owned":
+                return "current"
+            if state == "safe_absent":
+                return "none"
+            proof = self._enable_inventory.expected("ballast", start)
+            return "repinned" if self._repin_ballast(start, proof) else "refused"
 
     @staticmethod
     def _ballast_bytes(scope, size):
@@ -3997,8 +4801,10 @@ class CrossJournal:
         if loaded is None:
             raise ProtocolRefusal("cross_journal_absent", "this root has no cross journal")
         checkpoint, raw = loaded
-        records, _ = self._verified(checkpoint)
-        state = project(records)
+        # Only an outbound allocation reads the cache's shared records; every other kind keeps fresh ones.
+        shared = candidate["kind"] == "remote_outbound"
+        records, _ = self._verified(checkpoint, shared=shared, data_needed=not shared)
+        state = _project(records)
         kind = str(candidate["kind"])
         if kind == "cross_pair_revoked":
             activation = state.pair_history.get(f"cross-pair-active-{candidate.get('pair_id')}")
@@ -4118,7 +4924,9 @@ class CrossJournal:
                 raise ProtocolRefusal("cross_completion_delivery_invalid", "confirmation requires the exact receipt")
         if kind == "remote_hold_rejected":
             inbound = next((row for row in records if row["id"] == inbound_id), None)
-            fields = ("pair_id", "local_message_id", "recipient", "hold_id", "hold_digest")
+            # l.1465: the hold references match the decision (`proved` below); the inbound row
+            # carries only P's hold digest. The receiver never writes a hold_id on it.
+            fields = ("pair_id", "local_message_id", "recipient", "hold_digest")
             if candidate.get("schema_version") == 2:
                 fields += ("enable_id", "enable_generation", "direction", "delivery_seq", "envelope_digest")
             original = dict(candidate, id=caller_id)
@@ -4241,13 +5049,13 @@ class CrossJournal:
                                           for field in fields):
                     raise ProtocolRefusal("cross_completion_delivery_invalid",
                                           "completion requires the exact pre-stop delivery")
-        for row in records:
-            if row.get("id") == record_id:
-                stored = semantic(row)
-                stored.pop("completion_reserved", None)
-                if stored != candidate:
-                    raise ProtocolRefusal("cross_record_id_conflict", "this id names another record")
-                return AppendResult("existing", record_id, int(row["seq"])), None
+        row = _by_id(records, record_id)
+        if row is not None:
+            stored = semantic(row)
+            stored.pop("completion_reserved", None)
+            if stored != candidate:
+                raise ProtocolRefusal("cross_record_id_conflict", "this id names another record")
+            return AppendResult("existing", record_id, int(row["seq"])), None
         if kind in COMPLETION_KINDS and delivery is None:
             raise ProtocolRefusal(
                 "cross_completion_delivery_invalid", "a completion requires a committed inbound receipt for that kind"
@@ -4285,7 +5093,7 @@ class CrossJournal:
         entry = decode_frames(line)[0] if self._priced(candidate) else dict(candidate, seq=seq, prev=checkpoint["head_sha256"])
         if delivery is not None and len(line) + len(str(MAX_SEQUENCE)) - len(str(seq)) > COMPLETION_PRICE:
             raise ProtocolRefusal("cross_record_over_price", f"{kind} exceeds its {COMPLETION_PRICE}-byte price")
-        prior_start = next((row for row in reversed(records) if row.get("phase") == "enable_started"), None)
+        prior_start = _last_start(records)
         rollover = (
             capability.verb == "enable" and candidate.get("phase") == "enable_started"
             and "disable_complete" in state.phases and prior_start is not None
@@ -4340,7 +5148,8 @@ class CrossJournal:
             code = _durability_failure(exc, self.directory / CHECKPOINT).code
             return AppendResult(stage["failure_status"], record_id, seq, code), admitted
         if self._anchor_store is not None and not creating:
-            records, data = self._verified(advanced)
+            # An allocation reads back only its own new bytes; `_settle_anchor` reads the file if it needs it.
+            records, data = self._verified(advanced, shared=shared, data_needed=not shared)
             try:
                 self._settle_anchor(advanced, sealed, records, data,
                                     initial=capability.verb == "enable" and candidate.get("phase") == "enable_started",
@@ -4563,6 +5372,10 @@ class CrossJournal:
         scope = self._ballast_scope(start, proof)
         if "intent" not in self._ballast_intent(start, proof):
             raise self._teardown_refusal()
+        if (payload is not None and receipt is not None and not self._ballast_identity(scope).startswith(receipt)
+                and self._repin_ballast(start, proof)):
+            # A restored root: disable re-pins its own exact bytes, then disposes of them.
+            payload, receipt = self._ballast_file(BALLAST), self._ballast_file(BALLAST_INVENTORY)
         if payload is not None:
             if (not payload.startswith(_BALLAST_HEADER + bytes.fromhex(scope))
                 or not self._ballast_bytes(scope, BALLAST_BYTES).startswith(payload)
@@ -4694,7 +5507,13 @@ class CrossJournal:
         removed = self._remove_disable_anchor_locked(start["enable_id"], start["enable_generation"])
         items = [self._removed_item("anchor", removed)]
         progress.inventory["anchor"] = items[0]
+        # The configuration links the install back to its root (uninstall reads it), so it outlives every
+        # other item and the final checks: a disable that fails them leaves that link for the next attempt.
+        ordered = getattr(effects, "teardown_last", None)
+        last = [item for item in (_TEARDOWN_LAST if ordered is None else ordered(dict(start))) if item in proofs]
         for item, proof in sorted(proofs.items()):
+            if item in last:
+                continue
             outcome = self._measure_teardown_item(item, start, proof, effects, witness)
             progress.inventory[item] = outcome
             items.append(outcome)
@@ -4703,6 +5522,10 @@ class CrossJournal:
             progress.checks.update((key, value) for key, value in checks.items() if type(value) is bool)
         if not isinstance(checks, Mapping) or set(checks) != _TEARDOWN_CHECKS or any(v is not True for v in checks.values()):
             raise self._teardown_refusal()
+        for item in last:
+            outcome = self._measure_teardown_item(item, start, proofs[item], effects, witness)
+            progress.inventory[item] = outcome
+            items.append(outcome)
         if self._observed_store() is not None or self._observed_quota() is not None:
             raise self._teardown_refusal()
         pairs = sorted(item.removeprefix("pair:") for item in proofs if item.startswith("pair:"))

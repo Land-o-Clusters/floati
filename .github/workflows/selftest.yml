@@ -38,6 +38,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Require full history for the deployment writer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --is-shallow-repository)" = false || { echo "Full Git history required. Use fetch-depth 0." >&2; exit 1; }
       # CI-GREEN-18: a branch run checks out that branch only - the landing
       # classifier (tests/test_landing_classify.py) diffs this tree against
       # refs/remotes/origin/main, which a branch checkout never carries, so

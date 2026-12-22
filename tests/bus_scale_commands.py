@@ -56,6 +56,14 @@ _CROSS_TRANSPORT_SOURCE_SHA = "422e614b93659fbccf1f1c57767b592c52636ee0"
 _PAIR_CONTRACT = _FIXTURE_PATH.with_name("attended-pairing-contract.v0.json")
 _PAIR_PATHS = {"cross pair show", "cross pair join"}
 _CROSS_TRANSPORT_PATHS = {"cross endpoint", "cross pair relay"}
+_NODE_QUESTIONS_CONTRACT = _FIXTURE_PATH.with_name("node-questions-contract.v0.json")
+_INSTALLED_PAIR_CONTRACT = _FIXTURE_PATH.with_name("installed-pairing-contract.v0.json")
+_INSTALLED_PAIR_PATHS = {"cross status", "cross unpair"}
+_INSTALLED_LISTENER_CONTRACT = _FIXTURE_PATH.with_name("installed-listener-contract.v0.json")
+_INSTALLED_LISTENER_PATHS = {"cross listen"}
+_PRUNE_CONTRACT = _FIXTURE_PATH.with_name("net-cross-prune-contract.v0.json")
+_SSH_CONTRACT = _FIXTURE_PATH.with_name("ssh-qualification-contract.v0.json")
+_STATUS_LIVE_READ_AMENDMENT = _FIXTURE_PATH.with_name("status-live-read-amendment.v0.json")
 _MANAGED_RELEASE_AMENDMENT = _FIXTURE_PATH.with_name("native-command-amendment-993dc54d.json")
 _MANAGED_RELEASE_SOURCE_SHA = "993dc54d5411ac45ec4198e306424631750ea7b9"
 _ROW_FIELDS = frozenset({
@@ -75,11 +83,20 @@ _ADMINISTRATION = {
     "cross pair show": "Local attended pairing window opening.",
     "cross pair join": "Local attended pairing window selection.",
     "cross pair relay": "Attended pairing window relay, outside routine seat operation.",
+    "cross status": "Installed pairing status and its maintenance pass, outside routine seat operation.",
+    "cross unpair": "Exact-ID pair revocation administration.",
+    "cross listen": "Installed LAN listener service, started by its unit outside routine seat operation.",
+    # NET-CROSS-PRUNE-1: design l.2882 lists prune as a person's class-L act.
+    "cross prune": "A person's retirement of confirmed pair history into a file they name, outside routine seat operation.",
+    "cross qualify-ssh": "Attended installation qualification outside routine seat operation.",
     "register": "Registry membership administration.",
     "retire": "Registry membership administration.",
     "node add": "Node provisioning and initial assignment.",
     "node spawn": "Role-instance provisioning.",
     "node retire": "Node membership retirement.",
+    # OPUS-RULED, Harbor train 1214a composition.
+    "node questions": ("Discovery listing of open questions; its scale cost is unmeasured, so it stays outside "
+                       "the measured routine loop until BUS-SCALE-CENSUS-1's next quiet census reclassifies it."),
     "node switch": "Provider assignment administration.",
     "node role": "Role assignment administration.",
     "node role-clear": "Role removal is registry administration, outside routine seat operation.",
@@ -207,6 +224,41 @@ def _validate_rows(rows: dict[str, dict]) -> dict[str, str]:
     return signatures
 
 
+def status_live_read_keys() -> tuple[str, ...]:
+    """The status stdout keys a reviewed amendment added after the frozen census, each projected on read.
+
+    The digest-pinned fixture records each key's row and reviewed reason; this code supplies the only
+    projector for each, so a key with no projector here, or a projector with no reviewed key, refuses.
+    """
+    raw = _STATUS_LIVE_READ_AMENDMENT.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_fixture_sha256(_STATUS_LIVE_READ_AMENDMENT):
+        raise ValueError("status live-read amendment digest changed")
+    document = json.loads(raw)
+    rows = document.get("live_read_keys") if type(document) is dict else None
+    if (type(document) is not dict or set(document) != {"schema_version", "command", "amends", "live_read_keys"}
+            or document["schema_version"] != 0 or document["command"] != "status"
+            or document["amends"] != "tests/fixtures/bus_scale_census/census-bus-scale-2026-10-09.py"
+            or type(rows) is not dict or set(rows) != set(_STATUS_LIVE_READ_PROJECTORS)
+            or any(type(row) is not dict or set(row) != {"row", "reason", "ruling"} for row in rows.values())):
+        raise ValueError("status live-read amendment scope changed")
+    return tuple(sorted(rows))
+
+
+def status_live_reads(root) -> dict:
+    """Each amended status key's native value for `root`, read now and never from the status cache."""
+    return {key: _STATUS_LIVE_READ_PROJECTORS[key](root) for key in status_live_read_keys()}
+
+
+def _project_cross_pin_mismatch(root):
+    from floati.cross_findings import pin_mismatch_projection
+
+    return pin_mismatch_projection(root)
+
+
+# FLOATI-20-PIN-MISMATCH-NEEDS-1: a read-only projection of an existing journal record (design l.2887).
+_STATUS_LIVE_READ_PROJECTORS = {"cross_pin_mismatch": _project_cross_pin_mismatch}
+
+
 def _baseline_state() -> tuple[dict[str, dict], dict[str, str]]:
     """Recheck live bytes before reusing a content- and platform-bound template."""
     try:
@@ -242,14 +294,30 @@ def _baseline_state() -> tuple[dict[str, dict], dict[str, str]]:
     pairing = _PAIR_CONTRACT.read_bytes()
     if hashlib.sha256(pairing).hexdigest() != expected_fixture_sha256(_PAIR_CONTRACT):
         raise ValueError("attended pairing command contract digest changed")
+    node_questions = _NODE_QUESTIONS_CONTRACT.read_bytes()
+    if hashlib.sha256(node_questions).hexdigest() != expected_fixture_sha256(_NODE_QUESTIONS_CONTRACT):
+        raise ValueError("node questions command contract digest changed")
+    installed_pairing = _INSTALLED_PAIR_CONTRACT.read_bytes()
+    if hashlib.sha256(installed_pairing).hexdigest() != expected_fixture_sha256(_INSTALLED_PAIR_CONTRACT):
+        raise ValueError("installed pairing command contract digest changed")
+    installed_listener = _INSTALLED_LISTENER_CONTRACT.read_bytes()
+    if hashlib.sha256(installed_listener).hexdigest() != expected_fixture_sha256(_INSTALLED_LISTENER_CONTRACT):
+        raise ValueError("installed listener command contract digest changed")
+    prune = _PRUNE_CONTRACT.read_bytes()
+    ssh = _SSH_CONTRACT.read_bytes()
+    if hashlib.sha256(ssh).hexdigest() != expected_fixture_sha256(_SSH_CONTRACT):
+        raise ValueError("SSH qualification command contract digest changed")
+    if hashlib.sha256(prune).hexdigest() != expected_fixture_sha256(_PRUNE_CONTRACT):
+        raise ValueError("cross prune command contract digest changed")
     managed_release = _MANAGED_RELEASE_AMENDMENT.read_bytes()
     if hashlib.sha256(managed_release).hexdigest() != expected_fixture_sha256(_MANAGED_RELEASE_AMENDMENT):
         raise ValueError("managed release command amendment digest changed")
     rows, signatures = _baseline_template(
-        data, amendment, prepare, train, quiet, ask_replay, fleet_design, cross_optin, cross_transport, pairing, managed_release,
+        data, amendment, prepare, train, quiet, ask_replay, fleet_design, cross_optin, cross_transport, pairing,
+        node_questions, installed_pairing, installed_listener, prune, ssh, managed_release,
         str(worker_workspace_root().parent),
     )
-    if len(_ADMINISTRATION) != 68 or not set(_ADMINISTRATION) <= set(rows):
+    if len(_ADMINISTRATION) != 74 or not set(_ADMINISTRATION) <= set(rows):
         raise ValueError("reviewed administration exceptions do not bind the fixture")
     return rows, signatures
 
@@ -257,7 +325,9 @@ def _baseline_state() -> tuple[dict[str, dict], dict[str, str]]:
 @lru_cache(maxsize=4)
 def _baseline_template(
     data: bytes, amendment: bytes, prepare: bytes, train: bytes, quiet: bytes, ask_replay: bytes,
-    fleet_design: bytes, cross_optin: bytes, cross_transport: bytes, pairing: bytes, managed_release: bytes, temporary_parent: str,
+    fleet_design: bytes, cross_optin: bytes, cross_transport: bytes, pairing: bytes, node_questions: bytes,
+    installed_pairing: bytes, installed_listener: bytes, prune: bytes, ssh: bytes, managed_release: bytes,
+    temporary_parent: str,
 ) -> tuple[dict, dict]:
     """Private templates are never returned through the mutable public API."""
     fixture = json.loads(data)
@@ -392,6 +462,41 @@ def _baseline_template(
         raise ValueError("attended pairing command contract scope changed")
     rows.update(pair_rows)
 
+    questions_document = json.loads(node_questions)
+    questions_rows = _from_commands(questions_document["commands"])
+    if (questions_document.get("schema_version") != 0 or set(questions_rows) != {"node questions"}
+            or set(questions_rows) & set(rows)):
+        raise ValueError("node questions command contract scope changed")
+    rows.update(questions_rows)
+
+    installed_document = json.loads(installed_pairing)
+    installed_rows = _from_commands(installed_document["commands"])
+    if (installed_document.get("schema_version") != 0 or set(installed_rows) != _INSTALLED_PAIR_PATHS
+            or set(installed_rows) & set(rows)):
+        raise ValueError("installed pairing command contract scope changed")
+    rows.update(installed_rows)
+
+    listener_document = json.loads(installed_listener)
+    listener_rows = _from_commands(listener_document["commands"])
+    if (listener_document.get("schema_version") != 0 or set(listener_rows) != _INSTALLED_LISTENER_PATHS
+            or set(listener_rows) & set(rows)):
+        raise ValueError("installed listener command contract scope changed")
+    rows.update(listener_rows)
+
+    prune_document = json.loads(prune)
+    prune_rows = _from_commands(prune_document["commands"])
+    if (prune_document.get("schema_version") != 0 or set(prune_rows) != {"cross prune"}
+            or set(prune_rows) & set(rows)):
+        raise ValueError("cross prune command contract scope changed")
+    rows.update(prune_rows)
+
+    ssh_document = json.loads(ssh)
+    ssh_rows = _from_commands(ssh_document["commands"])
+    if (ssh_document.get("schema_version") != 0 or set(ssh_rows) != {"cross qualify-ssh"}
+            or set(ssh_rows) & set(rows)):
+        raise ValueError("SSH qualification command contract scope changed")
+    rows.update(ssh_rows)
+
     release_document = json.loads(managed_release)
     release_rows = _from_commands(release_document["commands"])
     release_path = "confluence release"
@@ -428,7 +533,11 @@ def _baseline_template(
 
 
 def _setup_contract(temporary_parent: Path) -> dict:
-    """Pin this one administrative addition without changing the captured fixture."""
+    """Pin this one administrative addition without changing the captured fixture.
+
+    Re-baselined in the Harbor train 1214a composition (OPUS-RULED): `--unwire` joins
+    the confirm/teardown group as a false-by-default switch.
+    """
     def flag(name, *, metavar=None, required=False, choices=(), group=None, switch=False):
         return {"name": name, "metavar": metavar, "option_strings": ["--" + name],
                 "positional": False, "required": required,
@@ -444,8 +553,8 @@ def _setup_contract(temporary_parent: Path) -> dict:
                           flag("seat", choices=harnesses), flag("session", metavar="SESSION"),
                           flag("executable", metavar="PATH"), flag("hook", choices=harnesses),
                           flag("confirm", metavar="TOKEN", group=0),
-                          flag("teardown", group=0, switch=True)],
-            "mutually_exclusive_groups": [{"required": False, "arguments": ["confirm", "teardown"]}],
+                          flag("teardown", group=0, switch=True), flag("unwire", group=0, switch=True)],
+            "mutually_exclusive_groups": [{"required": False, "arguments": ["confirm", "teardown", "unwire"]}],
             "example_argv": ["setup", "--root", str(temporary_parent / "floati-contract")]}
 
 

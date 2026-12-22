@@ -77,5 +77,5 @@ REAL_TEMP_ROOT = (
 # an instrument that reports itself as the defect teaches people to add
 # exceptions to instruments.
 PLATFORM_TEMP_LITERAL = re.compile(
-    r'dir\s*=\s*"(' + "|".join(("\x2fprivate/tmp", "\x2ftmp", r"\x2fvar/folders[^\"]*")) + r')"'
+    r'dir\s*=\s*"(' + "|".join(("\x2fprivate/tmp", "\x2ftmp", "\x2fvar/folders" + r"[^\"]*")) + r')"'
 )

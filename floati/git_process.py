@@ -17,6 +17,11 @@ GIT_MAINTENANCE_OPTIONS: tuple[str, ...] = (
 )
 
 
+# Older Git ignores GIT_NO_LAZY_FETCH. Deny all transports as well.
+LOCAL_GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+FILE_CLONE_ENV = {**LOCAL_GIT_ENV, "GIT_ALLOW_PROTOCOL": "file"}
+
+
 _FIXED_GIT_ENVIRONMENT = {
     "GIT_ASKPASS": "/usr/bin/false",
     "GIT_ATTR_NOSYSTEM": "1",
@@ -36,7 +41,7 @@ _FIXED_GIT_ENVIRONMENT = {
 }
 
 
-def fixed_git_environment(executable: str, *, local_only: bool = False) -> dict[str, str]:
+def fixed_git_environment(executable: str) -> dict[str, str]:
     """Return a fixed environment without inheriting ambient Git coordinates."""
 
     executable_path = Path(executable)
@@ -45,9 +50,7 @@ def fixed_git_environment(executable: str, *, local_only: bool = False) -> dict[
         search_directories.insert(0, str(executable_path.parent))
     environment = dict(_FIXED_GIT_ENVIRONMENT)
     environment["PATH"] = os.pathsep.join(dict.fromkeys(search_directories))
-    if local_only:
-        # For Git versions that predate GIT_NO_LAZY_FETCH, deny every protocol too.
-        environment.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+    environment.update(LOCAL_GIT_ENV)
     return environment
 
 

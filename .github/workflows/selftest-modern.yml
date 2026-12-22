@@ -24,6 +24,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+      - name: Require full history for the deployment writer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --is-shallow-repository)" = false || { echo "Full Git history required. Use fetch-depth 0." >&2; exit 1; }
       - name: Fetch origin/main for the landing classifier
         shell: bash
         run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main

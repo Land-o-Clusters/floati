@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from floati.events import EventLog
 from tests import test_seat_execution_host_tool_native as native_fixture
-from tests.readiness import Readiness, wait_join, wait_readable, wait_until
+from tests.readiness import Readiness, wait_join, wait_readable
 
 
 class HostPermissionDeadlineTests(unittest.TestCase):
@@ -44,7 +44,7 @@ class HostPermissionDeadlineTests(unittest.TestCase):
         return observer.observe_codex_host(self.fixture.root.path, payload,
             now=self.fixture.now, launch=False)
 
-    def wait_exit(self, owner):
+    def wait_exit(self, owner, readiness=None):
         result = []
         def exited():
             value = owner.poll()
@@ -52,7 +52,9 @@ class HostPermissionDeadlineTests(unittest.TestCase):
                 result.append(value)
                 return True
             return False
-        wait_until(exited, "owned native deadline child %s exit/reap" % owner.pid)
+        if readiness is None:
+            readiness = Readiness("owned native deadline child %s exit/reap" % owner.pid)
+        readiness.until(exited)
         return result[0]
 
     def clear(self, observer):
@@ -228,7 +230,9 @@ class HostPermissionDeadlineTests(unittest.TestCase):
                         owner.cancel()
                         wait_join(watcher, "owned native invalidation child cleanup")
                 self.assertEqual(owner.pid, observed[0].si_pid)
-            self.assertEqual(0, owner.poll())
+            # NOTE_EXIT can precede a waitable status. Reap this child
+            # within the same watchdog that bounded the kernel event.
+            self.assertEqual(0, self.wait_exit(owner, exited))
         self.assertEqual([], EventLog(self.fixture.root).event_records())
 
     def test_duplicate_start_reuses_one_owned_process_for_the_exact_occurrence(self):

@@ -55,6 +55,7 @@ class BusScaleNativeEntryPolicyTests(unittest.TestCase):
         self.fixture = self.scratch / "scale-fleet"
         self.fixture.mkdir(mode=0o700)
         self.doctor_env = {
+            "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "",
             "HOME": str(self.home), "PATH": "/usr/bin:/bin", "GIT_ATTR_NOSYSTEM": "1",
         }
         self.doctor_argvs = (
@@ -253,9 +254,13 @@ class BusScaleNativeEntryPolicyTests(unittest.TestCase):
         repository.rename(workspace)
         workspace.chmod(0o700)
         command = fixed_git_command("/usr/bin/git", workspace, ("rev-parse", "--show-toplevel"))
-        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin"}
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin",
+               "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
         self.assertTrue(_entry.scratch_git_probe(command, {"env": env}, workspace))
         variants = (
+            {},
+            {"env": dict(env, GIT_ALLOW_PROTOCOL="file")},
+            {"env": dict(env, GIT_NO_LAZY_FETCH="0")},
             {"env": dict(env, GIT_DIR=str(self.fixture))},
             {"env": dict(env, DYLD_INSERT_LIBRARIES="\x2ftmp/library")},
             {"env": dict(env, HOME="/")},

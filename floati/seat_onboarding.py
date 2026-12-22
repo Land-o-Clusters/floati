@@ -20,7 +20,7 @@ from .codex_wait_contract import WORKSPACE_MAP_RELATIVE, resolve_participant, Co
 from .events import EventLog
 from .cursor import SparseCursor
 from .errors import ProtocolRefusal
-from .git_process import fixed_git_command, fixed_git_environment
+from .git_process import FILE_CLONE_ENV, fixed_git_command, fixed_git_environment
 from .jsonl import _locked_path, transact
 from .registry import Registry, REGISTRY_KINDS, utc_now
 from .ids import uuid7_hex
@@ -110,8 +110,11 @@ def _save(path, record):
 
 
 def _git(repository, *arguments):
+    environment = fixed_git_environment("/usr/bin/git")
+    if arguments[:1] == ("clone",):
+        environment.update(FILE_CLONE_ENV)
     result = subprocess.run(fixed_git_command("/usr/bin/git", repository, arguments),
-        env=fixed_git_environment("/usr/bin/git"), capture_output=True, text=True, timeout=120)
+        env=environment, capture_output=True, text=True, timeout=120)
     if result.returncode:
         _refuse("seat Git operation failed: " + result.stderr.strip())
     return result.stdout.strip()

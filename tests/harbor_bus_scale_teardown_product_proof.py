@@ -142,6 +142,9 @@ class TeardownProductProofFlaggedIndexTests(unittest.TestCase):
     def git(self, repository, *arguments):
         argv = fixed_git_command("/usr/bin/git", repository, arguments)
         environment = fixed_git_environment("/usr/bin/git")
+        if (arguments == ("fetch", "--quiet", "--depth=1", str(ROOT), PRODUCT)
+                and repository in (self.base / "object-bank.git", self.base / "checkout")):
+            environment["GIT_ALLOW_PROTOCOL"] = "file"
         result = subprocess.run(argv, cwd=str(self.base), env=environment,
                                 capture_output=True, timeout=30)
         self.record["git_commands"].append({

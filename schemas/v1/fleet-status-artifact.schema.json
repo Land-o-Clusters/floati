@@ -346,10 +346,52 @@
         "adhoc_threads": {"$ref": "adhoc-thread-status.schema.json"},
         "fleet_presence": {"$ref": "fleet-presence-receipt.schema.json#/$defs/projection"},
         "unrecognized_kinds": {"type": "array", "maxItems": 100000, "items": {"$ref": "#/$defs/unrecognized_kind"}},
-        "installer_shadow": {"$ref": "#/$defs/installer_shadow"}
+        "installer_shadow": {"$ref": "#/$defs/installer_shadow"},
+        "cross_pin_mismatch": {"$ref": "#/$defs/cross_pin_mismatch"}
       }
     }
     ,
+    "cross_pin_mismatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "items", "cause"],
+      "properties": {
+        "state": {"enum": ["none", "read", "unknown"]},
+        "items": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/cross_pin_mismatch_item"}},
+        "cause": {"type": ["string", "null"]}
+      }
+    },
+    "cross_pin_mismatch_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pair_id", "label", "count", "sources", "first", "latest", "detail", "remedy"],
+      "properties": {
+        "pair_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "label": {"type": ["string", "null"]},
+        "count": {"type": "integer", "minimum": 1},
+        "sources": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dial", "listener"],
+          "properties": {"dial": {"type": "integer", "minimum": 0}, "listener": {"type": "integer", "minimum": 0}}
+        },
+        "first": {"$ref": "#/$defs/cross_pin_mismatch_event"},
+        "latest": {"$ref": "#/$defs/cross_pin_mismatch_event"},
+        "detail": {"type": "string"},
+        "remedy": {"type": "string"}
+      }
+    },
+    "cross_pin_mismatch_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record_id", "seq", "source", "direction"],
+      "properties": {
+        "record_id": {"type": "string"},
+        "seq": {"type": "integer", "minimum": 1},
+        "source": {"enum": ["dial", "listener"]},
+        "direction": {"type": ["string", "null"]}
+      }
+    },
     "unrecognized_kind": {
       "type": "object",
       "additionalProperties": false,

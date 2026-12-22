@@ -31,7 +31,7 @@ INBOUND_HOLD_KINDS = frozenset(INBOUND_HOLD_SPECS)
 
 _UUID7 = r"[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}"
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
-_MESSAGE = re.compile(r"msg-" + _UUID7 + r"\Z")
+_MESSAGE = re.compile(r"(?:msg|rmsg)-" + _UUID7 + r"\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 

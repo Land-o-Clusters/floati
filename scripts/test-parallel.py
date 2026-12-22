@@ -90,6 +90,7 @@ from parallel_isolation import make_worker_environment, apply_serial_rules, _pla
 from parallel_plan import make_plan, validate_plan, reconcile, compare_results, worker_limit, validate_worker_count, plan_estimates
 from parallel_plan import shard_census, shard_unit_keys
 from parallel_profile import profile_weights, profile_csv
+from parallel_profile import balance_verdict, drift_verdict, full_head, pricing_verdict, receipt_path
 from parallel_unittest import discover_suite, select_suite, run_suite
 from parallel_processes import ProcessTree, validate_ownership_receipt
 
@@ -490,13 +491,50 @@ def reference_profile(durations: dict, census: dict) -> tuple:
 
 
 def committed_platform_profile(root: Path, source_head: str):
+    """This platform's committed CSV and its receipt (None if absent), at the source head."""
     platform_name = {'darwin': 'macos', 'linux': 'linux'}.get(sys.platform)
     if platform_name is None:
         return None
     relative = f'scripts/profiles/harbor-{platform_name}.csv'
     if not _git(root, 'ls-tree', '--name-only', source_head, '--', relative):
         return None
-    return root / relative, _git(root, 'show', f'{source_head}:{relative}')
+    receipt = receipt_path(Path(relative)).as_posix()
+    receipt_data = (_git(root, 'show', f'{source_head}:{receipt}')
+                    if _git(root, 'ls-tree', '--name-only', source_head, '--', receipt) else None)
+    return root / relative, _git(root, 'show', f'{source_head}:{relative}'), receipt_data, relative
+
+
+def history_contains(root: Path, source_head: str):
+    """True when a measured head is this tree's own history; None when unprovable."""
+    def contains(measured):
+        if not full_head(measured):
+            return False
+        try:
+            _git(root, 'merge-base', '--is-ancestor', measured, source_head)
+        except subprocess.CalledProcessError as error:
+            return False if error.returncode == 1 else None
+        return True
+    return contains
+
+
+def reference_pricing(durations: dict) -> dict:
+    """A serial reference prices by its own measured methods, or by count if it has none."""
+    return {'verdict': 'current' if durations else 'missing', 'priced': bool(durations),
+            'weights': 'serial reference seconds' if durations else 'test counts',
+            'origin': 'reference', 'profile': None, 'profile_sha256': None,
+            'findings': [] if durations else ['reference_has_no_durations'],
+            'coverage': None, 'receipt': None}
+
+
+def pricing_summary(pricing: dict) -> dict:
+    """The verdict as one CI log line can carry it: words and counts, no ID lists or paths."""
+    coverage = pricing.get('coverage') or {}
+    return {'verdict': pricing['verdict'], 'priced': pricing['priced'],
+            'weights': pricing['weights'], 'origin': pricing['origin'],
+            'profile': pricing['profile'], 'findings': pricing['findings'],
+            **{key: len(coverage.get(key, ())) for key in ('unpriced_ids', 'new_ids', 'unused_ids')},
+            'expensive_ids': len((pricing.get('drift') or {}).get('expensive', ())),
+            'balance': pricing.get('balance')}
 
 
 def launch(mode: str, output: Path, workers=None, reference=None, profile=None, *, shard=None) -> dict:
@@ -562,22 +600,44 @@ def _launch(mode: str, output: Path, workers, reference, cancellation, profile=N
         costs = None
         weight_source = 'test counts'
         profile_input = None
+        pricing = priced_rows = None
         if profile is not None:
             profile_path = Path(profile).resolve(strict=True)
-            profile_input = profile_path, profile_path.read_bytes()
+            profile_data = profile_path.read_bytes()
+            profile_weights(profile_data, census)  # An explicit malformed profile still refuses the run.
+            sibling = receipt_path(profile_path)
+            profile_input = (profile_path, profile_data,
+                             sibling.read_bytes() if sibling.is_file() else None,
+                             profile_path.name, 'explicit')
         elif reference is None and mode in ('plan', 'run'):
-            profile_input = committed_platform_profile(root, report['source']['head'])
+            committed = committed_platform_profile(root, report['source']['head'])
+            if committed is not None:
+                profile_input = (*committed, 'committed')
         if profile_input is not None:
-            profile_path, profile_data = profile_input
-            costs, audit = profile_weights(profile_data, census)
-            report['profile'] = {'path': str(profile_path), **audit}
-            weight_source = 'profile seconds'
+            profile_path, profile_data, receipt_data, profile_name, origin = profile_input
+            # A missing, foreign or unreadable committed profile is a verdict, never a refused run.
+            priced, pricing = pricing_verdict(
+                census, platform=sys.platform, profile=profile_data, receipt=receipt_data,
+                is_ancestor=history_contains(root, report['source']['head']),
+                origin=origin, name=profile_name)
+            priced_rows = profile_data
+            if priced is not None:
+                costs, audit = profile_weights(profile_data, census)
+                report['profile'] = {'path': str(profile_path), **audit}
+                weight_source = 'profile seconds'
         elif reference is not None:
             costs, audit = reference_profile(durations, census)
             report['profile'] = {'source': 'serial reference', 'path': str(reference_path),
                                  'reference_sha256': reference_hash,
                                  'sha256_format': 'canonical test_id,seconds CSV', **audit}
             weight_source = 'serial reference seconds'
+            pricing = reference_pricing(durations)
+            priced_rows = profile_csv(durations) if durations else None
+        elif mode in ('plan', 'run'):
+            _, pricing = pricing_verdict(census, platform=sys.platform, profile=None, receipt=None,
+                                         is_ancestor=None)
+        if pricing is not None:
+            report['pricing'] = pricing
         if shard is not None:
             keys = shard_unit_keys(census, shard_count, costs)[index - 1]
             report['shard'] = {'index': index, 'count': shard_count,
@@ -596,6 +656,8 @@ def _launch(mode: str, output: Path, workers, reference, cancellation, profile=N
                       weights=weight_source)
         if costs is not None:
             report['estimates'] = plan_estimates(plan, costs)
+            if pricing is not None and pricing['priced']:
+                pricing['balance'] = balance_verdict(plan, costs)
         write_json(output / 'plan.json', plan)
         report['phase_seconds']['discovery_and_plan'] = time.monotonic() - phase_start
         cancellation.check()
@@ -625,6 +687,11 @@ def _launch(mode: str, output: Path, workers, reference, cancellation, profile=N
             cancellation.check()
             aggregate = reconcile(census, plan, report['results'])
             report.update(aggregate=aggregate, status='complete', successful=aggregate['successful'])
+            if pricing is not None:
+                measured = {}
+                for result in report['results']:
+                    measured.update(result.get('test_durations') or {})
+                report['pricing'] = drift_verdict(pricing, priced_rows, census, measured)
             if reference_aggregate is not None:
                 comparison = compare_results(reference_aggregate, aggregate)
                 report['comparison'] = comparison
@@ -743,6 +810,8 @@ def main(argv=None):
         'interruption', 'final_path', 'estimates') if key in report}
     summary['cleanup'] = {key: value for key, value in report['cleanup'].items()
                           if key != 'ownership'}
+    if 'pricing' in report:
+        summary['pricing'] = pricing_summary(report['pricing'])
     summary['counts'] = {'population': len(report.get('census', {}).get('ids', [])),
                          'results': len(report['results']),
                          'tests_run': report.get('aggregate', {}).get('tests_run')}

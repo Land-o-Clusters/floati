@@ -169,7 +169,12 @@ class _WaiterInputsWatch:
         if not self.complete:
             return
         try:
-            self.source = BoardFilesystemWakeup(self.root.tenant_home, _paths=self.paths)
+            # A selected archive may include empty directories. Preserve the
+            # census type rather than inferring it from a later path lookup.
+            directories = {path for path, signature in self.census_signatures.items()
+                           if stat.S_ISDIR(signature[2])}
+            self.source = BoardFilesystemWakeup(self.root.tenant_home, _paths=self.paths,
+                                                _directories=directories)
         except (OSError, ProtocolRefusal) as exc:
             self._unavailable(exc)
 

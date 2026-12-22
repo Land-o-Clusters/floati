@@ -23,7 +23,15 @@
       },
       "steps": [
         {
-          "uses": "actions/checkout@v4"
+          "uses": "actions/checkout@v4",
+          "with": {
+            "fetch-depth": 0
+          }
+        },
+        {
+          "name": "Require full history for the deployment writer",
+          "shell": "bash",
+          "run": "set -euo pipefail\ntest \"$(git rev-parse --is-shallow-repository)\" = false || { echo \"Full Git history required. Use fetch-depth 0.\" >&2; exit 1; }"
         },
         {
           "uses": "actions/setup-python@v5",

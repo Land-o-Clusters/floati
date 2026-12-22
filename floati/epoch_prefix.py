@@ -28,6 +28,38 @@ def _prefix_positions(prefixes):
     return positions
 
 
+_GRAMMAR_CACHE = {}
+
+
+def _fixed_fields(value):
+    if type(value) is str:
+        return True
+    if type(value) in (tuple, frozenset):
+        return all(_fixed_fields(item) for item in value)
+    return False
+
+
+def _frozen_table(name, table, freeze):
+    # The normal vocabularies have only immutable string/tuple/frozenset
+    # entries. Check every live key and value, retaining strong references.
+    # An open or mutable shape always goes through the recursive freezer.
+    if type(table) is not dict:
+        return freeze(table)
+    cached = _GRAMMAR_CACHE.get(name)
+    if cached is not None and len(table) == len(cached[0]):
+        for (key, value), (old_key, old_value) in zip(table.items(), cached[0]):
+            if key is not old_key or value is not old_value:
+                break
+        else:
+            return cached[1]
+    entries = tuple(table.items())
+    if all(type(key) is str and _fixed_fields(value) for key, value in entries):
+        result = tuple(sorted(entries))
+        _GRAMMAR_CACHE[name] = entries, result
+        return result
+    return freeze(table)
+
+
 def _grammar_contract():
     """Value snapshots, never aliases to mutable validator vocabularies."""
     from . import records
@@ -39,9 +71,18 @@ def _grammar_contract():
         if isinstance(value, (tuple, list)):
             return tuple(frozen(child) for child in value)
         return value
-    return (records.validate_record, frozen(records._SPECS), frozen(records._V1_FIELDS),
-        frozen(getattr(records, "_MESSAGE_ENVELOPE_FIELDS", None)),
-        frozen(getattr(records, "_MESSAGE_ENVELOPE_FIELD_SHAPES", None)),
+    def fields(name):
+        value = getattr(records, name, None)
+        cached = _GRAMMAR_CACHE.get(name)
+        if cached is not None and cached is value:
+            return value
+        if _fixed_fields(value):
+            _GRAMMAR_CACHE[name] = value
+            return value
+        return frozen(value)
+    return (records.validate_record, _frozen_table("_SPECS", records._SPECS, frozen),
+        _frozen_table("_V1_FIELDS", records._V1_FIELDS, frozen),
+        fields("_MESSAGE_ENVELOPE_FIELDS"), fields("_MESSAGE_ENVELOPE_FIELD_SHAPES"),
         getattr(records, "_message_envelope_field_shapes", None))
 
 

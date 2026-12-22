@@ -30,6 +30,7 @@ from tests.private_artifacts import require_private_artifact
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ".github/workflows/probe.yml"
+HOSTED_SHARDS = 14
 MODERN_SELFTEST_TRIGGERS = {
     "schedule": [{"cron": "17 6 * * *"}],
     "push": {"tags": ["v*"]},
@@ -250,11 +251,28 @@ HARBOR_MAC_PARALLEL_LIVE = (
     "          python3 -m floati.selftest --workers 4 --output \"$output\"\n"
 )
 
+HARBOR_HISTORY_STEP = """      - name: Require full history for the deployment writer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --is-shallow-repository)" = false || { echo "Full Git history required. Use fetch-depth 0." >&2; exit 1; }
+"""
+
 # (from-481afae4, to-live, what it is) — the whole substitution set, in one
 # place, so the pin cannot name a subset of the cold diff.
-HARBOR_SUBSTITUTION_COUNT = 7
+HARBOR_SUBSTITUTION_COUNT = 9
 HARBOR_SUBSTITUTIONS = (
     (HARBOR_NAME_481AFAE4, HARBOR_NAME_LIVE, "the workflow name"),
+    (
+        "          fetch-depth: 0\n      # CI-GREEN-18:",
+        "          fetch-depth: 0\n" + HARBOR_HISTORY_STEP + "      # CI-GREEN-18:",
+        "the Linux deployment history check",
+    ),
+    (
+        "          fetch-depth: 0\n      - name: Fetch origin/main",
+        "          fetch-depth: 0\n" + HARBOR_HISTORY_STEP + "      - name: Fetch origin/main",
+        "the Mac deployment history check",
+    ),
     (
         HARBOR_CONCURRENCY_481AFAE4,
         HARBOR_CONCURRENCY_LIVE,
@@ -713,7 +731,8 @@ class WorkflowRunnerFenceTests(unittest.TestCase):
         ]
         self.assertRegex(
             install,
-            r"^python -m pip install build==[0-9]+\.[0-9]+\.[0-9]+ twine==[0-9]+\.[0-9]+\.[0-9]+$",
+            r"^python -m pip install build==[0-9]+\.[0-9]+\.[0-9]+ "
+            r"twine==[0-9]+\.[0-9]+\.[0-9]+ packaging==[0-9]+\.[0-9]+$",
         )
 
     def test_every_workflow_in_this_tree_passes_or_is_private(self) -> None:
@@ -765,13 +784,13 @@ class WorkflowRunnerFenceTests(unittest.TestCase):
             baseline.splitlines(keepends=True), live.splitlines(keepends=True), n=0,
         ))
         self.assertEqual(
-            "050ca77e4b1392139f8a251e13016fbd133fd9c74fdb389e82c142978511d66b",
+            "3b1b77c21ba3373f8056a9d1a16d356ba925a614f1882c1c526d303c69606ddf",
             hashlib.sha256(diff.encode()).hexdigest(),
             "harbor workflow moved beyond the reviewed hosted Linux changes",
         )
         modern = REPOSITORY_ROOT / ".github/workflows/harbor-selftest-modern.yml"
         self.assertEqual(
-            "9748805ef11900dfc78e5a0e1f243171c1754e35fdcaeced1e234e58692d4839",
+            "ee45c41efea401d6353eb556c7225f0cedf71edda8883bf3166f3f53a28d2817",
             hashlib.sha256(modern.read_bytes()).hexdigest(),
             "modern Harbor workflow moved beyond the reviewed standalone definition",
         )
@@ -784,7 +803,9 @@ class WorkflowRunnerFenceTests(unittest.TestCase):
         main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
         linux = jobs["linux-selftest"]
         verdict = jobs["linux-selftest-verdict"]
-        expected_matrix = "${{ fromJSON((" + main_push + ") && '[1,2,3,4,5,6]' || '[0]') }}"
+        shards = list(range(1, HOSTED_SHARDS + 1))
+        encoded = json.dumps(shards, separators=(",", ":"))
+        expected_matrix = "${{ fromJSON((" + main_push + ") && '" + encoded + "' || '[0]') }}"
         expected_verdict = "${{ !cancelled() && (" + main_push + ") }}"
         with self.subTest(route="linux matrix"):
             self.assertEqual({"shard": expected_matrix}, linux["strategy"]["matrix"])
@@ -811,10 +832,20 @@ class WorkflowRunnerFenceTests(unittest.TestCase):
         modern_verdict = modern["jobs"]["linux-selftest-verdict"]
         self.assertEqual("ubuntu-24.04", modern_linux["runs-on"])
         self.assertEqual("ubuntu-24.04", modern_verdict["runs-on"])
-        self.assertEqual(
-            {"shard": [1, 2, 3, 4, 5, 6], "python": ["3.12.13", "3.13.18"]},
-            modern_linux["strategy"]["matrix"],
-        )
+        with self.subTest(route="modern matrix"):
+            self.assertEqual(
+                {"shard": shards, "python": ["3.12.13", "3.13.18"]},
+                modern_linux["strategy"]["matrix"],
+            )
+        for runner, check, version in ((linux, verdict, "3.9"),
+                                       (modern_linux, modern_verdict, "${{ matrix.python }}")):
+            with self.subTest(runner=version):
+                step, = [s for s in runner["steps"] if s.get("if") == "matrix.shard != 0"]
+                self.assertIn("scripts/test-parallel.py run --workers 2 ", step["run"])
+                self.assertIn(f'--shard-count {HOSTED_SHARDS} --shard-index "$SHARD"', step["run"])
+            with self.subTest(verifier=version):
+                verify, = [s["run"] for s in check["steps"] if "verify-ci-shards.py" in s.get("run", "")]
+                self.assertIn(f'--shards {HOSTED_SHARDS} --python-version {version} --head "$GITHUB_SHA"', verify)
         self.assertEqual(
             {"python": ["3.12.13", "3.13.18"]}, modern_verdict["strategy"]["matrix"]
         )

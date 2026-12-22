@@ -18,6 +18,7 @@ from floati.cross_pair_codes import direction_key, gate_prefix
 from floati.cross_pair_storage import Opening, require_gate_owner
 from floati.errors import ProtocolRefusal
 from tests.cross_pair_fixtures import FixtureAnchor, seed_activation
+from tests.temp_roots import REAL_TEMP_ROOT
 from tests.test_cross_journal import ENABLE_ONE, _OwnedEnableInventory
 
 _PAIR = "a" * 32
@@ -778,7 +779,10 @@ class CrossLanTests(TestCase):
 
     @classmethod
     def setUpClass(cls):
-        temporary = TemporaryDirectory()
+        # The canonical fixture root (tests/temp_roots.py), never TMPDIR: on Darwin the parallel runner deliberately
+        # spells TMPDIR through the <temp> alias, and an installed cross folder is canonical (FloatiRoot resolves its
+        # home), so the product's channel lookup rightly refuses a symlinked spelling.
+        temporary = TemporaryDirectory(dir=REAL_TEMP_ROOT)
         cls.addClassCleanup(temporary.cleanup)
         cls.directory = Path(temporary.name)
         (cls.directory / "openssl.cnf").write_text(

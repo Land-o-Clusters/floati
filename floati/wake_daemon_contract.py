@@ -19,6 +19,7 @@ from .registry import Registry, utc_now
 from .root import FloatiRoot
 from .wake_control import validate_session_id
 from .wake_daemon_roll import (
+    _regular_or_absent,
     consent_relative,
     ensure_rolled,
     lifecycle_relative,
@@ -276,6 +277,30 @@ class DaemonLifecycleLedger:
     def __init__(self, root: FloatiRoot) -> None:
         self.root = root
 
+    def _archived_wake_rows(self, node: str, key: str) -> list[Dict[str, Any]]:
+        """Search this node's whole-file rolls while holding its lifecycle lock."""
+        parent = lifecycle_relative(node).parent
+        directory = self.root.resolve_relative(parent)
+        pattern = re.compile(re.escape(node) + r"\.(\d{8})T\d{6}Z(?:-\d+)?\.jsonl")
+        matches = []
+        for archive in directory.iterdir():
+            if not re.fullmatch(r"archive-\d{4}-\d{2}-\d{2}", archive.name):
+                continue
+            if archive.is_symlink() or not archive.is_dir():
+                raise IntegrityFailure("wake_evidence_unknown", "invalid lifecycle archive directory")
+            for path in archive.iterdir():
+                match = pattern.fullmatch(path.name)
+                if match is None or match[1] != archive.name[8:].replace("-", ""):
+                    continue
+                relative = parent / archive.name / path.name
+                if _regular_or_absent(path, relative) is None:
+                    raise IntegrityFailure("wake_evidence_unknown", "lifecycle archive disappeared")
+                matches.extend(
+                    row for row in read_records_snapshot(self.root, relative, allowed_kinds=DAEMON_KINDS)
+                    if row.get("idempotency_key") == key
+                )
+        return matches
+
     def record(
         self,
         coordinate: DaemonCoordinate,
@@ -293,6 +318,8 @@ class DaemonLifecycleLedger:
         exception_type: Optional[str] = None,
         exception_message: Optional[str] = None,
         conflict_remedy: Optional[str] = None,
+        replaying_wake: bool = False,
+        attempt_reason: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Append one lifecycle receipt, idempotent on ``idempotency_key``.
 
@@ -342,6 +369,17 @@ class DaemonLifecycleLedger:
         semantic = tuple(key for key in row if key not in {"id", "timestamp"})
 
         def decide(prior: list[Dict[str, Any]]):
+            if replaying_wake and event in {"wake_attempt", "adapter_unknown", "refused"}:
+                # ensure_rolled may itself have moved the original append.
+                # Reconstruct only its CPU verdict, never an arbitrary reason.
+                prior = [item for item in prior if item.get("idempotency_key") == idempotency_key]
+                prior.extend(self._archived_wake_rows(coordinate.node_id, idempotency_key))
+                if len(prior) > 1:
+                    raise IntegrityFailure("wake_evidence_unknown", "duplicate wake lifecycle key")
+                cpu_reasons = (attempt_reason, "wake_daemon_cycle_over_budget")
+                if (prior and prior[0]["kind"] == row["kind"]
+                        and reason_code in cpu_reasons and prior[0]["reason_code"] in cpu_reasons):
+                    row["reason_code"] = prior[0]["reason_code"]
             for existing in prior:
                 if existing.get("idempotency_key") != row["idempotency_key"]:
                     continue

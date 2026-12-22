@@ -25,7 +25,7 @@ from pathlib import Path
 
 from .admin_registry import RegistryAdminBackend
 from .errors import ProtocolRefusal
-from .git_process import GIT_MAINTENANCE_OPTIONS
+from .git_process import GIT_MAINTENANCE_OPTIONS, LOCAL_GIT_ENV
 from .role_library import RoleTemplateLibrary
 from .role_templates import RoleTemplate
 from .root import FloatiRoot, validate_identifier
@@ -200,6 +200,7 @@ def harbor_sha() -> str:
     """The running tree's HEAD SHA, git by the fixed candidate list."""
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(LOCAL_GIT_ENV)
     for candidate in _GIT_CANDIDATES:
         if not os.access(candidate, os.X_OK):
             continue

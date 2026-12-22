@@ -9,13 +9,15 @@ answer record's id. Nothing listens and nothing leaves the machine.
 from __future__ import annotations
 
 import io
-from tests.readiness import READY_SECONDS, Readiness, communicate
+from tests.readiness import READY_SECONDS, Readiness, communicate, run_process
 
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -190,13 +192,27 @@ class NetAsk1Tests(unittest.TestCase):
                 return questions[0]
             time.sleep(0.05)
 
+    def pending_questions(self, node: str) -> list[dict]:
+        result, artifact = self.invoke(
+            "node", "questions", "--root", str(self.fleet), "--as", node,
+        )
+        self.assertEqual(0, result.returncode, artifact)
+        return artifact["evidence"]["questions"]
+
     def test_ask_returns_the_correlated_answer_with_its_receipt(self) -> None:
         """The waiting command returns the answer text and that answer's ledger id."""
 
         process = self.spawn(*self.question_argv(
             note="what depth is the harbor", key="question-correlated", wait=int(READY_SECONDS * 2),
         ))
-        question = self.wait_for_question(process)
+        question, = Readiness("blue can discover the question").until(
+            lambda: self.pending_questions("blue")
+        )
+        self.assertEqual("what depth is the harbor", question["note"])
+        self.assertEqual(("floati", self.sha, "note.md"),
+                         (question["repo"], question["sha"], question["doc"]))
+        self.assertEqual([], self.pending_questions("red"))
+        self.assertEqual([question], self.pending_questions("blue"))
         replied, reply_artifact = self.invoke(*self.reply_argv(
             question["id"], disposition="answer", key="answer-correlated",
             note="twelve fathoms",
@@ -208,6 +224,7 @@ class NetAsk1Tests(unittest.TestCase):
         self.assertEqual("ok", artifact["status"])
         self.assertEqual("answered", artifact["evidence"]["outcome"])
         self.assertEqual("twelve fathoms", artifact["evidence"]["answer_note"])
+        self.assertEqual([], self.pending_questions("blue"))
         answer_id = artifact["evidence"]["answer_id"]
         stored = next(row for row in self.events() if row["id"] == answer_id)
         self.assertEqual("ask_answer", stored["kind"])
@@ -394,6 +411,213 @@ class NetAsk1Tests(unittest.TestCase):
         self.assertEqual(question["id"], timeout["reply_to"])
         self.assertEqual(question["id"], artifact["evidence"]["question_id"])
         self.assertEqual(timeout["id"], artifact["evidence"]["timeout_id"])
+        self.assertEqual([], self.pending_questions("blue"))
+
+    def test_renewed_wait_is_discoverable_only_while_active_after_timeout(self) -> None:
+        """A prior timeout must neither hide a new wait nor keep it visible afterward."""
+        from floati import ask
+
+        def request(wait):
+            return self.invoke_in_process(*self.question_argv(
+                note="is the channel open", key="renewed-wait", wait=wait,
+            ))
+
+        first, expired = request(0)
+        self.assertEqual(34, first.returncode, expired)
+        question_id = expired["evidence"]["question_id"]
+        self.assertEqual([], self.pending_questions("blue"))
+
+        observe = ask._observe
+        sampled = []
+
+        def observe_during_wait(root, requested_id):
+            seen = observe(root, requested_id)
+            if not sampled:
+                self.assertEqual("open", seen["state"], seen)
+                self.assertEqual(question_id, seen["question"]["id"])
+                before = self.events()
+                sampled.append(self.pending_questions("blue"))
+                self.assertEqual([], self.pending_questions("red"))
+                self.assertEqual(before, self.events())
+            return seen
+
+        with mock.patch.object(ask, "_observe", observe_during_wait):
+            second, renewed = request(1)
+
+        self.assertEqual(34, second.returncode, renewed)
+        self.assertEqual(question_id, renewed["evidence"]["question_id"])
+        self.assertNotEqual(expired["evidence"]["timeout_id"], renewed["evidence"]["timeout_id"])
+        self.assertEqual([], self.pending_questions("blue"))
+        self.assertEqual([question_id], [
+            row["id"] for row in self.events() if row["kind"] == "ask_question"
+        ])
+        self.assertEqual(1, len(sampled), "the retry never observed the open question")
+        self.assertEqual([question_id], [row["id"] for row in sampled[0]])
+
+    def expired_question(self, key):
+        result, artifact = self.invoke_in_process(*self.question_argv(note=key, key=key, wait=0))
+        self.assertEqual(34, result.returncode, artifact)
+        return artifact["evidence"]["question_id"]
+
+    def test_overlapping_retries_survive_one_exit_then_cancel(self):
+        from floati import ask
+
+        key = "overlapping-waits"
+        question_id = self.expired_question(key)
+        self.expired_question("other-expired-question")
+        before = self.events()
+        question = next(row for row in before if row["id"] == question_id)
+        # Direct homes derive tenant identity from the basename. Keep the
+        # tenant and question identical while changing the physical root.
+        other = shutil.copytree(self.fleet, self.base / "other" / self.fleet.name)
+        first = self.spawn(*self.question_argv(note=key, key=key, wait=int(READY_SECONDS * 2)))
+        visible, = Readiness("first renewed wait is visible").until(
+            lambda: self.pending_questions("blue")
+        )
+        self.assertEqual(question_id, visible["id"])
+        stop = threading.Event()
+
+        def overlap(_pause):
+            self.assertEqual([visible], self.pending_questions("blue"))
+            self.assertEqual([], self.pending_questions("red"))
+            result, artifact = self.invoke("node", "questions", "--root", str(other), "--as", "blue")
+            self.assertEqual(0, result.returncode, artifact)
+            self.assertEqual([], artifact["evidence"]["questions"])
+            self.assertEqual(question_id, self.expired_question(key))
+            self.assertEqual([visible], self.pending_questions("blue"))
+            self.reap(first)
+            self.assertEqual(-signal.SIGKILL, first.returncode)
+            self.assertEqual([visible], self.pending_questions("blue"))
+            stop.set()
+
+        with mock.patch.object(stop, "wait", overlap):
+            result = ask.wait_for_question(resolve_command_root(self.fleet), question,
+                                           READY_SECONDS, stop_waiting=stop)
+        self.assertEqual("cancelled", result["state"])
+        self.assertEqual([], self.pending_questions("blue"))
+        self.assertEqual(["ask_timeout"], [row["kind"] for row in self.events()[len(before):]])
+
+    def test_crashed_retry_leaves_no_discovery_and_reads_never_write(self):
+        key = "interrupted-wait"
+        question_id = self.expired_question(key)
+        before = self.events()
+        process = self.spawn(*self.question_argv(note=key, key=key, wait=int(READY_SECONDS * 2)))
+        visible, = Readiness("renewed wait before abrupt exit").until(
+            lambda: self.pending_questions("blue")
+        )
+        self.assertEqual(question_id, visible["id"])
+        digest = sha256(question_id.encode("ascii")).hexdigest()
+        lease = self.fleet / "state" / f"ask-wait-{digest}.lock"
+        self.assertEqual(b"", lease.read_bytes())
+        self.assertEqual(0o600, lease.stat().st_mode & 0o777)
+        self.reap(process)
+        self.assertEqual(-signal.SIGKILL, process.returncode)
+        self.assertEqual(before, self.events())
+
+        def snapshot():
+            return {path: (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+                    for path in self.fleet.rglob("*")}
+
+        root = resolve_command_root(self.fleet)
+        root.resolve_relative("events.jsonl.lock").unlink(missing_ok=True)
+        crashed = snapshot()
+        self.assertEqual([], self.pending_questions("blue"))
+        self.assertEqual(crashed, snapshot())
+
+    def test_wait_excludes_a_second_process_until_normal_or_exceptional_exit(self):
+        from floati.ask_wait import active_wait
+
+        def probe(handle):
+            child = run_process([
+                sys.executable, "-I", "-S", "-c",
+                "import fcntl, sys\n"
+                "try: fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "except BlockingIOError: sys.exit(3)\n",
+                str(handle.fileno()),
+            ], "try exclusive ownership of the wait lock", pass_fds=(handle.fileno(),))
+            return child.returncode
+
+        root = resolve_command_root(self.fleet)
+        for exceptional in (False, True):
+            with self.subTest(exceptional=exceptional):
+                question = "wait-exit-" + str(exceptional)
+                digest = sha256(question.encode("ascii")).hexdigest()
+                path = self.fleet / "state" / f"ask-wait-{digest}.lock"
+                try:
+                    with active_wait(root, question):
+                        # Retain an independent open description of this inode
+                        # through cleanup, even when the pathname is unlinked.
+                        handle = path.open("rb")
+                        self.addCleanup(handle.close)
+                        self.assertEqual(3, probe(handle))
+                        if exceptional:
+                            raise InterruptedError("end the wait")
+                except InterruptedError:
+                    self.assertTrue(exceptional)
+                else:
+                    self.assertFalse(exceptional)
+                self.assertEqual(0, probe(handle))
+
+    def test_ambiguous_wait_lock_cannot_reactivate_an_expired_question(self):
+        from floati.jsonl import _locked_path
+
+        key = "expired-private-question"
+        question_id = self.expired_question(key)
+        digest = sha256(question_id.encode("ascii")).hexdigest()
+        relative = Path("state") / f"ask-wait-{digest}.lock"
+        path = resolve_command_root(self.fleet).resolve_relative(relative)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.touch(mode=0o600)
+
+        def assert_unavailable():
+            result, artifact = self.invoke("node", "questions", "--root", str(self.fleet), "--as", "blue")
+            self.assertNotEqual(0, result.returncode, artifact)
+            self.assertNotIn("questions", artifact["evidence"])
+            self.assertNotIn(key, result.stdout)
+            self.assertEqual([], self.pending_questions("red"))
+
+        self.assertEqual([], self.pending_questions("blue"))
+        with _locked_path(path, exclusive=True, relative=relative):
+            assert_unavailable()
+        path.write_bytes(b"unexpected contents")
+        assert_unavailable()
+        path.unlink()
+        target = self.base / "foreign"
+        target.touch(mode=0o600)
+        path.symlink_to(target)
+        assert_unavailable()
+        self.assertEqual(b"", target.read_bytes())
+
+    def test_answer_and_decline_override_renewed_wait_before_poll_and_on_replay(self):
+        from floati import ask
+
+        for disposition, outcome in (("answer", "answered"), ("decline", "declined")):
+            with self.subTest(disposition=disposition):
+                key = "renew-" + disposition
+                question_id = self.expired_question(key)
+                argv = self.question_argv(note=key, key=key, wait=int(READY_SECONDS))
+                observe = ask._observe
+
+                def reply_before_poll(root, requested_id):
+                    self.assertEqual([question_id], [q["id"] for q in self.pending_questions("blue")])
+                    content = {"note": "yes"} if disposition == "answer" else {"reason": "off watch"}
+                    replied, receipt = self.invoke(*self.reply_argv(
+                        question_id, disposition=disposition, key="reply-" + key, **content,
+                    ))
+                    self.assertEqual(0, replied.returncode, receipt)
+                    self.assertEqual([], self.pending_questions("blue"))
+                    return observe(root, requested_id)
+
+                with mock.patch.object(ask, "_observe", reply_before_poll):
+                    result, observed = self.invoke_in_process(*argv)
+                self.assertEqual(0, result.returncode, observed)
+                self.assertEqual(outcome, observed["evidence"]["outcome"])
+                records = self.events()
+                result, replay = self.invoke_in_process(*argv)
+                self.assertEqual(0, result.returncode, replay)
+                self.assertEqual(observed, replay)
+                self.assertEqual(records, self.events())
+                self.assertEqual([], self.pending_questions("blue"))
 
     def test_answer_attributes_unmeasured_cost_to_the_asker(self) -> None:
         question_argv = self.question_argv(note="what changed", key="cost", wait=0)
@@ -1067,6 +1291,7 @@ class NetAsk1Tests(unittest.TestCase):
         self.assertEqual(0, process.returncode)
         self.assertEqual("ok", artifact["status"])
         self.assertEqual("declined", artifact["evidence"]["outcome"])
+        self.assertEqual([], self.pending_questions("blue"))
         self.assertNotEqual("answered", artifact["evidence"]["outcome"])
         stored = next(row for row in self.events() if row["kind"] == "ask_decline")
         self.assertEqual(stored["id"], artifact["evidence"]["decline_id"])

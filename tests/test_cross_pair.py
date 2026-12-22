@@ -113,6 +113,84 @@ class PairPanelsTests(unittest.TestCase):
             showing.shutdown(socket.SHUT_WR)
             self.assertIsNone(result.result(timeout=5))
 
+    def test_relay_completes_when_the_window_closes_before_stdin_ends(self):
+        """The window answers and closes, then stdin's EOF arrives, in one relay wakeup.
+
+        Darwin reports ENOTCONN when half-closing an AF_UNIX stream whose peer has
+        closed; Linux returns 0. The relay must still deliver the window's answer.
+        """
+        import os
+        import select
+        import socket
+        import threading
+        from contextlib import contextmanager
+        from time import monotonic
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from floati import cross_endpoint
+
+        window, showing = socket.socketpair()
+        reader, sender = os.pipe()
+        output, writer = os.pipe()
+        gone = threading.Event()
+        idle = []
+
+        class Provider:
+            @contextmanager
+            def open_pair_window(self):
+                yield window, monotonic() + 20
+
+        def answer_then_close():
+            showing.settimeout(10)
+            asked = showing.recv(3, socket.MSG_WAITALL)
+            showing.sendall(b"answer" if asked == b"ask" else b"wrong")
+            showing.close()
+            os.close(sender)
+            gone.set()
+
+        def gated(reads, writes, errors, timeout):
+            # The second idle wait, after "ask" is forwarded, starts only once the
+            # window is closed and stdin has reached EOF: both are then ready together.
+            if not writes and len(reads) == 2 and window.fileno() in reads:
+                idle.append(reads)
+                if len(idle) == 2:
+                    self.assertTrue(gone.wait(10), "the window peer never closed")
+            return select.select(reads, writes, errors, timeout)
+
+        os.write(sender, b"ask")
+        peer = threading.Thread(target=answer_then_close, daemon=True)
+        peer.start()
+        try:
+            with patch.object(cross_endpoint, "select", SimpleNamespace(select=gated)):
+                self.assertIsNone(cross_endpoint.run_endpoint("relay", Provider, reader, writer))
+            os.close(writer)
+            writer = None
+            self.assertEqual(b"answer", os.read(output, 64))
+        finally:
+            peer.join(10)
+            window.close()
+            for fd in (reader, output, writer):
+                if fd is not None:
+                    os.close(fd)
+
+    def test_relay_half_close_tolerates_only_a_departed_window(self):
+        import errno
+        import os
+        from floati.cross_endpoint import _half_close
+
+        class Window:
+            def __init__(self, code):
+                self.code = code
+
+            def shutdown(self, how):
+                raise OSError(self.code, os.strerror(self.code))
+
+        self.assertIsNone(_half_close(Window(errno.ENOTCONN)))
+        for code in (errno.EBADF, errno.EPIPE, errno.EINVAL):
+            with self.subTest(errno=errno.errorcode[code]), self.assertRaises(OSError) as raised:
+                _half_close(Window(code))
+            self.assertEqual(code, raised.exception.errno)
+
     def test_owned_ssh_pipes_are_binary_clean_and_discard_helper_diagnostics(self):
         from pathlib import Path
         import sys
@@ -358,6 +436,26 @@ class PairCeremonyTests(unittest.TestCase):
         self.assertNotIn("final_S", s.channel.sent)
         self.assertEqual("absent", t.result.state)
 
+    def test_unconfirmed_remedy_runs_through_the_real_parser_with_the_effective_root(self):
+        """P17: the printed remedy names the effective root and parses as the exact unpair request."""
+        import shlex
+        from floati.cli import _parser
+        from floati.cross_pair import outcome
+
+        pair_id = "6e5adfd61c91fc7e638d59c5355fde1e"
+        for root in ("/absolute/fleet", "\x2fUsers/me/it's a fleet"):
+            with self.subTest(root=root):
+                remedy = outcome("unconfirmed", pair_id, root=root).remedy
+                argv = shlex.split(remedy)
+                self.assertEqual("floati", argv[0])
+                args = _parser().parse_args(argv[1:])
+                self.assertEqual(("cross", "unpair", root, pair_id, None),
+                                 (args.command, args.cross_verb, args.root, args.pair_id, args.idempotency_key))
+        self.assertEqual("floati cross unpair --root /absolute/fleet --pair-id " + pair_id,
+                         outcome("unconfirmed", pair_id, root="/absolute/fleet").remedy)
+        with self.assertRaises(ValueError):
+            outcome("unconfirmed", pair_id)
+
     def test_keeps_code_free_completion_and_remedy_visible(self):
         from tests.cross_pair_fixtures import run_pair
 
@@ -373,6 +471,24 @@ class PairCeremonyTests(unittest.TestCase):
 
         s, _ = run_pair("lost_t")
         self.assertEqual(10, s.final_wait)
+
+    def test_the_frozen_clock_keeps_every_ceremony_deadline_exact_at_any_host_reading(self):
+        """`final_wait` is `(now + 10) - now`, which float arithmetic keeps exact only at some readings.
+
+        At this pinned reading (lowest bit 2**-33) `now + 10` crosses 2**20, where the ulp is 2**-32, so
+        the sum is a tie that rounds half-even to 1048582.0 and the difference is `10 - 2**-33`. A host fails
+        `test_final_t_wait_uses_the_full_ten_seconds` at such a reading for a reason that is the fixture's, not the
+        product's: the product only adds seconds and compares with `>=` (cross_pair._Exchange).
+        """
+        from tests.cross_pair_fixtures import frozen_clock
+
+        reading = 2.0 ** 20 - 4 + 2.0 ** -33
+        self.assertNotEqual(10, (reading + 10) - reading, "the pinned reading no longer reproduces the rounding")
+        now = frozen_clock(reading)
+        self.assertLessEqual(now, reading)
+        self.assertLess(reading - now, 1)
+        for seconds in (10, 30, 120, 600):
+            self.assertEqual(seconds, (now + seconds) - now)
 
     def test_both_local_policies_survive_published_activation_and_restart(self):
         from tests.cross_pair_fixtures import run_pair
@@ -409,10 +525,12 @@ class PairCeremonyTests(unittest.TestCase):
                 self.assertLessEqual(s.surface.reads, 1)
                 self.assertLessEqual(t.surface.reads, 1)
                 if s.result.state == "unconfirmed":
+                    from tests.cross_pair_fixtures import FIXTURE_ROOT
                     self.assertEqual(
-                        f"floati cross unpair --pair-id {s.result.pair_id} --idempotency-key {s.result.pair_id}",
+                        f"floati cross unpair --root '/fixture/it'\"'\"'s a fleet' --pair-id {s.result.pair_id}",
                         s.result.remedy,
                     )
+                    self.assertEqual("/fixture/it's a fleet", FIXTURE_ROOT)
                 for end in (s, t):
                     self.assertNotIn("\x1b", "\n".join(end.surface.captured))
                     self.assertNotIn("\u202e", "\n".join(end.surface.captured))

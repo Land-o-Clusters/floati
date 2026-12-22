@@ -110,6 +110,37 @@ class SyntheticGrammarTests(unittest.TestCase):
         }
         return parser, metadata
 
+    def test_exact_synopses_ignore_color_width_and_hidden_arguments(self):
+        from floati import command_codegen
+        parser, metadata = self.registry()
+        parser.add_argument('--private', action='store_true', help=argparse.SUPPRESS)
+        with mock.patch('floati.help_copy.HELP_COPY', metadata),\
+                mock.patch.dict('os.environ', {'PYTHON_COLORS': '1', 'COLUMNS': '20'}):
+            pages = command_codegen.help_pages(parser)
+        self.assertEqual({
+            '': 'floati --tenant TENANT {fixture}',
+            'fixture': 'floati --tenant TENANT fixture --scope SCOPE {inspect}',
+            'fixture inspect': (
+                'floati --tenant TENANT fixture --scope SCOPE inspect (--left | --right) '
+                '--mode {brief,full} [--pair FIRST SECOND] [--tag TAG] targets [targets ...]'
+            ),
+        }, {topic: page.split('SYNOPSIS\n    ', 1)[1].split('\n\n', 1)[0]
+            for topic, page in pages.items()})
+        for page in pages.values():
+            self.assertNotIn('--private', page)
+            self.assertNotIn('\x1b', page)
+
+    def test_grammar_keeps_options_on_both_sides_of_a_positional(self):
+        from floati import command_codegen
+        parser = argparse.ArgumentParser(prog='fixture', add_help=False)
+        parser.add_argument('--root')
+        parser.add_argument('node', metavar='NODE')
+        parser.add_argument('--harness', '-H', required=True)
+        commands = parser.add_subparsers()
+        commands.add_parser('show', aliases=['list'])
+        self.assertEqual('[--root ROOT] NODE --harness HARNESS [{show|list}]',
+                         command_codegen._grammar(parser))
+
     def test_nested_grammar_preserves_constraints_and_ancestor_arguments(self):
         from floati import command_codegen
         parser, metadata = self.registry()

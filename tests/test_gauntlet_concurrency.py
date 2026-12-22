@@ -11,6 +11,7 @@ import json
 import multiprocessing
 import os
 import queue
+import re
 import signal
 import sys
 import tempfile
@@ -19,12 +20,13 @@ import time
 import traceback
 import unittest
 from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 from unittest import mock
 
-from floati.errors import ProtocolRefusal
+from floati.errors import FloatiError, ProtocolRefusal
 from floati.decisions import DecisionRegister, decision_digest
 from floati.events import EventLog
 from floati.approvals import ApprovalLedger
@@ -824,17 +826,56 @@ def _mixed_run_receipt_race_hammer(
         _run_trace_hammer(base, start, results)
 
 
-def _wake_evaluate_hammer(base: str, key: str, start: object, results: object) -> None:
+@dataclass(frozen=True)
+class _WakeOutcome:
+    # The collector also prints partial results on a missing child.
+    ordinal: int
+    status: str
+    evaluate_ms: int
+    failure: str
+    artifact: object = field(repr=False)
+
+
+def _wake_failure(exc: BaseException) -> str:
+    name = type(exc).__name__
+    code = exc.code if isinstance(exc, FloatiError) else None
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code):
+        code = None
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name):
+        name = "unknown"
+    # Only follow explicit causes. A generic timeout doesn't identify a lock.
+    for _ in range(5):
+        if isinstance(exc, OSError) and type(exc.errno) is int:
+            return f"{name} code={code} errno={exc.errno}"
+        if exc.__cause__ is None:
+            break
+        exc = exc.__cause__
+    return f"{name} code={code}"
+
+
+def _wake_evaluate_hammer(
+    base: str, key: str, start: object, results: object, ordinal: int | None = None,
+) -> None:
     """Exercise the real controller in a separate process, never a mocked lock."""
     from floati.wake_hold import WakeHoldController
 
     root = FloatiRoot.open(Path(base), "alpha")
     start.wait()
+    started = time.monotonic() if ordinal is not None else None
     try:
         artifact = WakeHoldController(root).evaluate("bob", idempotency_key=key)
-        results.put(("ok", artifact))
+        if ordinal is None:
+            results.put(("ok", artifact))
+            return
     except BaseException as exc:
-        results.put(("error", f"{type(exc).__name__}:{getattr(exc, 'code', '')}"))
+        if ordinal is None:
+            results.put(("error", f"{type(exc).__name__}:{getattr(exc, 'code', '')}"))
+            return
+        status, artifact, failure = "error", None, _wake_failure(exc)
+    else:
+        status, failure = "ok", ""
+    results.put(_WakeOutcome(ordinal, status, round((time.monotonic() - started) * 1000),
+                             failure, artifact))
 
 
 def _wake_session_evaluate_hammer(
@@ -2154,10 +2195,14 @@ class WakeHoldConcurrencyTests(unittest.TestCase):
         )
         return root
 
-    def _race(self, base: Path, keys: list[str]) -> list[tuple[str, object]]:
+    def _race(self, base: Path, keys: list[str], *, evidence: bool = False) -> list:
         context = multiprocessing.get_context("fork")
         start, results = context.Event(), context.Queue()
-        processes = [context.Process(target=_wake_evaluate_hammer, args=(str(base), key, start, results)) for key in keys]
+        processes = [
+            context.Process(target=_wake_evaluate_hammer,
+                            args=(str(base), key, start, results, i if evidence else None))
+            for i, key in enumerate(keys)
+        ]
         with _owned_native_processes(processes, "wake hold race", releases=[start], results=results):
             for process in processes:
                 process.start()
@@ -2167,12 +2212,61 @@ class WakeHoldConcurrencyTests(unittest.TestCase):
 
     def test_concurrent_same_key_creates_one_hold_row(self) -> None:
         """Catches response-loss retries appending multiple canonical hold rows."""
+        from floati.framing import encode_frame
+        from floati.wake_hold import validate_wake_decision_artifact
+
         with _native_fixture_directory() as directory:
             root = self._root_with_message(Path(directory))
-            observed = self._race(Path(directory), ["same-key"] * 4)
-            self.assertEqual({"ok"}, {status for status, _value in observed})
-            rows = read_records(root, "receipts/deliveries/bob.jsonl", allowed_kinds=set(WAKE_HOLD_KINDS))
-            self.assertEqual(1, len(rows))
+            message, = EventLog(root).records()
+            observed = self._race(Path(directory), ["same-key"] * 4, evidence=True)
+
+            # Observe both effects after reaping, even when a caller failed.
+            ledger = "receipts/deliveries/bob.jsonl"
+            try:
+                raw = root.resolve_relative(ledger).read_bytes()
+                physical = len(raw.splitlines())
+            except FileNotFoundError:
+                raw, physical = b"", 0
+            except Exception:
+                raw, physical = b"", "unavailable"
+            try:
+                rows = read_records(root, ledger, allowed_kinds=set(WAKE_HOLD_KINDS))
+                decoded = len(rows)
+            except Exception:
+                rows, decoded = [], "unavailable"
+            facts = f"{observed!r} physical={physical} decoded={decoded}"
+            self.assertEqual([0, 1, 2, 3], sorted(o.ordinal for o in observed), facts)
+            self.assertEqual({"ok"}, {o.status for o in observed}, facts)
+            self.assertEqual(1, physical, facts)
+            self.assertTrue(raw.endswith(b"\n"), facts)
+            self.assertEqual(1, decoded, facts)
+            receipt, = rows
+            self.assertTrue(receipt.get("kind") == "wake_hold_receipt"
+                            and receipt.get("idempotency_key") == "same-key"
+                            and receipt.get("recipient") == "bob"
+                            and receipt.get("worker_session_id") is None
+                            and receipt.get("item_ids") == [message["id"]], "wrong hold " + facts)
+            decision = observed[0].artifact
+            try:
+                for outcome in observed:
+                    validate_wake_decision_artifact(outcome.artifact, tenant_id=root.tenant_id)
+            except Exception:
+                raise AssertionError("invalid decision " + facts) from None
+            # Python equality alone conflates distinct protocol values such as 1 and 1.0.
+            try:
+                frames = {encode_frame(o.artifact) for o in observed}
+                hold = encode_frame(receipt)
+                matches_hold = encode_frame(decision["receipt"]) == hold
+                matches_seed = [encode_frame(item) for item in decision["fresh_messages"]] == [encode_frame(message)]
+            except Exception:
+                raise AssertionError("cannot encode wake evidence " + facts) from None
+            self.assertTrue(raw == hold, "noncanonical hold " + facts)
+            self.assertTrue(len(frames) == 1 and all(o.artifact == decision for o in observed),
+                            "replay differs " + facts)
+            self.assertTrue(decision["wake_required"] and decision["fresh_messages"] == [message]
+                            and decision["fresh_total"] == 1 and decision["held_total"] == 0
+                            and decision["receipt"] == receipt and matches_hold and matches_seed,
+                            "wrong decision " + facts)
 
     def test_competing_keys_do_not_present_one_fresh_message_twice(self) -> None:
         """Catches independent decisions both classifying the same locked input as fresh."""

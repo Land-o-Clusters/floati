@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import unittest
@@ -65,12 +66,16 @@ class ArchiveRetentionTests(unittest.TestCase):
         self.assertEqual(EventLog(self.root).unacked_ids("recipient"),
                          [message["id"] for message in self.messages])
 
-    def backup(self, destination):
+    def backup(self, destination, command="floati backup DIR --root ROOT --epoch EPOCH_ID"):
+        values = {"DIR": str(destination), "ROOT": str(self.root.path),
+                  "EPOCH_ID": self.receipt["epoch_id"]}
+        program, verb, *args = command.split()
+        self.assertEqual((program, verb), ("floati", "backup"))
+        self.assertCountEqual(args, ["DIR", "--root", "ROOT", "--epoch", "EPOCH_ID"])
         output, diagnostic = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(diagnostic):
             try:
-                code = main(["backup", str(destination), "--root", str(self.root.path),
-                             "--epoch", self.receipt["epoch_id"]])
+                code = main([verb, *(values.get(arg, arg) for arg in args)])
             except SystemExit as failure:
                 code = failure.code
         return code, output.getvalue(), diagnostic.getvalue()
@@ -236,6 +241,73 @@ class ArchiveRetentionTests(unittest.TestCase):
             "native maintenance retained the default-expired epoch payload after 30 days")
         self.assertEqual(self.backup(self.base / "expired backup")[0], 32,
                          "removed epoch backup must return typed no_result")
+
+    def test_published_archive_policy_and_backup(self):
+        from floati.archive_retention_policy import read_archive_policy, retention_decision
+        from floati.helptext import help_for
+        from floati.readme_claims import readme_claim_census, readme_claim_findings
+
+        repo = Path(__file__).resolve().parents[1]
+        pages = {name: (repo / name).read_text(encoding="utf-8")
+                 for name in ("README.md", "docs/AGENT-OPERATIONS.md")}
+        for topic in ("epoch", "epoch roll", "backup"):
+            pages[topic] = help_for([*topic.split(), "--help"]).split("OPERATION NOTES\n")[1].split("EXIT STATUS")[0]
+
+        default = read_archive_policy(self.root)
+        self.assertFalse(default["keep_forever"])
+        rolled = datetime.fromisoformat(self.receipt["timestamp"].replace("Z", "+00:00"))
+        policy = self.root.path / "state/archive-policy.json"
+        commands = []
+        for name, page in pages.items():
+            with self.subTest(surface=name):
+                visible = re.sub(r"<!--.*?-->", "", page, flags=re.S).replace("`", "")
+                visible = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", visible)
+                visible = " ".join(visible.split())
+                denial = re.search(r"(?i)\bnothing (?:is |gets )?deleted\b|\bno (?:compression or )?expiry\b"
+                                   r"|\barchives? never expir\w*", visible)
+                self.assertIsNone(denial, "unconditional retention contradicts receipted removal")
+                claim = re.search(r"(?i)\bdefault\b[^.]*\barchives? (?:expir\w*|become eligible for removal) "
+                                  r"(\d+) days? (?:after|from) (?:the )?roll\b", visible)
+                self.assertIsNotNone(claim, "missing default archive lifetime measured from roll")
+                cutoff = rolled + timedelta(days=int(claim[1]))
+                self.assertFalse(retention_decision(self.receipt, default, cutoff - timedelta(microseconds=1))["expired"])
+                self.assertTrue(retention_decision(self.receipt, default, cutoff)["expired"])
+                if name == "README.md":
+                    claims = [c for c in readme_claim_census(repo) if "tests/test_archive_retention_policy.py" in c["text"]]
+                    self.assertTrue(any(c["linked"] and claim[1] + " days" in c["text"] for c in claims))
+                    self.assertEqual(readme_claim_findings(repo), [])
+
+                guidance = visible[claim.end():][:600]
+                self.assertRegex(guidance, r"(?i)maintenance[^.]*receipt[^.]*before (?:remov|delet)")
+                self.assertRegex(guidance, r"(?i)pending (?:mail|messages) (?:survive|remain)")
+                self.assertRegex(guidance, r"(?i)removal[^.]*backup[^.]*\bno_result\b")
+                self.assertIn("ROOT/state/archive-policy.json", guidance)
+                example = re.search(r'\{[^{}]*"keep_forever"[^{}]*\}', guidance)
+                self.assertIsNotNone(example)
+                policy.write_text(example[0], encoding="utf-8")
+                try:
+                    self.assertTrue(read_archive_policy(self.root)["keep_forever"])
+                    self.expire()
+                    self.assertTrue(self.archive.is_file())
+                    self.assertFalse((self.root.path / REMOVAL_LEDGER).exists())
+                finally:
+                    policy.unlink()
+                backup = re.search(r"(?i)before expir\w*[^.]*?(floati backup [^.]+)\.", guidance)
+                self.assertIsNotNone(backup)
+                dest = self.base / f"backup {len(commands)}"
+                self.assertEqual(self.backup(dest, backup[1])[0], 0)
+                for relative, payload in self.expected.items():
+                    self.assertEqual((dest / relative).read_bytes(), payload)
+                commands.append(backup[1])
+
+        self.expire()
+        self.assert_live_mail()
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(decode_frames((self.root.path / REMOVAL_LEDGER).read_bytes())[0]["epoch_id"],
+                         self.receipt["epoch_id"])
+        for command in commands:
+            code, output, _ = self.backup(self.base / "expired", command)
+            self.assertEqual((code, json.loads(output)["status"]), (32, "no_result"))
 
 
 if __name__ == "__main__":

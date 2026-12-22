@@ -22,6 +22,7 @@ from .copy import (
 )
 from .cursor_workers import project_remote_control_worker_findings
 from .delivery_health import DeliveryHealthAnalyzer
+from .cross_findings import pin_mismatch_projection, unknown_detail
 from .doctor_disk_watch import project_disk_watch
 from .doctor_wake_receipt_legacy_read import project_wake_receipt_legacy_read
 from .errors import DOCTOR_CURRENCY_REMEDY, IntegrityFailure, ProtocolRefusal
@@ -34,7 +35,7 @@ from .manifest import verify_manifest
 from .proxy_awareness import project_model_proxy_findings
 from .registry import read_registry_compatible
 from .root import FloatiRoot
-from .git_process import GIT_MAINTENANCE_OPTIONS, fixed_git_command, fixed_git_environment
+from .git_process import GIT_MAINTENANCE_OPTIONS, LOCAL_GIT_ENV, fixed_git_command, fixed_git_environment
 from .git_process import is_shallow_repository
 from .sandbox_probe import probe_write_set
 from .sandbox_remedy import remedy_for
@@ -163,6 +164,20 @@ def _managed_root_families() -> frozenset[str]:
         "sequencer",  # floati/sequencer.py
     }
     return frozenset(derived | hand_listed | _managed_prefix_directories())
+
+
+def project_cross_pin_findings(root: FloatiRoot) -> list[Dict[str, object]]:
+    """One finding per active pair whose identity check failed (design l.2887); read-only, never filed."""
+    projection = pin_mismatch_projection(root)
+    if projection["state"] == "unknown":
+        return [_finding("cross_pin_mismatch_unknown", "warning", "cross", unknown_detail(projection["cause"]))]
+    findings = []
+    for item in projection["items"]:
+        finding = _finding("cross_pin_mismatch", "warning", "cross pair " + item["pair_id"],
+                           item["detail"], item["remedy"])
+        finding["pin_mismatch"] = {key: item[key] for key in ("pair_id", "label", "count", "first", "latest")}
+        findings.append(finding)
+    return findings
 
 
 def project_ledger_roll_policy_finding(root: FloatiRoot) -> Dict[str, object]:
@@ -500,6 +515,26 @@ def project_root_layout_findings(root: FloatiRoot) -> list[Dict[str, object]]:
             )
         )
     return findings
+
+
+def project_cross_history_findings(root: FloatiRoot, now: datetime) -> list[Dict[str, object]]:
+    """A warning per pair whose cross-machine history is 80% or more full (Addendum A to NET-CROSS-PRUNE-1).
+
+    Reads only a root that has a cross folder, through the read `cross status` uses. An unreadable record is a
+    warning naming why, as `adhoc_threads` does; neither changes the exit code.
+    """
+    if not (root.tenant_home / "cross").is_dir():
+        return []
+    try:
+        from .cross_pair_installed import USAGE_WARNING, history_warnings
+
+        warnings = history_warnings(root, now=now)
+    except (IntegrityFailure, ProtocolRefusal, OSError) as exc:
+        return [_finding("cross_history_usage", "warning", str(root.path),
+                         json.dumps({"state": "UNKNOWN", "reason": getattr(exc, "code", "cross_read_unavailable")}))]
+    return [_finding("cross_history_filling", "warning", str(root.path),
+                     USAGE_WARNING.format(label=label, pct=usage["percent_full"]))
+            for _, label, usage in warnings]
 
 
 def _finding(
@@ -858,7 +893,7 @@ def _git(source: Path, *args: str) -> str:
         result = subprocess.run(
             ["git", *GIT_MAINTENANCE_OPTIONS, *args],
             cwd=source,
-            env={**os.environ, "GIT_ATTR_NOSYSTEM": "1"},
+            env={**os.environ, **LOCAL_GIT_ENV, "GIT_ATTR_NOSYSTEM": "1"},
             check=False,
             capture_output=True,
             text=True,
@@ -2300,8 +2335,10 @@ class Doctor:
             rc = project_disk_watch(root, findings, rc)
             findings.extend(project_hold_findings(root))
             findings.extend(project_inbound_hold_findings(root))
+            findings.extend(project_cross_pin_findings(root))
             findings.extend(project_node_lease_findings(root, observed))
             findings.append(project_ledger_roll_policy_finding(root))
+            findings.extend(project_cross_history_findings(root, observed))
             try:
                 from .bus_epoch import reconcile_epoch_roll
 

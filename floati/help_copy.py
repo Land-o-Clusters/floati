@@ -9,6 +9,24 @@ from __future__ import annotations
 from .copy import GH_AUTHENTICATION_REMEDY
 
 
+_ARCHIVE_RETENTION = (
+    # DRAFT-OPUS 2026-12-11
+    'By default, archives expire 30 days after the roll.',
+    # DRAFT-OPUS 2026-12-11
+    'Maintenance records a receipt before removing expired archives.',
+    # DRAFT-OPUS 2026-12-11
+    'Pending mail survives archive removal.',
+    # DRAFT-OPUS 2026-12-11
+    'After a removal receipt, backup returns no_result.',
+    # DRAFT-OPUS 2026-12-11
+    'To prevent expiry, put {"schema_version":1,"keep_forever":true} in ROOT/state/archive-policy.json.',
+    # DRAFT-OPUS 2026-12-11
+    'Before expiry, run floati backup DIR --root ROOT --epoch EPOCH_ID.',
+    # DRAFT-OPUS 2026-12-11
+    'Use the roll receipt’s epoch ID and a new directory outside ROOT.',
+)
+
+
 HELP_COPY = {
  'cross': {'description': 'manage local cross-machine opt-in',
            'body': 'Cross-machine operation starts off and requires an explicit local enable.',
@@ -19,6 +37,10 @@ HELP_COPY = {
                     'body': 'SSH starts this command on the receiving machine. The installed endpoint requires a qualified local key store.',
                     'notes': (), 'examples': 'floati cross endpoint --stdio',
                     'option_docs': {'--stdio': 'Use standard input and output for the binary protocol.'}},
+ 'cross listen': {'description': 'listen for paired machines on the approved addresses',
+                  'body': 'Runs as the background service that cross enable --listen installs. It refuses when this folder has no approved listener.',
+                  'notes': ('Listening requires a qualified local key store.',),
+                  'examples': 'floati cross listen --help', 'option_docs': {}},
  'cross pair': {'description': 'access the local pairing window',
                 'body': 'The SSH relay connects to the receiving machine’s attended pairing window.',
                 'notes': (), 'examples': 'floati cross pair relay', 'option_docs': {}},
@@ -45,6 +67,36 @@ HELP_COPY = {
                                   '--preview': 'Show the proposed inventory without changing it.',
                                   '--resume': 'Continue the original approved enable.',
                                   '--listen': 'Reserved for cross-machine listener support.'}},
+ # DRAFT-OPUS 2026-12-19
+ 'cross qualify-ssh': {'description': 'check this installation’s strict SSH client',
+                       'body': "Check this installation's SSH client against measured platform results. This opens no connection.",
+                       'notes': ('Run in your own terminal after enabling this root. Only strict mode is covered.',
+                                 'The record checks the client bytes. It cannot detect an OS change that leaves them unchanged, later helper or configuration changes, or a hand-written record.'),
+                       'examples': 'floati cross qualify-ssh --root /absolute/fleet',
+                       'option_docs': {'--root': 'Explicit fleet root.'}},
+ 'cross status': {'description': 'show this root’s pairs and what each holds here',
+                  'body': 'Lists every pair this root has recorded, whether it is active or unpaired here, and whether its key files are still on this disk.',
+                  'notes': ('Status requires a qualified local key store.',
+                            'Plain status only reads. --repair runs the maintenance pass, which may finish a pending step and remove an unpaired pair’s key files.'),
+                  'examples': 'floati cross status --root /absolute/fleet',
+                  'option_docs': {'--root': 'Explicit fleet root.',
+                                  '--repair': 'Run the maintenance pass.'}},
+ 'cross unpair': {'description': 'unpair one machine by its exact pair ID',
+                  'body': 'Revokes one pair on this machine and removes its key files here. The other machine is not notified.',
+                  'notes': ('Unpair requires a qualified local key store.',
+                            'Running the same command again with the same retry key replays its result.'),
+                  'examples': 'floati cross unpair --root /absolute/fleet --pair-id 6e5adfd61c91fc7e638d59c5355fde1e',
+                  'option_docs': {'--root': 'Explicit fleet root.',
+                                  '--pair-id': 'The full 32-character pair ID from the pairing result or from cross status.',
+                                  '--idempotency-key': 'Retry key. Defaults to the pair ID.'}},
+ 'cross prune': {'description': 'retire confirmed history with one pair into a file you name',
+                 'body': 'Retires what this machine received from the pair once it is confirmed and finished here, then what it sent once the other machine has pruned its side and this machine has sent or asked it again. Every retired record is saved to the file you name before it leaves the record here.',
+                 'notes': ('Prune requires a qualified local key store.',
+                           'Run it on the receiving machine first.'),
+                 'examples': 'floati cross prune --root /absolute/fleet --pair-id 6e5adfd61c91fc7e638d59c5355fde1e --archive /absolute/archives/peer.jsonl',
+                 'option_docs': {'--root': 'Explicit fleet root.',
+                                 '--pair-id': 'The full 32-character pair ID from the pairing result or from cross status.',
+                                 '--archive': "A new file, in an existing folder outside Floati's cross-machine folder. Floati never overwrites an archive."}},
  'cross disable': {'description': 'stop cross-machine operation for this root',
                    'body': 'Preview the journaled inventory or initiate the local disable.',
                    'notes': (),
@@ -173,7 +225,7 @@ HELP_COPY = {
                                        '--base-ref': 'Base each worktree is compared against; origin/HEAD when omitted.'}},
  'backup': {'description': 'export one retained epoch archive',
            'body': 'Copy the exact selected member bytes of one named epoch into DIR.',
-           'notes': ('An expired epoch returns no_result from its removal receipt. The command does not change fleet authority.',),
+           'notes': _ARCHIVE_RETENTION + ('The command does not change fleet authority.',),
            'examples': 'floati backup /absolute/epoch-copy --root /absolute/fleet --epoch EPOCH_ID',
            'option_docs': {'directory': 'Absent destination directory outside the fleet root.',
                            '--root': 'Explicit fleet root.',
@@ -309,10 +361,12 @@ HELP_COPY = {
            'notes': ('Without --executable, setup leaves the harness installation unchecked.',
                      'Use the workspace reported by setup with the selected harness.',
                      'Codex hook opt-in requires native trust and a fresh session after installation.',
-                     'Teardown restores a setup whose files still match the installation receipt.'),
+                     'Teardown restores a setup whose files still match the installation receipt.',
+                     'After using the Codex demo, close its sessions before unwiring it.'),
            'examples': 'floati setup --root ~/my-fleet --seat claude --session SESSION\n'
                        'floati setup --root ~/my-fleet --seat claude --session SESSION --confirm TOKEN\n'
-                       'floati setup --root ~/my-fleet --teardown',
+                       'floati setup --root ~/my-fleet --teardown\n'
+                       'floati setup --root ~/floati-demo --unwire',
            'option_docs': {'--root': 'Absolute path for the new local fleet.',
                            '--seat': 'Select one harness for the seat.',
                            '--session': 'The exact acting session bound to the local MCP process.',
@@ -320,7 +374,8 @@ HELP_COPY = {
                                            'Pass the same path when confirming.',
                            '--hook': 'Install hooks for this harness. It must match the selected seat.',
                            '--confirm': 'Apply the exact preview named by this token.',
-                           '--teardown': 'Restore the pre-setup files for this fleet.'}},
+                           '--teardown': 'Restore the pre-setup files for this fleet.',
+                           '--unwire': 'Remove the Codex demo hook, waiter, skills and MCP config. Keep fleet records.'}},
  'journal': {'description': 'exact-byte journal testimony',
              'body': 'Create and verify bounded exact-byte continuity checkpoints for an explicitly selected '
                      'JSONL journal.',
@@ -366,15 +421,19 @@ HELP_COPY = {
                                        '--idempotency-key': 'Stable retry key bound to the exact request.'}},
  'epoch': {'description': 'govern one whole bus epoch',
            'body': 'Rotate the selected event, delivery, and acknowledgment ledgers as one governed epoch.',
-           'notes': ('The archived epoch remains byte-exact and live readers must rebuild from the '
-                     'replacement epoch.',),
+           'notes': (
+               # DRAFT-OPUS 2026-12-11
+               'Retained archives preserve exact ledger bytes.',
+               # DRAFT-OPUS 2026-12-11
+               'Live readers must rebuild from the replacement epoch.',
+           ) + _ARCHIVE_RETENTION,
            'examples': 'floati epoch roll --help',
            'option_docs': {}},
  'epoch roll': {'description': 'archive and replace one bus epoch',
                 'body': 'Archive the selected ledger family and replace it with one closed roll receipt '
                         'under exact active authority.',
                 'notes': ('The archive path, span, digest, file count, and per-plane counts are derived from '
-                          'durable bytes.',),
+                          'durable bytes.',) + _ARCHIVE_RETENTION,
                 'examples': 'floati epoch roll --root ~/fleet --as architect-a --idempotency-key '
                             'epoch-roll-1',
                 'option_docs': {'--root': 'Existing explicit direct-home root.',
@@ -458,6 +517,13 @@ HELP_COPY = {
                 'option_docs': {'--root': 'Existing explicit fleet root.',
                                 '--node': 'Exact active node whose inbox is emptied.',
                                 '--session': 'Exact acting harness session; the verb never mints one.'}},
+ 'node questions': {'description': 'list pending questions addressed to this node',
+                    'body': 'Read local questions until an answer, decline or timeout is recorded. '
+                            'Listing leaves questions pending and records no presentation or acknowledgment.',
+                    'notes': ('Use each id with ask --reply-to and send the reply to the question sender.',),
+                    'examples': 'floati node questions --root ~/fleet --as blue',
+                    'option_docs': {'--root': 'Existing explicit fleet root.',
+                                    '--as': 'Active node receiving the questions.'}},
  'node switch': {'description': 'switch provider assignment',
                  'body': 'Preview and atomically commit the replacement registry row and provider receipt.',
                  'notes': ('No model call, fallback, or credential operation occurs.',),
@@ -1077,7 +1143,7 @@ HELP_COPY = {
                                     '--as and --actor are unsupported options, not caller-binding checks.'}},
  'ask': {'description': 'ask a peer and wait for its reply, or answer a question',
          'body': 'DRAFT - Append one addressed question on this fleet ledger and wait until the linked answer or decline is recorded. A timeout or an unreadable answer is UNKNOWN. The command opens no listener and sends nothing off this machine.',
-         'notes': ('Pass --reply-to with the question ID. To present it, reverse the question parties and supply the recipient session and an idempotency key.',
+         'notes': ('Run floati node questions --root ROOT --as NODE to find pending questions. Pass the id from evidence.questions to --reply-to. To present it, reverse the question parties and supply the recipient session and an idempotency key.',
                    'Groups use everyone, repo:NAME, or person:HANDLE and exclude the sender. Preview first, save the JSON artifact, then pass --recipient-preview PATH. Changed recipients or person records refuse before any question is sent.',
                    'A group ask publishes one question per recipient, then waits within one total --wait-seconds budget. Results name each question and its answer, decline, or UNKNOWN.',
                    'A role ask previews the single recipient with the most measured quota remaining. If the result is UNKNOWN, choose an exact node ID.',
@@ -1085,7 +1151,7 @@ HELP_COPY = {
          'examples': 'floati ask --root /absolute/fleet --from red --to blue --repo floati --sha <sha> --doc note.md --note question --session sess-red --idempotency-key question-1 --wait-seconds 30',
          'option_docs': {'--root': 'DRAFT - Explicit fleet root.',
                          '--from': 'DRAFT - Registered node asking the question, or the replying node.',
-                         '--to': 'Exact node, everyone, repo:NAME, person:HANDLE, or role:NAME. Replies require an exact node.',
+                         '--to': 'Exact node, everyone, repo:NAME, person:HANDLE, role:NAME, or peer:LABEL/NODE for one node on a paired machine. Replies require an exact node on this machine.',
                          '--preview': 'Print the resolved recipient list and its digest without sending or waiting.',
                          '--recipient-preview': 'Saved preview artifact for the reviewed group or role recipient list.',
                          '--puddle-quota-snapshot': 'Absolute path to the local puddle-quota-v1.json or puddle-quota-v2.json export. Select v2 explicitly for account-aware routing. Use the same version for preview and confirmation.',
@@ -1097,7 +1163,7 @@ HELP_COPY = {
                          '--session': 'DRAFT - Acting session recorded on the new ledger row.',
                          '--idempotency-key': 'DRAFT - Stable replay key for this question or reply.',
                          '--wait-seconds': 'DRAFT - Bounded local wait, a whole number of seconds from 0 through 86400.',
-                         '--reply-to': 'DRAFT - Question id this reply is linked to.',
+                         '--reply-to': 'Question id this reply answers: a local question id, or an rmsg- id for a question from another machine.',
                          '--disposition': 'Use present to read the addressed question with a receipt. Use answer or decline to resolve it.',
                          '--reason': 'DRAFT - Decline explanation.'}},
  'replay': {'description': 'read an ask or work receipt chain',
@@ -1119,7 +1185,7 @@ HELP_COPY = {
                     'Run with --preview, review and save the JSON artifact, then pass --recipient-preview PATH and --idempotency-key KEY. Changed recipients refuse before sending. Every envelope records the full preview. A partial send returns degraded with the completed receipts.'),
           'examples': 'floati send --root ~/fleet --from a --to b --repo floati --sha <sha> --doc '
                       'docs/evidence/checkpoint.md --note checkpoint --claim ~/claim.json',
-          'option_docs': {'--to': 'Exact node, everyone, repo:NAME, or person:HANDLE. Replies require an exact node.',
+          'option_docs': {'--to': 'Exact node, everyone, repo:NAME, person:HANDLE, or peer:LABEL/NODE for one node on a paired machine. Replies require an exact node on this machine.',
                           '--preview': 'Print the resolved recipient list and its digest without sending.',
                           '--recipient-preview': 'Saved preview artifact binding this group to the reviewed recipient list.',
                           '--repository': 'Explicit checkout for the banked SHA check; omission uses the caller working directory.',

@@ -589,7 +589,7 @@ class BusScaleWorkloadTests(unittest.TestCase):
             for row in describe_parser(self.parser)["commands"]
             if row["executable"]
         }
-        self.assertEqual(190, len(expected))
+        self.assertEqual(196, len(expected))  # Includes attended SSH qualification.
         self.assertEqual(expected, self.scope["inventory"])
         self.assertIn("wake daemon serve", self.scope["inventory"])
         self.assertFalse(self.scope["inventory"]["wake daemon serve"]["public"])
@@ -611,8 +611,11 @@ class BusScaleWorkloadTests(unittest.TestCase):
         excluded = self.scope["excluded"]
         self.assertFalse(measured & set(excluded))
         self.assertEqual(set(self.scope["inventory"]), measured | set(excluded))
-        self.assertEqual(108, len(excluded))
-        self.assertTrue({"cross endpoint", "cross pair relay"} <= set(excluded))
+        self.assertEqual(114, len(excluded))
+        self.assertIn("cross qualify-ssh", excluded)
+        self.assertIn("node questions", excluded)
+        self.assertTrue({"cross endpoint", "cross pair relay", "cross status", "cross unpair", "cross listen"}
+                        <= set(excluded))
         self.assertIn("setup", excluded)
         for path, reason in excluded.items():
             with self.subTest(path=path):
