@@ -113,6 +113,8 @@ has zero size. `last_removal_receipt` is the latest validated native removal
 record, or null. A removal can outlive its roll receipt; then `rolled_at`
 and `expires_at` remain null. A removal receipt proves the removal intent
 was recorded, not that no payload currently exists; size is observed separately.
+<!-- DRAFT-OPUS 2026-12-11 -->
+See [how to prevent expiry or back up before removal](AGENT-OPERATIONS.md#archive-retention).
 
 Each active node has a waiter row. `mode` is a stamped `blocking` or `polling`
 observation of the backend actually selected by the shared Codex/Cursor wait

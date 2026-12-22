@@ -22,10 +22,11 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from .errors import ProtocolRefusal
-from .git_process import GIT_MAINTENANCE_OPTIONS, require_complete_history_for_reachability
+from .git_process import GIT_MAINTENANCE_OPTIONS, LOCAL_GIT_ENV, require_complete_history_for_reachability
 
 _MAX_REFS = 4096
 _SANDBOX_ENV = {
+    **LOCAL_GIT_ENV,
     "PATH": "/usr/bin:/bin",
     "HOME": "/var/empty",
     "LANG": "C",

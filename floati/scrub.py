@@ -365,4 +365,6 @@ def _git_environment() -> dict[str, str]:
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
     }
     environment.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_PAGER": "cat"})
+    # Standalone pre-push copies contain only scrub and identity_fence.
+    environment.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     return environment

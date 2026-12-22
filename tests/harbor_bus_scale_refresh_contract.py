@@ -112,7 +112,8 @@ class BusScaleRefreshContractTests(unittest.TestCase):
         queries = [("rev-parse", "--show-toplevel"), ("cat-file", "-e", sha + "^{commit}"),
                    ("for-each-ref", "--format=%(refname)", "refs/remotes"),
                    ("for-each-ref", "--format=%(refname)", "--contains", sha, "refs/remotes")]
-        kwargs = {"env": {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
+        kwargs = {"env": {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin",
+                          "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
                   "stdout": -1, "stderr": -1, "text": True}
         self.assertEqual([True] * len(queries), [entry.scratch_git_probe(
             fixed_git_command("/usr/bin/git", workspace, query), kwargs, workspace) for query in queries])

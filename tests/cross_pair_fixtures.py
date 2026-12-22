@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 from queue import Empty, Queue
 from tempfile import TemporaryDirectory
@@ -20,6 +21,10 @@ from floati.cross_journal import CrossJournal, Storage
 from floati.cross_reserve import Budget, closeout_cost, project
 from floati.errors import ProtocolRefusal
 from tests.cross_journal_harness import TracingStorage
+
+
+# The effective root a fixture ceremony reports; a space and an apostrophe exercise shell quoting.
+FIXTURE_ROOT = "/fixture/it's a fleet"
 
 
 class FixtureChannel:
@@ -283,7 +288,8 @@ class FixturePairBackend:
         self.effects.require(self.binding)
         seen = any(row["kind"] == "cross_pair_seen" and row.get("pair_id") == active["pair_id"]
                    for row in view.records)
-        return outcome("reported" if self.role == "T" else "seen" if seen else "unconfirmed", active["pair_id"])
+        return outcome("reported" if self.role == "T" else "seen" if seen else "unconfirmed", active["pair_id"],
+                       root=FIXTURE_ROOT)
 
     def finish(self, opening):
         if self.active is None and not self.journal.read_committed().pending:
@@ -347,6 +353,17 @@ class FixtureMaterial:
         return "confirmed_absent"
 
 
+def frozen_clock(reading):
+    """The frozen ceremony clock `_run_pair` gives both roles, from one host clock reading.
+
+    It is the reading snapped down to a whole second. Every ceremony deadline adds whole
+    seconds, so `(now + seconds) - now` is then exact at any host uptime below 2**53 s; an
+    unsnapped reading rounds at some uptimes (test_the_frozen_clock_keeps_every_ceremony_deadline_exact_at_any_host_reading).
+    The channel's real waits start up to one second earlier, well inside every deadline.
+    """
+    return float(math.floor(reading))
+
+
 def run_pair(case, cut=None, policies=((), ())):
     with TemporaryDirectory() as directory:
         return _run_pair(Path(directory), case, cut, policies)
@@ -357,7 +374,7 @@ def _run_pair(directory, case, cut, policies, leaves=None, *, backend_type=Fixtu
 
     channels, terminals = (Queue(), Queue()), (Queue(), Queue())
     endpoints = []
-    now = monotonic()
+    now = frozen_clock(monotonic())
     for index, role in enumerate(("S", "T")):
         backend = backend_type(role, cut, directory / role, case)
         surface = FixtureSurface(terminals[index], terminals[1 - index], case, role)

@@ -16,6 +16,7 @@ from unittest import mock
 from pathlib import Path
 from typing import Optional
 
+from tests.argv_resolution import connect_sites, resolve_launches
 from tests.export_inventory import (
     classify_inventory,
     export_policy_is_present,
@@ -617,6 +618,105 @@ _FILE_CENSUS_MEMO: dict[
 ] = {}
 
 
+# Outgoing connections that stay on this machine. A local Unix socket has no
+# network address, so it is not an outbound path. The loopback clients dial
+# literal 127.0.0.1 or ::1 only, and counted_outbound_paths counts them by
+# adapter. Every other connect site is an outbound path of its own.
+_LOCAL_CONNECTS = {
+    ("floati/adapters/herdr.py", "_connect", "connect"): "loopback, counted as herdr",
+    # The worker host shares the observer's loopback-only registration, and
+    # spawn and drive refuse without a current herdr_host_consent receipt.
+    ("floati/adapters/herdr_host.py", "_connect", "connect"): "loopback or Unix socket, counted as herdr",
+    ("floati/adapters/t3.py", "_connect", "connect"): "loopback, counted as t3",
+    ("floati/claude_inbox.py", "_ring", "connect"): "Unix socket",
+    ("floati/cross_channel.py", "_request_one", "connect"): "Unix socket",
+    ("floati/cross_pair_adapter.py", "open_pair_window", "connect"): "Unix socket",
+    ("floati/sequencer.py", "_exchange", "connect"): "Unix socket",
+    ("floati/sequencer_scale.py", "_queue_socket_request", "connect"): "Unix socket",
+    ("floati/cross_pair.py", "run", "connect"): "calls a PairConnection, whose own dial is counted",
+}
+# The cross-machine client dials the selected address directly from three
+# places: the open stream, the joining bootstrap and the pairing window.
+_DIRECT_TCP = {
+    ("floati/cross_lan.py", "_connect", "tcp connect"),
+    ("floati/cross_lan.py", "join_channel", "tcp connect"),
+    ("floati/cross_pair_adapter.py", "_dial_direct", "tcp connect"),
+}
+# Git transfers whose source is a path on this machine: the checkout named to
+# seat add, and the release bundle already on disk.
+_LOCAL_GIT_TRANSFERS = {
+    ("floati/seat_onboarding.py", "add", "git clone"),
+    ("floati/update_apply.py", "_stage_bundle", "git clone"),
+}
+# Launches whose program the source alone does not name, and who chooses it.
+# A harness or a tool the person configured owns its own traffic. Where Floati
+# chooses, the choice is a closed list of local system tools or Floati itself.
+_HARNESS = "the person's choice of harness; its traffic is its own"
+_GIT_PATH = "the person's --git-executable or a fixed system path; the Git command itself is read"
+_UNNAMED_PROGRAMS = {
+    ("floati/adapters/claude.py", "_spawn_native"): _HARNESS,
+    ("floati/adapters/claude.py", "spawn"): _HARNESS,
+    ("floati/adapters/codex_live.py", "start"): _HARNESS,
+    ("floati/adapters/headless_template.py", "spawn"): _HARNESS,
+    ("floati/adapters/pi.py", "start"): _HARNESS,
+    ("floati/adapters/zcode.py", "require_zcode_terminal_runtime"): _HARNESS + "; resolves one module",
+    ("floati/claude_inbox.py", "_installed_version"): _HARNESS + "; --version only",
+    ("floati/codex_binding_repair.py", "_provider_banner"): _HARNESS + "; --version only",
+    ("floati/fcd20_conformance.py", "probe_version"): _HARNESS + "; --version only",
+    ("floati/harness_versions.py", "probe_version"): _HARNESS + "; --version only",
+    ("floati/quota_adapters.py", "collect_codex_app_server"): _HARNESS,
+    ("floati/seat_onboarding.py", "_start_cli_thread"): _HARNESS,
+    ("floati/thread_source.py", "read"): _HARNESS,
+    ("floati/wake_timeout_forensics.py", "run_with_timeout_forensics"): _HARNESS,
+    ("floati/needs_observed.py", "_run"): "the orchestrator CLI the person configured",
+    ("floati/credential_leases.py", "_helper_secret"): "the credential helper the person configured",
+    ("floati/seat_onboarding.py", "add"): "the warm-build script the person names",
+    ("floati/work_handoff.py", "_observe_run"): "the command the person asks to have observed",
+    ("floati/signing.py", "_run"): "the person's --minisign-executable; verifies local files",
+    ("floati/gh_process.py", "read_github_issue"): "the person's --gh; counted by its arguments",
+    ("floati/fleet_update.py", "_require_detached_source"): _GIT_PATH,
+    ("floati/manifest.py", "_git_tracked_files"): _GIT_PATH,
+    ("floati/manifest.py", "_read_git_inventory"): _GIT_PATH,
+    ("floati/prep_clear.py", "_git"): _GIT_PATH,
+    ("floati/update_apply.py", "_git"): _GIT_PATH,
+    ("floati/lane_workspaces.py", "_runtime_references"): "Floati: lsof, a local tool",
+    ("floati/cross_keystore.py", "_run"): "Floati: security or secret-tool, local key stores",
+    ("floati/cross_unit.py", "_run"): "Floati: launchctl or systemctl, the local service manager",
+    ("floati/uninstall.py", "_default_supervisor_runner"): "Floati: launchctl or systemctl",
+    ("floati/wake_daemon_systemd.py", "_default_runner"): "Floati: systemctl",
+    ("floati/effect_reconciliation_exec.py", "_spawn_observer"):
+        "Floati: a trusted Python running Floati's own observer, whose git ls-remote is counted",
+    ("floati/t3_dispatch_hook.py", "_worker"): "Floati: its own launcher",
+}
+
+_TREE_RESOLUTION_MEMO: dict[str, tuple[frozenset, frozenset, frozenset]] = {}
+
+
+def _tree_resolution(floati_root: Path) -> tuple[frozenset, frozenset, frozenset]:
+    """(network launches, undecided launches, connect sites) for a whole tree.
+
+    A helper's argv is decided by its callers, which can sit in another file,
+    so this key covers every path and byte. One changed file is a new key.
+    """
+
+    base = floati_root.resolve().parent
+    texts = {path.resolve().relative_to(base).as_posix(): path.read_bytes()
+             for path in sorted(floati_root.rglob("*.py"))}
+    digest = hashlib.sha256()
+    for relative, source in texts.items():
+        digest.update(relative.encode() + b"\0" + hashlib.sha256(source).digest())
+    key = digest.hexdigest()
+    if key not in _TREE_RESOLUTION_MEMO:
+        sources = {relative: _parsed_source(
+            Path(relative), source.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
+            for relative, source in texts.items()}
+        network, unknown = resolve_launches(
+            sources, tools=_NETWORK_TOOL_BASENAMES, verbs=_NETWORK_GIT_VERBS)
+        _TREE_RESOLUTION_MEMO[key] = (
+            frozenset(network), frozenset(unknown), frozenset(connect_sites(sources)))
+    return _TREE_RESOLUTION_MEMO[key]
+
+
 def _census_analysis_identity() -> tuple[object, ...]:
     return (
         _network_subprocess_findings,
@@ -707,6 +807,11 @@ def measure_network_surface(
             seen_network_imports[relative] = set(network_imports)
         for function, signature in file_findings:
             seen_network_subprocesses.add((relative, function, signature))
+    launches, _undecided, connects = _tree_resolution(floati_root)
+    seen_network_subprocesses.update(launches)
+    seen_network_subprocesses.update(
+        (relative, function, "tcp connect") for relative, function, name in connects
+        if (relative, function, name) not in _LOCAL_CONNECTS)
     return seen_socket_imports, seen_network_imports, seen_network_subprocesses
 
 
@@ -718,6 +823,8 @@ def counted_outbound_paths(
     Loopback clients: adapter socket imports that are not a host.
     HTTPS: each forbidden-module import the census already named.
     Typed subprocess: each network-shaped subprocess the census already named.
+    Direct TCP: the cross-machine dial sites are one path; any other connect
+    site is its own. Unix sockets and local Git transfers are not outbound.
     """
 
     sockets, net_imports, net_subs = surface
@@ -728,7 +835,9 @@ def counted_outbound_paths(
     for relative, modules in sorted(net_imports.items()):
         for module in sorted(modules):
             paths.append((f"{relative}:{module}", "channel_bound_consent"))
-    for relative, function, signature in sorted(net_subs):
+    if net_subs & _DIRECT_TCP:
+        paths.append(("floati/cross_lan.py:direct tcp", "attended_opt_in"))
+    for relative, function, signature in sorted(net_subs - _DIRECT_TCP - _LOCAL_GIT_TRANSFERS):
         consent = ("attended_opt_in" if (relative, function, signature) ==
                    ("floati/cross_ssh.py", "__init__", "ssh") else "typed_no_receipt")
         paths.append((f"{relative}:{function}:{signature}", consent))
@@ -745,6 +854,10 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
             "floati/cross_pair_adapter.py",  # One attended TCP or Unix pairing window.
             "floati/cross_endpoint.py",  # Receives one connected AF_UNIX pairing window.
             "floati/cross_ssh.py",  # Private socketpair for the selected SSH child's stdin/stdout.
+            # NET-LAN-1b-iii: R8.4's owner-only AF_UNIX request channel (the fourth bind site, pinned below).
+            "floati/cross_channel.py",
+            # NET-LAN-1b-iii: a private socketpair wakes a stream's one owner for a local request. No bind.
+            "floati/cross_session.py",
             "floati/adapters/herdr.py",
             "floati/adapters/herdr_host.py",
             "floati/adapters/t3.py",
@@ -764,6 +877,9 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
         allowed_network_subprocesses = {
             ("floati/cross_ssh.py", "__init__", "ssh"),
             ("floati/gh_process.py", "read_github_issue", "gh issue view"),
+            ("floati/effect_reconciliation_observer.py", "_remote_result", "git ls-remote"),
+            *_DIRECT_TCP,
+            *_LOCAL_GIT_TRANSFERS,
         }
         seen_socket_imports, seen_network_imports, seen_network_subprocesses = (
             measure_network_surface(self.repository_root / "floati")
@@ -784,6 +900,16 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
         self.assertEqual(allowed_network_imports, seen_network_imports)
         self.assertEqual(allowed_network_subprocesses, seen_network_subprocesses)
         self.assertEqual([], violations)
+
+        _launches, undecided, connects = _tree_resolution(self.repository_root / "floati")
+        self.assertEqual([], sorted(row for row in undecided if row[2] == "verb"),
+                         "a launch runs Git with a command the source does not decide")
+        self.assertEqual(set(_UNNAMED_PROGRAMS), {row[:2] for row in undecided},
+                         "a launch's program is not named in the source; say in _UNNAMED_PROGRAMS "
+                         "who chooses it, and count it if Floati chooses a network tool")
+        self.assertEqual(set(_LOCAL_CONNECTS), {
+            row for row in connects if (*row[:2], "tcp connect") not in _DIRECT_TCP},
+            "an outgoing connection site appeared or vanished")
 
         # X1 lists these exact installed helpers. The two store executables
         # share one spawn site. OpenSSL is fixture-only in this tree.
@@ -895,7 +1021,16 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
             # and SecretServiceStore.probe select security and secret-tool
             # for the ruled attended enable and disable store operations.
             # NET-TRANSPORT adds SshProcess.__init__'s qualified local SSH child.
-            {"Popen": 19, "os-family": 3, "run": 63, "run_child": 1},
+            # NET-CROSS-OPTIN-1 teardown adds two fixed, root-owned local lsof
+            # runs (a visibility control and the TCP-listener observation of the
+            # enable's own processes); run 63 -> 65. No outbound route is added.
+            # NET-CROSS-1a: InstalledPairMaterial.stage runs the absolute, root-owned
+            # platform openssl once per ceremony (design §3.2.1); run 65 -> 66.
+            # NET-LAN-1b-ii adds two local runs, 66 -> 68 at the wave-3 composition:
+            # cross_unit._run speaks the fixed launchctl/systemctl vectors of one
+            # listener unit, and cross_installed.tcp_listening_ports reads one pid's
+            # TCP LISTEN ports through the same trusted lsof. No outbound route is added.
+            {"Popen": 19, "os-family": 3, "run": 68, "run_child": 1},
             dict(kinds),
             "the subprocess-family population moved; re-measure and re-pin",
         )
@@ -931,7 +1066,14 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
             # T3's argv selects the confirmed launcher or local recovery Python.
             # The cross store argv uses its selected helper and operation.
             # SSH passes the argv assembled from the fixed executable and the local selection.
-            {"all-literal-list": 1, "dynamic": 36, "mixed": 49},
+            # NET-CROSS-OPTIN-1: both lsof argvs are literal flags around the
+            # selected fixed executable and the owners' pids; mixed 49 -> 51.
+            # NET-CROSS-1a: the openssl argv is leaf_argv's result around the selected
+            # root-owned helper, so its site is dynamic; dynamic 36 -> 37.
+            # NET-LAN-1b-ii, at the wave-3 composition: the unit runner passes its
+            # vector as a Name (dynamic 37 -> 38); the LISTEN read is literal flags
+            # around the trusted lsof and one pid (mixed 51 -> 52).
+            {"all-literal-list": 1, "dynamic": 38, "mixed": 52},
             dict(argv_classes),
             "the argv-shape distribution moved; re-measure and re-pin",
         )
@@ -1259,6 +1401,35 @@ class WholeProductNoListenerFenceTests(unittest.TestCase):
                                     and node.func.attr in {"bind", "listen"}]
                     self.assertCountEqual([bind, "listener.listen(1)"], socket_calls)
                 self.assertEqual(4, len(pattern.findall(source)))
+            elif relative == "floati/cross_listen.py":
+                # NET-LAN-1b: the installed listener drives the one cross listener above
+                # (LanTransport.listen) and binds nothing itself. Pin that single call in serve.
+                tree = _parsed_source(path, source)
+                serve, = (node for node in tree.body
+                          if isinstance(node, ast.FunctionDef) and node.name == "serve")
+                socket_calls = [ast.unparse(node) for node in ast.walk(tree)
+                                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                                and node.func.attr in {"bind", "listen"}]
+                self.assertEqual(["peer.transport.listen(LanAddress(host, port))"], socket_calls)
+                self.assertTrue(any(isinstance(node, ast.Call) and ast.unparse(node) == socket_calls[0]
+                                    for node in ast.walk(serve)))
+                self.assertEqual(1, len(pattern.findall(source)))
+            elif relative == "floati/cross_channel.py":
+                # NET-LAN-1b-iii, the fourth cross bind site (ruling section 2): R8.4's owner-only AF_UNIX
+                # request channel. One AF_UNIX stream socket, bound and listened in LocalChannel.open only.
+                tree = _parsed_source(path, source)
+                channel, = (node for node in tree.body
+                            if isinstance(node, ast.ClassDef) and node.name == "LocalChannel")
+                opened, = (node for node in channel.body
+                           if isinstance(node, ast.FunctionDef) and node.name == "open")
+                socket_calls = [ast.unparse(node) for node in ast.walk(tree)
+                                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                                and node.func.attr in {"bind", "listen"}]
+                self.assertCountEqual(["listener.bind(str(self.path))", "listener.listen(4)"], socket_calls)
+                self.assertTrue(all(any(isinstance(node, ast.Call) and ast.unparse(node) == call
+                                        for node in ast.walk(opened)) for call in socket_calls))
+                self.assertIn("socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)", ast.unparse(opened))
+                self.assertEqual(2, len(pattern.findall(source)))
             elif pattern.search(source):
                 calls.append(relative)
         self.assertEqual(["floati/sequencer.py"], calls)
@@ -1479,6 +1650,87 @@ class BuiltArgvEgressTests(unittest.TestCase):
             "    subprocess.run('git -C {} fetch --all'.format(path), shell=True)\n"
         )
         self.assertEqual({("sync", "git fetch")}, findings)
+
+
+class HelperParameterEgressTests(unittest.TestCase):
+    """A command handed to a helper is read at the caller, or reported unknown."""
+
+    def _census(self, **files: str):
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary:
+            root = Path(temporary) / "floati"
+            root.mkdir()
+            for name, source in files.items():
+                (root / f"{name}.py").write_text(source, encoding="utf-8")
+            launches, undecided, _connects = _tree_resolution(root)
+            return launches, {row[:3] for row in undecided}
+
+    def test_command_passed_to_a_helper_is_named_at_its_caller(self) -> None:
+        launches, undecided = self._census(probe=(
+            "import subprocess\n"
+            "def run(arguments):\n"
+            "    return subprocess.Popen(arguments)\n"
+            "def ask(remote):\n"
+            "    return run(['/usr/bin/git', '-c', 'gc.auto=0', 'ls-remote', remote])\n"))
+        self.assertEqual({("floati/probe.py", "ask", "git ls-remote")}, launches)
+        self.assertEqual(set(), undecided)
+
+    def test_command_is_followed_through_two_helpers_in_other_files(self) -> None:
+        launches, undecided = self._census(
+            process=("def command(repository, arguments):\n"
+                     "    return ['/usr/bin/git', '-C', str(repository), *arguments]\n"),
+            runner=("import subprocess\n"
+                    "from .process import command\n"
+                    "def git(repository, *arguments):\n"
+                    "    return subprocess.run(command(repository, arguments))\n"),
+            caller=("from .runner import git\n"
+                    "def status(path):\n"
+                    "    return git(path, 'status')\n"
+                    "def refresh(path):\n"
+                    "    return git(path, 'fetch', '--all')\n"))
+        self.assertEqual({("floati/caller.py", "refresh", "git fetch")}, launches)
+        self.assertEqual(set(), undecided)
+
+    def test_command_through_a_runner_passed_as_a_value_is_followed(self) -> None:
+        launches, undecided = self._census(probe=(
+            "import subprocess\n"
+            "def default(arguments):\n"
+            "    return subprocess.run(['git', *arguments])\n"
+            "def sweep(runner=None):\n"
+            "    chosen = runner or default\n"
+            "    return push(chosen)\n"
+            "def push(go):\n"
+            "    return go(('push', 'origin'))\n"))
+        self.assertEqual({("floati/probe.py", "push", "git push")}, launches)
+        self.assertEqual(set(), undecided)
+
+    def test_undecided_git_command_is_reported_not_dropped(self) -> None:
+        launches, undecided = self._census(probe=(
+            "import json, subprocess\n"
+            "def go(path):\n"
+            "    subprocess.run(['git', *json.loads(path)])\n"))
+        self.assertEqual(set(), launches)
+        self.assertEqual({("floati/probe.py", "go", "verb")}, undecided)
+
+    def test_undecided_program_is_reported_and_a_network_verb_still_counts(self) -> None:
+        launches, undecided = self._census(probe=(
+            "import subprocess\n"
+            "def tool(config):\n"
+            "    subprocess.run([config['cli'], '--version'])\n"
+            "def copy(config, url):\n"
+            "    subprocess.run([config['git'], 'clone', url])\n"))
+        self.assertEqual({("floati/probe.py", "copy", "git clone")}, launches)
+        self.assertEqual({("floati/probe.py", "tool", "program")}, undecided)
+
+    def test_connect_outside_the_named_local_sites_is_an_outbound_path(self) -> None:
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as temporary:
+            root = Path(temporary) / "floati"
+            root.mkdir()
+            (root / "sequencer.py").write_text(
+                "def _exchange(channel):\n    channel.connect('/run/local.sock')\n"
+                "def report(channel):\n    channel.connect(('198.51.100.7', 443))\n", encoding="utf-8")
+            self.assertEqual(
+                (("floati/sequencer.py:report:tcp connect", "typed_no_receipt"),),
+                counted_outbound_paths(measure_network_surface(root)))
 
 
 class ExcludedHalfPrivateTwinTests(unittest.TestCase):

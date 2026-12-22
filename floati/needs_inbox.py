@@ -271,12 +271,15 @@ def show(root: FloatiRoot, *, include_closed: bool = False) -> dict:
     its source, and ``observed_sources`` says whether and since when each
     orchestrator was last read, never an empty list standing for "unread".
     """
+    from .cross_findings import pin_mismatch_projection
     from .needs_observed import observed_sources
     state = _state(_rows(root))
     entries = [_public(_entry(state, item)) for ident, item in state["items"].items()
                if include_closed or _live(state, ident)]
     holds = [_hold_view(chain) for chain in state["holds"].values()]
     held_mail = _held_mail(root)
+    # Design l.2887: a pin mismatch is projected here when read; nothing files it.
+    pin_mismatch = pin_mismatch_projection(root)
     live = [entry for entry in entries if entry["closed"] is None and entry["chain"]["head"]]
     return {
         "contract": "bound-record",
@@ -286,6 +289,7 @@ def show(root: FloatiRoot, *, include_closed: bool = False) -> dict:
         "records": entries,
         "held_dispatches": [hold for hold in holds if hold["phase"] in ("held", "released")],
         "held_mail": held_mail,
+        "cross_pin_mismatch": pin_mismatch,
         "observed_sources": observed_sources(state["observations"], state["items"]),
         "budget": _budget_view(state),
         "counts": {
@@ -295,6 +299,7 @@ def show(root: FloatiRoot, *, include_closed: bool = False) -> dict:
             "unknown": sum(1 for entry in live if entry["freshness"]["state"] == "unknown"),
             "held_dispatches": sum(1 for hold in holds if hold["phase"] == "held"),
             "held_mail": len(held_mail["items"]),
+            "cross_pin_mismatch": len(pin_mismatch["items"]),
         },
     }
 

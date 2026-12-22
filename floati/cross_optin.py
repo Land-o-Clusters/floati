@@ -25,6 +25,7 @@ _ITEMS = ("configuration", "ballast", "gate", "sentinel", "anchor")
 
 def register_cross(commands):
     from .cross_pair_adapter import register_attended
+    from .cross_pair_installed import run_prune, run_status, run_unpair
 
     family = commands.add_parser("cross", floati_mcp_exposure="never")
     verbs = family.add_subparsers(dest="cross_verb", required=True)
@@ -39,14 +40,64 @@ def register_cross(commands):
     disable.add_argument("--root", required=True, metavar="ROOT")
     disable.add_argument("--dry-run", action="store_true")
     disable.set_defaults(handler=_run_disable)
-    endpoint = verbs.add_parser("endpoint", floati_mcp_exposure="never")
+    qualify = verbs.add_parser("qualify-ssh", floati_mcp_exposure="never")
+    qualify.add_argument("--root", required=True, metavar="ROOT")
+    qualify.set_defaults(handler=_run_qualify_ssh)
+    status = verbs.add_parser("status", floati_mcp_exposure="never")
+    status.add_argument("--root", required=True, metavar="ROOT")
+    status.add_argument("--repair", action="store_true")
+    status.set_defaults(handler=run_status)
+    unpair = verbs.add_parser("unpair", floati_mcp_exposure="never")
+    unpair.add_argument("--root", required=True, metavar="ROOT")
+    unpair.add_argument("--pair-id", required=True, metavar="PAIR_ID")
+    unpair.add_argument("--idempotency-key", metavar="KEY")
+    unpair.set_defaults(handler=run_unpair)
+    prune = verbs.add_parser("prune", floati_mcp_exposure="never")
+    prune.add_argument("--root", required=True, metavar="ROOT")
+    prune.add_argument("--pair-id", required=True, metavar="PAIR_ID")
+    prune.add_argument("--archive", required=True, metavar="FILE")
+    prune.set_defaults(handler=run_prune)
+    endpoint =verbs.add_parser("endpoint", floati_mcp_exposure="never")
     endpoint.add_argument("--stdio", action="store_true", required=True)
     endpoint.set_defaults(direct_handler=_run_ssh_endpoint, endpoint_mode="stdio")
+    listen = verbs.add_parser("listen", floati_mcp_exposure="never")
+    listen.set_defaults(handler=_run_listen)
     pair = verbs.add_parser("pair", floati_mcp_exposure="never")
     pair_verbs = pair.add_subparsers(dest="pair_verb", required=True)
     relay = pair_verbs.add_parser("relay", floati_mcp_exposure="never")
     relay.set_defaults(direct_handler=_run_ssh_endpoint, endpoint_mode="relay")
     register_attended(pair_verbs)
+
+
+def _run_qualify_ssh(args):
+    from .cross_ssh_producer import qualify_install, refuse
+
+    root = FloatiRoot.open_direct_home(args.root)
+    try:
+        install = _installed_destination()
+        configured, config = configured_root(install)
+        if configured.tenant_home != root.tenant_home:
+            refuse(root, "install_identity")
+        descriptor = _terminal()
+    except (ProtocolRefusal, OSError):
+        refuse(root, "install_identity")
+
+    def current():
+        outside_seat(root)
+        return os.tcgetpgrp(descriptor) == os.getpgrp() and _installed_destination() == install
+
+    try:
+        try:
+            if not current():
+                refuse(root, "install_identity")
+        except (OSError, ProtocolRefusal):
+            refuse(root, "install_identity")
+        _, effects = open_backend(root, _plan(root)["store"])
+        if effects.metadata != install / ".floati-install":
+            refuse(root, "install_identity")
+        return qualify_install(root, effects.metadata, config, current)
+    finally:
+        os.close(descriptor)
 
 
 def outside_seat(root):
@@ -76,6 +127,23 @@ def open_backend(root, kind):
     return store, InstalledInventory(root, store, _installed_destination())
 
 
+def repair_store(root):
+    """The authorized maintenance caller, and the only dispatch of `repair_intent`.
+
+    It runs for a person in their own terminal, admits the store with only
+    its unsettled intents excused, and repairs each readable intent under the
+    store's maintenance exclusion. A repair can still leave a slot UNKNOWN.
+    The public surface that calls this belongs to the installed status command.
+    """
+    outside_seat(root)
+    adapter = {"keychain": KeychainStore, "secret-service": SecretServiceStore}.get(_plan(root)["store"])
+    if adapter is None:
+        return _unqualified_backend()
+    store = adapter.probe(root).qualified(maintenance=True)
+    with store.maintenance() as grant:
+        return {slot: store.repair_intent(slot, grant).outcome.value for slot in store.intent_slots()}
+
+
 def _installed_destination():
     from .installed_reader import installed_reader_identity
     identity = installed_reader_identity()
@@ -94,9 +162,56 @@ def _installed_services():
     store, effects = open_backend(root, _plan(root)["store"])
     if effects.metadata != destination / ".floati-install":
         raise ProtocolRefusal("cross_endpoint_unproved", "The installed endpoint destination changed.")
+    return _installed_peer(root, store, effects, config)
+
+
+def _installed_peer(root, store, effects, config):
+    """The installed traffic composition for an admitted store and its read-back configuration."""
+    from .cross_peer import InstalledPeer, RefusingPairMaterial
+    from .registry import Registry
+
     effects.launch_config = config
-    _journal(root, store, effects, approve=lambda phase, body: False)
-    return effects
+    return _compose_peer(root, store, effects)
+
+
+def open_peer(root):
+    """The installed peer services for one explicit root: a local ask or send to a peer.
+
+    Only `open_backend` admits the store, so this refuses exactly where it does.
+    """
+    store, effects = open_backend(root, _plan(root)["store"])
+    return _compose_peer(root, store, effects)
+
+
+def _compose_peer(root, store, effects):
+    from dataclasses import replace
+    from .cross_pair_material import InstalledPairMaterial
+    from .cross_peer import InstalledPeer
+    from .cross_ssh_producer import dial_remedy
+    from .cross_ssh_qualification import installed_ssh_runtime
+    from .inbound_hold import settled_decision
+    from .registry import Registry
+
+    def open_journal(**providers):
+        # The hold ledger proves a remote rejection's accounting (R6.5 lock order: journal, then hold).
+        providers.setdefault("hold_source", lambda candidate: settled_decision(root, candidate))
+        return _journal(root, store, effects, approve=lambda phase, body: False, **providers)[0]
+
+    # Only an admitted store reaches the traffic composition. Its pair material
+    # is the installed reader of what the attended ceremony produced.
+    material = InstalledPairMaterial(root, store)
+    ssh = replace(installed_ssh_runtime(effects.metadata), unqualified_detail=dial_remedy(root))
+    peer = InstalledPeer(open_journal, effects, material, senders=lambda: Registry(root).active_node_ids(),
+                         ssh_runtime=ssh)
+    material.journal = peer.journal
+    return peer
+
+
+def _run_listen(args):
+    """The installed LAN listener. It runs only from its unit (NET-LAN-1b) and only past the store gate."""
+    from .cross_listen import run_listen
+
+    return "ok", run_listen(handle_sigterm=True), 0
 
 
 def _run_ssh_endpoint(args):
@@ -112,15 +227,23 @@ def _run_ssh_endpoint(args):
     return 0
 
 
-def _plan(root):
+def _plan(root, listen=()):
+    """The attended plan. A listen plan names each approved bind and requests this platform's unit."""
+    from .cross_listen import bind_spec
+
     if sys.platform not in {"darwin", "linux"}:
         raise ProtocolRefusal("cross_key_store_unavailable", "Cross-machine key storage is unavailable on this platform.")
-    return {"listen": [], "root": str(root.path),
-            "store": "keychain" if sys.platform == "darwin" else "secret-service", "unit": "none"}
+    store = "keychain" if sys.platform == "darwin" else "secret-service"
+    binds = sorted({bind_spec(address) for address in listen})
+    unit = "none" if not binds else ("launchd" if store == "keychain" else "systemd-user")
+    return {"listen": binds, "root": str(root.path), "store": store, "unit": unit}
 
 
 def _preview(plan):
-    return {"state": "preview", "plan": plan, "items": list(_ITEMS), "unit_requested": False}
+    from .cross_listen import panel_lines
+
+    return {"state": "preview", "plan": plan, "items": list(_ITEMS), "unit_requested": plan["unit"] != "none",
+            "panel": panel_lines(plan)}
 
 
 def _latest_start(records):
@@ -160,11 +283,11 @@ class _EnableInventory:
             self.effects.create(item, start)
 
 
-def _journal(root, store, effects, *, approve):
+def _journal(root, store, effects, *, approve, **providers):
     inventory = _EnableInventory(effects)
+    providers.setdefault("verify_endpoint", getattr(effects, "verify_endpoint", None))
     journal = CrossJournal.for_root(root, provenance=store, anchor_store=store.anchor, quota_store=store.quota,
-                                    enable_inventory=inventory, enable_approval=approve,
-                                    verify_endpoint=getattr(effects, "verify_endpoint", None))
+                                    enable_inventory=inventory, enable_approval=approve, **providers)
     if isinstance(effects, InstalledInventory):
         effects.journal = journal
     inventory.journal = journal
@@ -204,6 +327,9 @@ def _run_enable(args):
     if args.preview:
         return "ok", _preview(plan), 0
     outside_seat(root)
+    from .cross_channel import require_channel_directory
+
+    require_channel_directory(disk.directory)  # FLOATI-CROSS-SOCKET-PATH-1: refuse where the words are read
 
     observation = disk.inspect_disk()
     prior = _latest_start(observation.records)
@@ -262,8 +388,15 @@ def _run_enable(args):
         return _pending(getattr(exc, "code", "cross_publication_pending"), step="enable")
     if _latest_start(view.records) != start or "disable_started" in _phases(view.records, start):
         return _pending("cross_enable_approval_invalid", step="enable")
-    return "ok", {"state": "enabled", "enable_id": start["enable_id"],
-                  "inventory": _inventory(view.records, start)}, 0
+    evidence = {"state": "enabled", "enable_id": start["enable_id"], "inventory": _inventory(view.records, start)}
+    if start["plan"]["unit"] != "none":
+        # Unreachable while `--listen` refuses: the unit loads only after a complete enable (NET-LAN-1b-ii).
+        from .cross_unit import start_listener
+
+        evidence.update(start_listener(inventory, start))
+        if not evidence["listener"]["loaded"]:
+            return "degraded", evidence, 35
+    return "ok", evidence, 0
 
 
 def _run_disable(args):
@@ -274,6 +407,16 @@ def _run_disable(args):
     if args.dry_run:
         return "ok", {"state": "preview", "journal": view.state,
                       "inventory": _inventory(view.records, start)}, 0
+    if start is None or "disable_complete" in _phases(view.records, start):
+        # Nothing left to tear down: an orphan unit of this root is the only thing disable can remove.
+        from .cross_unit import remove_orphan_unit
+
+        orphan = remove_orphan_unit(root)
+        if orphan is not None and not orphan["removed"]:
+            return _pending("cross_closeout_unproved", step="orphan_unit", orphan_unit=orphan, retry=[
+                "floati", "cross", "disable", "--root", str(root.path)])
+        if orphan is not None:
+            return "ok", {"state": "complete", "orphan_unit": orphan}, 0
     if start is None:
         raise ProtocolRefusal("cross_closeout_unproved", "Local history does not establish a scoped teardown.")
     if start.get("schema_version") not in (1, 2):

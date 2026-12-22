@@ -39,6 +39,7 @@ _ADMINISTRATION_PATHS = frozenset({
     "context policy clear", "presence set", "role transfer-architect", "role new",
     "role import", "role edit", "cross enable", "cross disable",
     "cross endpoint", "cross pair relay", "cross pair show", "cross pair join",
+    "cross status", "cross unpair", "cross listen", "cross prune", "cross qualify-ssh", "node questions",
 })
 
 
@@ -162,7 +163,8 @@ class BusScaleCommandCoverageTests(unittest.TestCase):
         classified = _commands.classify_contract(self.rows)
         routine = classified["routine"]
         administration = classified["administration"]
-        self.assertEqual(68, len(_ADMINISTRATION_PATHS))
+        # NET-LAN-1b-i adds cross listen and NET-CROSS-PRUNE-1 adds cross prune.
+        self.assertEqual(74, len(_ADMINISTRATION_PATHS))
         self.assertEqual(_ADMINISTRATION_PATHS, set(administration))
         self.assertEqual([], classified["unknown"])
         self.assertEqual(len(routine), len(set(routine)))

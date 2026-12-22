@@ -20,6 +20,7 @@ from floati.lifecycle_prompts import REPOSITORY_ROOT
 from floati.registry import Registry
 from floati.root import FloatiRoot
 from tests import test_mcp_stdio
+from tests.banked_sha_fixture import banked_send_repository
 from tests.temp_roots import REAL_TEMP_ROOT
 
 
@@ -79,6 +80,92 @@ class NetworkSetupTests(unittest.TestCase):
         self.assertEqual({path for path, value in after.items()
                           if value[0] == 'directory' and path not in before}, set(preview['directories']))
         return preview, before
+
+    def test_unwire_used_codex_demo_preserves_handoff_and_foreign_hooks(self):
+        from floati.codex_wait_contract import WORKSPACE_MAP_RELATIVE, consent_ledger_relative
+
+        root = self.home / 'floati-demo'
+        hooks = self.codex_home / 'hooks.json'
+        preview, _ = self.install(root, ('--seat', 'codex', '--session', 'demo-codex', '--hook', 'codex'))
+        workspace = Path(preview['workspace'])
+        wiring = {Path(row['path']) for row in preview['files'] if not Path(row['path']).is_relative_to(root)}
+        wiring.remove(hooks)
+        wiring.update((workspace / '.codex/config.toml', workspace / '.agents/skills/floati/SKILL.md',
+                       root / WORKSPACE_MAP_RELATIVE))
+        self.assertTrue(all(path.exists() for path in wiring))
+
+        def run(*args):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                rc = main([*args, '--root', str(root)])
+            self.assertEqual(0, rc, output.getvalue())
+            return json.loads(output.getvalue())['evidence']
+
+        run('register', 'claude', '--harness', 'Claude')
+        run('wake', 'arm', '--as', 'codex', '--session', 'demo-codex', '--workspace', str(workspace),
+            '--idempotency-key', 'demo-arm')
+        repo, sha = banked_send_repository(self.home)
+        sent = run('send', '--from', 'claude', '--to', 'codex', '--repo', 'demo', '--sha', sha,
+                   '--repository', str(repo), '--doc', 'note.md', '--note', 'Review the handoff.',
+                   '--idempotency-key', 'demo-handoff')
+        drained = run('inbox', '--as', 'codex', '--session', 'demo-codex')
+        for key in ('receipt', 'acknowledgment'):
+            self.assertEqual([sent['message']['id']], drained[key]['item_ids'])
+
+        foreign = '{"hooks": [ { "type": "command", "command": "keep me" } ]}'
+        owned, = json.loads(hooks.read_bytes())['hooks']['Stop']
+        edited = '{"hooks": {"Stop": [' + json.dumps(owned) + ',' + foreign + ']}}\n'
+        hooks.write_text(edited)
+        self.assertEqual(2, len(json.loads(edited)['hooks']['Stop']))
+        (workspace / 'notes.txt').write_text('work from the session')
+        used = inventory(self.home)
+        refusal = self.cli(root, '--teardown', expected=20)
+        self.assertEqual('setup_teardown_changed', refusal['code'])
+        self.assertEqual(used, inventory(self.home))
+
+        consent = root / consent_ledger_relative('codex')
+        armed = consent.read_bytes()
+        self.cli(root, '--unwire')
+        after = inventory(self.home)
+        self.assertFalse(set(map(str, wiring)) & set(after))
+        self.assertIn(foreign, hooks.read_text())
+        self.assertEqual([json.loads(foreign)], json.loads(hooks.read_bytes())['hooks']['Stop'])
+        self.assertIsNone(resolve_participant(root, workspace))
+        self.assertTrue(consent.read_bytes().startswith(armed))
+        self.assertEqual('disarmed', json.loads(consent.read_bytes().splitlines()[-1])['state'])
+        for name, image in used.items():
+            if image[0] != 'directory' and Path(name) not in wiring | {consent, hooks}:
+                self.assertEqual(image, after.get(name), name)
+        self.cli(root, '--unwire')
+        self.assertEqual(after, inventory(self.home))
+
+    def test_unwire_refuses_changed_owned_files_and_replay_protects_a_new_install(self):
+        root = self.home / 'demo'
+        hooks = self.codex_home / 'hooks.json'
+        hooks.write_bytes(b'{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"original"}]}]}}\n')
+        flags = ('--seat', 'codex', '--session', 'demo-codex', '--hook', 'codex')
+        preview, _ = self.install(root, flags)
+        config = Path(preview['workspace']) / '.codex/config.toml'
+        for path, edit in ((config, config.read_bytes() + b'\n[user]\n'),
+                           (hooks, hooks.read_bytes().replace(b'Watching Floati bus', b'edited'))):
+            with self.subTest(path=path):
+                installed = path.read_bytes()
+                self.assertNotEqual(installed, edit)
+                path.write_bytes(edit)
+                changed = inventory(self.home)
+                refusal = self.cli(root, '--unwire', expected=20)
+                self.assertEqual('setup_teardown_changed', refusal['code'])
+                self.assertEqual(changed, inventory(self.home))
+                path.write_bytes(installed)
+
+        hooks.write_bytes(hooks.read_bytes().replace(b'original', b'keep this edit'))
+        first = self.cli(root, '--unwire')
+        self.assertEqual(b'{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"keep this edit"}]}]}}\n',
+                         hooks.read_bytes())
+        self.install(self.home / 'another-demo', flags)
+        later = inventory(self.home)
+        self.assertEqual(first, self.cli(root, '--unwire'))
+        self.assertEqual(later, inventory(self.home))
 
     def test_contended_setup_and_teardown_preserve_the_preview_write_set(self):
         root = self.home / 'fleet'
@@ -284,3 +371,67 @@ class NetworkSetupTests(unittest.TestCase):
         self.cli(root, '--teardown')
         self.assertEqual(before, inventory(self.home))
         print(f'Explicit setup executable elapsed={time.monotonic() - start:.3f}s')
+
+    def _exit_before_retirement(self):
+        from floati.codex_wait_contract import WORKSPACE_MAP_RELATIVE, consent_ledger_relative
+
+        root = self.home / 'first-demo'
+        flags = ('--seat', 'codex', '--session', 'first', '--hook', 'codex')
+        self.install(root, flags)
+        waiter = self.home / '.local/share/floati/waiter'
+        link = waiter / 'current'
+        generation = link.resolve(strict=True)
+        runtime = inventory(generation)
+        self.assertTrue(runtime)
+        consent = root / consent_ledger_relative('codex')
+        mapping = root / WORKSPACE_MAP_RELATIVE
+        armed = consent.read_bytes()
+        bound = mapping.read_bytes()
+        with patch('floati.seat_waiter_lifecycle.retire_waiter', side_effect=InterruptedError) as fault:
+            failure = self.cli(root, '--unwire', expected=35)
+        fault.assert_called_once()
+        self.assertEqual('setup_io_failed', failure['code'])
+        self.assertFalse(link.is_symlink())
+        self.assertFalse(generation.exists())
+        self.assertEqual(armed, consent.read_bytes())
+        self.assertEqual(bound, mapping.read_bytes())
+        return root, consent, mapping, link, generation, runtime
+
+    def test_interrupted_unwire_retries_without_a_successor(self):
+        root, consent, mapping, link, generation, _ = self._exit_before_retirement()
+        result = self.cli(root, '--unwire')
+        rows = [json.loads(line) for line in consent.read_bytes().splitlines()]
+        self.assertEqual(['armed', 'disarmed'], [row['state'] for row in rows])
+        self.assertEqual(rows[-1]['id'], result['consent_receipt_id'])
+        self.assertFalse(mapping.exists())
+        self.assertFalse(link.is_symlink())
+        self.assertFalse(generation.exists())
+
+    def _install_successor(self, link, generation, runtime):
+        other = self.home / 'other-codex'
+        other.mkdir()
+        with patch.dict(os.environ, {'CODEX_HOME': str(other)}):
+            self.install(self.home / 'second-demo',
+                         ('--seat', 'codex', '--session', 'second', '--hook', 'codex'))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(generation, link.resolve(strict=True))
+        self.assertEqual(runtime, inventory(generation))
+        return inventory(self.home)
+
+    def test_interrupted_unwire_refuses_identical_successor_before_mutation(self):
+        root, _, _, link, generation, runtime = self._exit_before_retirement()
+        installed = self._install_successor(link, generation, runtime)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = main(['setup', '--root', str(root), '--unwire'])
+        self.assertTrue(link.is_symlink(), 'retry removed the successor launcher')
+        self.assertEqual(installed, inventory(self.home))
+        self.assertEqual(20, rc, output.getvalue())
+        self.assertEqual('setup_teardown_changed', json.loads(output.getvalue())['evidence']['code'])
+
+    def test_completed_unwire_replays_without_touching_identical_successor(self):
+        root, _, _, link, generation, runtime = self._exit_before_retirement()
+        completed = self.cli(root, '--unwire')
+        installed = self._install_successor(link, generation, runtime)
+        self.assertEqual(completed, self.cli(root, '--unwire'))
+        self.assertEqual(installed, inventory(self.home))

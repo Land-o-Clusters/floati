@@ -23,7 +23,7 @@
 With [uv](https://docs.astral.sh/uv/getting-started/installation/) on your PATH:
 
 ```sh
-uv tool install git+https://github.com/Land-o-Clusters/floati@v0.2.3
+uv tool install git+https://github.com/Land-o-Clusters/floati@v0.2.4
 ```
 
 [Wheel install and setup check](scripts/check-pypi-package.py) ·
@@ -42,9 +42,20 @@ floati setup --root "$ROOT" --seat codex --session demo-codex --hook codex --con
 floati register --root "$ROOT" claude --harness Claude
 ```
 
+Setup saves `demo-codex` as the session label for this workspace’s MCP
+tools. Arming the Stop hook uses the running Codex thread ID and leaves
+that label unchanged. Use the CLI inbox below so the acknowledgment
+names the thread that received the handoff.
+
+| Action | [Measured session ID](scripts/check-pypi-package.py) |
+| --- | --- |
+| `floati wake arm` | `$CODEX_THREAD_ID` |
+| `floati inbox` | `$CODEX_THREAD_ID` |
+| MCP `inbox` | `demo-codex` |
+
 Open Codex in the workspace printed by setup. Trust the Floati Stop hook in
 Codex and relaunch in that workspace if Codex asks. In that session, have
-Codex run the following with its actual session ID and the printed workspace.
+Codex run the following from the printed workspace.
 Let its turn finish and wait until the Stop hook is waiting for mail.
 [Setup tests](tests/test_net_setup.py) · [Codex hook and waiter guide](docs/AGENT-OPERATIONS.md)
 
@@ -85,6 +96,22 @@ version, launcher, home directory and hook state. Add `--root "$HOME/floati-demo
 to check the demo fleet, or `--json` for machine-readable results.
 [Wheel Doctor check](scripts/check-pypi-package.py)
 
+Use `--unwire` for demos set up with Floati 0.2.4 or later. For older demos,
+Floati can’t verify which installation owns the files, so it leaves them in place.
+
+To finish the demo, close the demo sessions and run this from a shell
+with the same home and Codex settings you used for setup.
+
+```sh
+floati setup --root "$HOME/floati-demo" --unwire
+```
+
+This removes the demo's Stop hook, waiter, skills and workspace MCP
+configuration. It keeps your other hooks, workspace files and fleet
+records, including the handoff and its receipts. If you edited the demo's
+own wiring, inspect the named file before retrying. Use `setup --teardown`
+only to undo an untouched setup, before registering Claude.
+
 ### Install from a source checkout
 
 Floati is one Python package with no third-party runtime dependencies.
@@ -93,9 +120,9 @@ Clone it and let it install itself into a directory you choose:
 
 ```bash
 git clone https://github.com/Land-o-Clusters/floati.git /absolute/floati
-git -C /absolute/floati checkout v0.2.3
+git -C /absolute/floati checkout v0.2.4
 cd /absolute/floati
-python3 -B -m floati install --source /absolute/floati --destination /absolute/install --ref v0.2.3
+python3 -B -m floati install --source /absolute/floati --destination /absolute/install --ref v0.2.4
 ```
 
 `/absolute/install/scripts/floati` is the installed launcher. To use
@@ -151,7 +178,7 @@ floati inbox --root /absolute/my-sessions --as builder-a --session quickstart-bu
 floati receipts builder-a --root /absolute/my-sessions
 ```
 
-`node add` prints the exact records it will write before writing them.
+`node add` returns the exact records it wrote. <!-- DRAFT-OPUS 2026-12-22 -->
 `inbox` presents and acknowledges the message for `builder-a`.
 `receipts` shows both records. The consumption history starts empty.
 Consumption records the recipient's explicit attestation that it acted on an
@@ -232,10 +259,10 @@ acknowledged and consumed are three records; a refusal is a fourth.
 
 One presence lapsed, one lease ran out, one claim stalled without a
 witness. Each is named, with its holder, on the line where it lives.
-Green is live, amber is a lease running out, an empty ring is a node
-that has not been seen. `floati graph` draws the same fleet as a
-dependency picture; `floati chart` draws every fleet you have declared
-on this machine; `floati watch` streams the board's changes as text.
+Green is current, amber is stale or uncertain, and an empty ring means none.
+`floati graph` draws the same fleet as a dependency picture; `floati chart`
+draws every fleet you have declared on this machine; `floati watch` streams
+the board's changes as JSON. <!-- DRAFT-OPUS 2026-12-22 -->
 
 
 **A doctor that reports absence, not guesses.** "The node went quiet"
@@ -251,24 +278,24 @@ report since*, never *down*.
 **A flight recorder.**
 
 <p align="center">
-  <img src="docs/demo/hero-three-fault-replay.gif" alt="A three-fault replay: a worker killed, the sequencer killed, a reboot, every event reconstructed from receipts in order" width="1400">
+  <img src="docs/demo/hero-three-fault-replay.gif" alt="A three-fault replay: a worker killed, an authority expired mid-claim, a worker hung, every event reconstructed from receipts in order" width="1400">
 </p>
 
-A worker killed, a sequencer killed, a reboot, and every event
-reconstructed from receipts, in order, on demand. `floati log --replay`
+A worker killed, an authority expired mid-claim, a worker hung, and every
+event reconstructed from receipts, in order, on demand. <!-- DRAFT-OPUS 2026-12-22 --> `floati log --replay`
 plays back any finished run the same way: claims, worker turns,
 degradations, denials, completions. Playback speed changes the
 waiting, never the order.
 
 **Wake, when you ask for it.** Stop-hook waiters and an optional
-per-fleet daemon mean a dispatched node can wake when mail lands. Wake
-is off by default, armed per fleet by a consent receipt
-(`floati wake arm`), and `floati wake status` shows exactly what is
-armed. Wake observations vary by harness and surface; see the
+per-seat daemon mean a dispatched node can wake when mail lands. Wake
+is off by default, armed one session at a time by a consent receipt
+(`floati wake arm`), and `floati wake status` shows whether that session is
+armed. <!-- DRAFT-OPUS 2026-12-22 --> Wake observations vary by harness and surface; see the
 [measured wake posture](docs/evidence/gauntlet/H-wake-posture-matrix.md) and the open issues.
 
-**Roles, context and intake.** `floati node explain` generates and
-explains boot and wind-down commands per node from its role. Context policy is set per node. [Context status and turnover](docs/evidence/WS-E2-CONTEXT-V0.md) show what each harness reports, with its source, and the turnover steps in order; nothing runs until you run it. `floati intake` snapshots a GitHub
+**Roles, context and intake.** Each node's boot and wind-down commands
+come from its role, and `floati node explain` says why. <!-- DRAFT-OPUS 2026-12-22 --> Context policy is set per node. [Context status and turnover](docs/evidence/WS-E2-CONTEXT-V0.md) show what each harness reports, with its source, and the turnover steps in order; nothing runs until you run it. `floati intake` snapshots a GitHub
 issue or a local Markdown file as the source of a work item.
 
 ### Bring your agent, or be the human
@@ -280,11 +307,11 @@ issue or a local Markdown file as the source of a work item.
 Humans and agents are both first-class operators here. Point your
 agent at this repo: [`AGENTS.md`](AGENTS.md) is its manual, every verb
 self-describes in JSON (`floati describe --json`), every refusal
-carries a typed code and a detail, and every action leaves a receipt
-your agent can verify. It never has to guess whether its own message
-arrived. `floati mcp serve` exposes the same verbs to an MCP client
+carries a typed code and a detail, and every durable action leaves a receipt
+your agent can verify. <!-- DRAFT-OPUS 2026-12-22 --> It never has to guess whether its own message
+arrived. `floati mcp serve` exposes the everyday verbs to an MCP client
 as tools, with the node identity pinned at launch so the client
-cannot speak as anyone else. The keyboard-first flows and the
+cannot speak as anyone else. <!-- DRAFT-OPUS 2026-12-22 --> The keyboard-first flows and the
 declarative `--json` flows are the same engine, so your fleet reads
 identically whether you run it or your agent does.
 
@@ -394,66 +421,80 @@ the way a harness does, with receipts.
   </picture>
 </p>
 
-Harnesses at the edge, one append-only ledger in the middle, and every
-operator surface a projection of it.
+Harnesses at the edge, append-only ledgers in the middle, and every
+operator surface a projection of it. <!-- DRAFT-OPUS 2026-12-22 -->
 
 ## How it holds up
 
-**Reliability and recovery.** Everything above runs on one
-append-only, typed ledger. The board, the chart, the doctor and the
+**Reliability and recovery.** Everything above runs on append-only,
+typed ledgers under one root. <!-- DRAFT-OPUS 2026-12-22 --> The board, the chart, the doctor and the
 replay are projections of it, and if a projection ever disagrees with
-the receipts, the receipts win. Kill a worker, kill the sequencer,
-reboot: the run reconstructs from receipts, in order, on demand. What
+the receipts, the receipts win. Kill a worker mid-run and the record still
+reconstructs from receipts, in order, on demand. <!-- DRAFT-OPUS 2026-12-22 --> What
 replay does not do is also written down: a killed step is never
 silently completed on resume. Reconstruction is of the record, not of
-the work. `journal verify` checks the ledger's own chain,
-`floati verify` reproduces a delivery claim in a fresh worktree at the
-claimed commit, and nothing is deleted in place. The full list of
+the work. <!-- DRAFT-OPUS 2026-12-11 -->
+`journal verify` checks the ledger's own chain.
+<!-- DRAFT-OPUS 2026-12-11 -->
+`floati verify` reproduces a delivery claim in a fresh worktree at the claimed commit.
+
+<!-- DRAFT-OPUS 2026-12-11 -->
+By default, [archives](tests/test_archive_retention.py) expire [30 days after the roll](tests/test_archive_retention_policy.py).
+<!-- DRAFT-OPUS 2026-12-11 -->
+Maintenance records a receipt before removing expired archives.
+<!-- DRAFT-OPUS 2026-12-11 -->
+Pending mail survives archive removal.
+<!-- DRAFT-OPUS 2026-12-11 -->
+After a removal receipt, backup returns `no_result`.
+<!-- DRAFT-OPUS 2026-12-11 -->
+To [prevent expiry](tests/test_archive_retention_policy.py), put `{"schema_version":1,"keep_forever":true}` in `ROOT/state/archive-policy.json`.
+<!-- DRAFT-OPUS 2026-12-11 -->
+Before expiry, run `floati backup DIR --root ROOT --epoch EPOCH_ID`.
+<!-- DRAFT-OPUS 2026-12-11 -->
+Use the roll receipt’s epoch ID and a new directory outside `ROOT`.
+
+The full list of
 promises, and precisely what Floati refuses to guess, is
 [Truth Guarantees](docs/TRUTH-GUARANTEES.md); a promise that cannot be
 demonstrated by a test or a receipt does not belong on that page.
 
 **Identity and authority.** Ambiguous identity, expired authority, a
-malformed envelope: refusal with a reason, never a guess. Authority is
+malformed envelope: refusal with a reason. When a check cannot finish,
+Floati says it could not tell. <!-- DRAFT-OPUS 2026-12-22 --> Authority is
 a grant with a holder, a subject, an epoch and an expiry, and a
 detached signature verifies exact artifact bytes. Refusals and degraded
 results print on stdout with a typed code, a detail and a `remedy`.
 
 **Data boundaries.** No telemetry, ever. The outbound paths are counted, and there are
-exactly five. The herdr and t3 loopback clients and the HTTPS fetch for updates require
-explicit consent receipts. GitHub issue intake runs the `gh` executable you name
-to read one issue when you type `intake adopt --source github` and has no
-consent receipt of its own. The cross-machine OpenSSH client is gated by attended
-opt-in and local transport selection. Installed cross-machine commands still
-refuse until their key store qualifies. The listener fence covers the local
+exactly seven. The herdr and t3 loopback clients and the HTTPS fetch for updates require
+explicit consent receipts. Two have no consent receipt of their own and run only as
+part of a command you or an agent starts: GitHub issue intake runs the `gh` executable
+you name to read one issue, and Floati asks your own Git remote about one branch or
+tag to check that pushed work arrived. The last two are for cross-machine work, OpenSSH
+and direct TCP, each behind an attended opt-in. Installed commands refuse both today. <!-- DRAFT-OPUS 2026-12-22 -->
+The listener [fence](tests/test_no_listener_fence.py) covers the local
 sequencer socket and the opt-in LAN listener. The installed child harnesses own
 their provider traffic and credentials.
 
 **What it costs.** Floati makes no model calls of its own; each agent
 keeps its own provider cost. Almost nothing stays resident: a send, a
-drain, a doctor run are processes that live for one command. Three
-things stay up while you use them, each on your say-so: the wake
-daemon you consent to per seat, `sequencer serve` while a run is in
-flight, and `mcp serve` for as long as an agent client is attached.
-The readers stay fast at scale. Measured on 2026-08-01 at 10,000 work
-items and 100,000 ledger events, fix-round medians of three samples
-after one warm-up, from [the gauntlet](docs/evidence/HM3H-GAUNTLET.md):
+drain, a doctor run are processes that live for one command. What stays
+up is what you start: a waiter listening for mail, the wake daemon you
+consent to per seat, `sequencer serve` while a run is in flight, and
+`mcp serve` for as long as an agent client is attached. <!-- DRAFT-OPUS 2026-12-22 -->
 
-| Reader | Median | Budget target |
-| --- | ---: | ---: |
-| inbox | [34 ms](docs/evidence/HM3H-GAUNTLET.md) | [<100 ms](docs/evidence/HM3H-GAUNTLET.md) |
-| status | [76 ms](docs/evidence/HM3H-GAUNTLET.md) | [<150 ms](docs/evidence/HM3H-GAUNTLET.md) |
-| replay render start | [47 ms](docs/evidence/HM3H-GAUNTLET.md) | [<300 ms](docs/evidence/HM3H-GAUNTLET.md) |
-| board full redraw | [92 ms](docs/evidence/HM3H-GAUNTLET.md) | [<250 ms](docs/evidence/HM3H-GAUNTLET.md) |
-| doctor | [116 ms](docs/evidence/HM3H-GAUNTLET.md) | [<2,000 ms](docs/evidence/HM3H-GAUNTLET.md) |
-| doctor --probe | [per node, default 60 s budget](floati/cli.py) | per-node budget × node count |
+| Command | What it waits for |
+| --- | --- |
+| doctor | nothing; it reads once and returns |
+| doctor --probe | each node, [up to 60 s by default](floati/cli.py) |
 
-`doctor` there is the plain report; `doctor --probe` waits its
-per-node budget on top. [The 0.1.2 fix](CHANGELOG.md) makes a paused wake daemon back off like an idle one and measures each cycle's CPU.
+<!-- DRAFT-OPUS 2026-12-22 -->
 
-**Leaving.** Pause the wake, retire the node, drain the run, uninstall
-the tool: each is one command, each writes a receipt, and none of them
-touches your records.
+[The 0.1.2 fix](CHANGELOG.md) makes a paused wake daemon back off like an idle one and measures each cycle's CPU.
+
+**Leaving.** Pause the wake, drain the inbox, retire the node, uninstall
+the tool: each is one command that reports what it did, and none of them
+removes your records. <!-- DRAFT-OPUS 2026-12-22 -->
 
 ```bash
 floati uninstall --destination /absolute/install --dry-run
@@ -494,15 +535,16 @@ python3 -m floati.selftest
 
 CI runs the full suite on every push to `main`; the commands for the
 full local run, and the tools it needs, are in
-[Contributing](CONTRIBUTING.md#the-ground-rules). How the captures on
-this page were made, and why one that cannot be reproduced byte for
-byte is not banked, is in [the capture inventory](docs/demo/CAPTURE-INVENTORY.md).
+[Contributing](CONTRIBUTING.md#the-ground-rules). [The capture
+inventory](docs/demo/CAPTURE-INVENTORY.md) lists the recordings on this
+page with their hashes. <!-- DRAFT-OPUS 2026-12-22 -->
 
 ## What is still wrong
 
-Every open defect we know about is an issue on this repository, filed
-by us with the measurement that found it. The ones you are most
-likely to meet:
+<!-- DRAFT-OPUS 2026-12-11 -->
+
+See the [roadmap](docs/ROADMAP.md) for what works in this version and
+what still needs testing. We checked the issue statuses below on 2026-12-22. <!-- DRAFT-OPUS 2026-12-22 -->
 
 <!-- DRAFT-OPUS 2026-11-26 -->
 
@@ -514,21 +556,29 @@ likely to meet:
 - The Cursor hook is scoped to the workspace it was installed in. A chat
   re-rooted to another directory leaves the hook behind; work other
   directories by absolute path.
-- A Codex seat whose Stop window has closed is not re-armed by the
-  shipped daemon; queuing into a finished thread is not a wake
-  ([#15](https://github.com/Land-o-Clusters/floati/issues/15)).
+
+<!-- DRAFT-OPUS 2026-12-11 -->
+
+- When the Codex Stop window closes, the daemon cannot re-arm it.
+  Start a new turn to wait for mail again.
+  [#15](https://github.com/Land-o-Clusters/floati/issues/15) remains open.
 - OpenCode has a headless adapter. Direct CLI resume retained its conversation
   after a Floati node lease expired. With an explicit free model, a governed
   worker completed across lease expiry; a fresh expired-node claim was refused
   before spawn. Governed native-session resume remains unmeasured.
-  ([#16](https://github.com/Land-o-Clusters/floati/issues/16),
-  [measurement](docs/evidence/conformance/C3-opencode-issue16-2026-10-25.md)).
+  [#16](https://github.com/Land-o-Clusters/floati/issues/16) remains open.
+  [Read the OpenCode results](docs/evidence/conformance/C3-opencode-issue16-2026-10-25.md).
+- `floati inbox` is slow when a lot of mail is waiting. On one busy Linux machine,
+  [50 unread messages took about 2 seconds and 500 took about 18](docs/evidence/conformance/inbox-unread-cost-2026-12-22.md).
+  During a long read, another command can be refused with `ledger_lock_timeout`. Run it again. <!-- DRAFT-OPUS 2026-12-22 -->
 - `floati orchestrate` takes one adapter, `codex`.
 - `effect compensate` refuses; it records side effects and does not
   undo them.
 - Linux runs the suite in CI and is not yet a supported platform. From a
   fresh clone on Ubuntu the suite needs `umask 022` and a box where no other
-  user already holds `<temp>/floati-work`; [`AGENTS.md`](AGENTS.md) says why.
+  user owns the default work directory. From the filesystem root (`/`),
+  look for `tmp/floati-work`. [`AGENTS.md`](AGENTS.md) explains why.
+  <!-- DRAFT-OPUS 2026-12-12 -->
 
 <!-- DRAFT-OPUS 2026-11-26 -->
 
@@ -536,11 +586,10 @@ likely to meet:
   [measured](CHANGELOG.md#013--2026-10-09) in [v0.1.3](https://github.com/Land-o-Clusters/floati/releases/tag/v0.1.3).
 - `ask` works between seats on one machine. The cross-machine code is off by default and still needs qualification. [Cross-machine opt-in tests](tests/test_cross_optin.py)
 
-What the product does not do yet, in the order we intend to build it,
-is the [roadmap](docs/ROADMAP.md): a sequence, not a promise, and an
-item leaves it only with a receipt. The operator's manual is
-[`AGENTS.md`](AGENTS.md); the design and its case law are in
-[`docs/DESIGN.md`](docs/DESIGN.md) and [`docs/CASE-LAW.md`](docs/CASE-LAW.md).
+<!-- DRAFT-OPUS 2026-12-11 -->
+
+See the [operator’s manual](AGENTS.md), [design](docs/DESIGN.md) and
+[case law](docs/CASE-LAW.md) for details.
 
 ## License
 

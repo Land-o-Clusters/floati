@@ -398,16 +398,24 @@ class WakeDaemonGreenTests(_WakeDaemonFixture):
 
     def test_idle_fresh_woke_and_held_transitions_are_deterministic(self) -> None:
         daemon = self.daemon()
-        self.assertEqual("idle", daemon.run_cycle(100.0)["state"])
+        # Either prerequisite cycle could otherwise defer the next fixed poll.
+        with mock.patch("floati.wake_daemon._cpu_seconds", return_value=0.0):
+            self.assertEqual("idle", daemon.run_cycle(100.0)["state"])
+        self.assertEqual(102.0, daemon.read_runtime()["next_poll_at"])
+        self.assertEqual([], self.adapter.calls)
         message = self.send("fresh-message")
-        woke = daemon.run_cycle(102.0)
+        with mock.patch("floati.wake_daemon._cpu_seconds", return_value=0.0):
+            woke = daemon.run_cycle(102.0)
         self.assertEqual("woke", woke["state"])
+        self.assertEqual(103.0, daemon.read_runtime()["next_poll_at"])
+        self.assertEqual(1, len(self.adapter.calls))
         self.assertIn(message["id"], self.adapter.calls[0][1])
         self.assertEqual(
             [{"id": message["id"], "note": "wake daemon evidence", "sender": message["sender"]}],
             self.adapter.calls[0][3],
         )
         self.assertEqual("held", daemon.run_cycle(104.0)["state"])
+        self.assertEqual(1, len(self.adapter.calls))
 
     def test_lane_level_envelope_wakes_the_exact_bound_session(self) -> None:
         message = self.send_unbound()
@@ -428,10 +436,13 @@ class WakeDaemonGreenTests(_WakeDaemonFixture):
         control = WakeController(self.root)
         control.pause(public_ids.builder('a'), "cursor-session-1", idempotency_key="pause-exact")
         daemon = self.daemon()
-        self.assertEqual("paused", daemon.run_cycle(100.0)["state"])
+        with mock.patch("floati.wake_daemon._cpu_seconds", return_value=0.0):
+            self.assertEqual("paused", daemon.run_cycle(100.0)["state"])
+        self.assertEqual(102.0, daemon.read_runtime()["next_poll_at"])
         self.assertEqual([], self.adapter.calls)
         control.resume(public_ids.builder('a'), "cursor-session-1", idempotency_key="resume-exact")
         self.assertEqual("woke", daemon.run_cycle(102.0)["state"])
+        self.assertEqual(1, len(self.adapter.calls))
 
     def test_unknowns_back_off_and_trip_the_circuit_without_acknowledging(self) -> None:
         from floati.cursor import SparseCursor
@@ -439,22 +450,32 @@ class WakeDaemonGreenTests(_WakeDaemonFixture):
         self.send("breaker-message")
         self.adapter.outcome = "unknown"
         daemon = self.daemon()
-        states = [daemon.run_cycle(now)["state"] for now in (100.0, 102.0, 106.0)]
+        # Keep the first poll due at 102 even on a busy runner.
+        with mock.patch("floati.wake_daemon._cpu_seconds", return_value=0.0):
+            states = [daemon.run_cycle(now)["state"] for now in (100.0, 102.0, 106.0)]
         self.assertEqual(["adapter_unknown"] * 3, states)
+        self.assertEqual(3, len(self.adapter.calls))
         runtime = daemon.read_runtime()
         self.assertEqual("open", runtime["circuit_state"])
         self.assertEqual(frozenset(), SparseCursor(self.root).acked_ids(public_ids.builder('a'), worker_session_id="cursor-session-1"))
 
-    def test_three_queued_requests_exhaust_budget_without_a_fourth_call(self) -> None:
+    @mock.patch("floati.wake_daemon._cpu_seconds", side_effect=[0.0, 0.375] * 4)
+    def test_three_queued_requests_exhaust_budget_without_a_fourth_call(self, _cpu) -> None:
         self.adapter.outcome = "queued"
         daemon = self.daemon()
-        for index, now in enumerate((100.0, 102.0, 104.0)):
+        for index, now in enumerate((100.0, 104.0, 108.0)):
             self.send(f"queued-budget-{index}")
-            self.assertEqual("queued", daemon.run_cycle(now)["state"])
+            if index == 1:
+                self.assertEqual("wake_daemon_poll_not_due", daemon.run_cycle(102.0)["reason_code"])
+                self.assertEqual(1, len(self.adapter.calls))
+            result = daemon.run_cycle(now)
+            self.assertEqual("queued", result["state"])
+            self.assertEqual(now + 4.0, result["next_poll_at"])
         self.send("queued-budget-4")
-        self.assertEqual("exhausted", daemon.run_cycle(106.0)["state"])
+        self.assertEqual("exhausted", daemon.run_cycle(112.0)["state"])
         self.assertEqual(3, len(self.adapter.calls))
 
+    @mock.patch("floati.wake_daemon._cpu_seconds", new=lambda: 0.0)
     def test_three_wakes_exhaust_the_rolling_budget_without_a_fourth_call(self) -> None:
         daemon = self.daemon()
         for index, now in enumerate((100.0, 102.0, 104.0), start=1):
@@ -472,27 +493,164 @@ class WakeDaemonGreenTests(_WakeDaemonFixture):
         self.assertEqual([], self.adapter.calls)
 
     def test_restart_after_attempt_commit_does_not_invoke_the_adapter_twice(self) -> None:
-        self.send("restart-message")
+        self._restart_after_attempt_commit(0.125, 0.125)
+
+    def test_restart_crosses_above_cpu_budget(self) -> None:
+        self._restart_after_attempt_commit(0.125, 0.375)
+
+    def test_restart_crosses_below_cpu_budget(self) -> None:
+        self._restart_after_attempt_commit(0.375, 0.125)
+
+    def test_restart_stays_above_cpu_budget(self) -> None:
+        self._restart_after_attempt_commit(0.375, 0.375)
+
+    def _interrupt_runtime_commit(self, initial_cpu: float, write_number: int = 3) -> dict:
+        from floati.jsonl import read_records
+
         daemon = self.daemon()
         real_write = daemon._write_runtime
         writes = [0]
 
         def fail_final_write(runtime: dict) -> None:
             writes[0] += 1
-            if writes[0] == 3:
+            if writes[0] == write_number:
                 raise ProtocolRefusal(
                     "wake_daemon_runtime_unavailable", "injected final write failure"
                 )
             real_write(runtime)
 
-        with mock.patch.object(daemon, "_write_runtime", side_effect=fail_final_write):
+        with mock.patch.object(daemon, "_write_runtime", side_effect=fail_final_write),\
+                mock.patch("floati.wake_daemon._cpu_seconds", side_effect=[0.0, initial_cpu]):
             with self.assertRaisesRegex(ProtocolRefusal, "runtime_unavailable"):
                 daemon.run_cycle(100.0)
         self.assertEqual(1, len(self.adapter.calls))
+        receipt, = read_records(
+            self.root, lifecycle_relative(self.coordinate.node_id),
+            allowed_kinds={"wake_daemon_lifecycle_receipt"},
+        )
+        return receipt
+
+    def test_restart_after_ack_preserves_charge_and_receipt(self) -> None:
+        sent = self.send("accepted")
+        receipt = self._interrupt_runtime_commit(0.375)
+        messages, _, ack = EventLog(self.root).drain(
+            self.coordinate.node_id, acting_session_id="cursor-session-1",
+            worker_session_id="cursor-session-1",
+        )
+        self.assertEqual([sent["id"]], [message["id"] for message in messages])
+        self.assertIsNotNone(ack)
+        restarted = self.daemon()
+        with mock.patch("floati.wake_daemon._cpu_seconds", side_effect=[0.0, 0.125] * 4):
+            replay = restarted.run_cycle(100.0)
+            self.assertEqual("woke", replay["state"])
+            self.assertEqual(receipt["id"], replay["last_lifecycle_receipt_id"])
+            self.assertEqual([100.0], restarted.read_runtime()["wake_timestamps"])
+            self.assertEqual(1, len(self.adapter.calls))
+            for now, state in ((110.0, "woke"), (120.0, "woke"), (130.0, "exhausted")):
+                self.send(f"after-ack-{now}")
+                self.assertEqual(state, restarted.run_cycle(now)["state"])
+        self.assertEqual(3, len(self.adapter.calls))
+
+    def test_restart_recovers_queued_unbound_batch_before_new_bound_mail(self) -> None:
+        self.adapter.outcome = "queued"
+        self.send_unbound("original-unbound")
+        receipt = self._interrupt_runtime_commit(0.125)
+        new = self.send("new-bound")
+        restarted = self.daemon()
+        with mock.patch("floati.wake_daemon._cpu_seconds", side_effect=[0.0, 0.375] * 2):
+            replay = restarted.run_cycle(100.0)
+            self.assertEqual("queued", replay["state"])
+            self.assertEqual(receipt["id"], replay["last_lifecycle_receipt_id"])
+            self.assertEqual([100.0], replay["wake_timestamps"])
+            self.assertEqual(1, len(self.adapter.calls))
+            following = restarted.run_cycle(104.0)
+        self.assertEqual("queued", following["state"])
+        self.assertEqual([100.0, 104.0], following["wake_timestamps"])
+        self.assertEqual(2, len(self.adapter.calls))
+        self.assertEqual([new["id"]], [row["id"] for row in self.adapter.calls[1][3]])
+
+    def test_restart_refused_crosses_above_cpu_budget(self) -> None:
+        self._restart_refused(0.125, 0.375)
+
+    def test_restart_refused_crosses_below_cpu_budget(self) -> None:
+        self._restart_refused(0.375, 0.125)
+
+    def test_restart_refuses_an_unrelated_committed_reason(self) -> None:
+        self.adapter.outcome = "refused"
+        self.adapter.reason_code = "wake_prompt_failed"
+        self.send("refusal-conflict")
+        with mock.patch("floati.wake_daemon.WakeDaemon._apply_cycle_cpu",
+                        return_value="wake_envelope_not_owned"):
+            receipt = self._interrupt_runtime_commit(0.125, write_number=4)
+        with mock.patch("floati.wake_daemon._cpu_seconds", side_effect=[0.0, 0.375]):
+            with self.assertRaises(ProtocolRefusal) as caught:
+                self.daemon().run_cycle(100.0)
+        self.assertEqual("wake_daemon_lifecycle_idempotency_conflict", caught.exception.code)
+        self.assertIn(receipt["id"], caught.exception.detail)
+        self.assertIn("reason_code", caught.exception.detail)
+        self.assertEqual(1, len(self.adapter.calls))
+
+    def _restart_refused(self, initial_cpu: float, replay_cpu: float) -> None:
+        self.adapter.outcome = "refused"
+        self.adapter.reason_code = "wake_prompt_failed"
+        self.send("restart-refusal")
+        receipt = self._interrupt_runtime_commit(initial_cpu, write_number=4)
+        budget = "wake_daemon_cycle_over_budget"
+        self.assertEqual("refused", receipt["event"])
+        self.assertEqual(budget if initial_cpu > 0.25 else "wake_prompt_failed", receipt["reason_code"])
+        with mock.patch("floati.wake_daemon._cpu_seconds", side_effect=[0.0, replay_cpu]):
+            replay = self.daemon().run_cycle(100.0)
+        self.assertEqual("refused", replay["state"])
+        self.assertEqual(receipt["id"], replay["last_lifecycle_receipt_id"])
+        self.assertEqual(budget if replay_cpu > 0.25 else "wake_prompt_failed", replay["reason_code"])
+        self.assertEqual(104.0 if replay_cpu > 0.25 else 102.0, replay["next_poll_at"])
+        self.assertEqual(1, replay["consecutive_refusals"])
+        self.assertEqual([], replay["wake_timestamps"])
+        self.assertEqual(1, len(self.adapter.calls))
+
+    def test_restart_reuses_rotated_lifecycle_receipt(self) -> None:
+        from floati.jsonl import read_records_snapshot
+        from floati.wake_daemon_roll import ensure_rolled
+
+        self.send("rotate-after-commit")
+        receipt = self._interrupt_runtime_commit(0.375)
+        node = self.coordinate.node_id
+        marker = ensure_rolled(
+            self.root, node,
+            policy={"max_bytes": 1, "max_age_days": 30, "source": "operator_declared"},
+        )
+        self.assertEqual("committed", marker["state"])
+        self.assertEqual("threshold_bytes", marker["reason"])
+        kinds = {"wake_daemon_lifecycle_receipt"}
+        self.assertEqual([receipt], read_records_snapshot(
+            self.root, marker["archived_to"], allowed_kinds=kinds,
+        ))
+        with mock.patch("floati.wake_daemon._cpu_seconds", side_effect=[0.0, 0.125]):
+            replay = self.daemon().run_cycle(100.0)
+        self.assertEqual("woke", replay["state"])
+        self.assertEqual(receipt["id"], replay["last_lifecycle_receipt_id"])
+        self.assertEqual([100.0], replay["wake_timestamps"])
+        self.assertEqual(1, len(self.adapter.calls))
+        self.assertEqual([], read_records_snapshot(
+            self.root, lifecycle_relative(node), allowed_kinds=kinds,
+        ))
+
+    def _restart_after_attempt_commit(self, initial_cpu: float, replay_cpu: float) -> None:
+        self.send("restart-message")
+        receipt = self._interrupt_runtime_commit(initial_cpu)
+        self.assertEqual("wake_attempt", receipt["event"])
+        budget_reason = "wake_daemon_cycle_over_budget"
+        self.assertEqual(budget_reason if initial_cpu > 0.25 else None, receipt["reason_code"])
 
         restarted = self.daemon()
-        self.assertEqual("woke", restarted.run_cycle(100.0)["state"])
+        with mock.patch("floati.wake_daemon._cpu_seconds", side_effect=[0.0, replay_cpu]):
+            result = restarted.run_cycle(100.0)
+        self.assertEqual("woke", result["state"])
         self.assertEqual(1, len(self.adapter.calls))
+        self.assertEqual(receipt["id"], result["last_lifecycle_receipt_id"])
+        self.assertEqual(replay_cpu, result["cpu_seconds_last_cycle"])
+        self.assertEqual(budget_reason if replay_cpu > 0.25 else None, result["reason_code"])
+        self.assertEqual(104.0 if replay_cpu > 0.25 else 101.0, result["next_poll_at"])
 
     def test_restart_after_request_before_evidence_is_unknown_without_duplicate_wake(self) -> None:
         self.send("pending-evidence-message")
@@ -544,7 +702,11 @@ class WakeDaemonGreenTests(_WakeDaemonFixture):
         self.send("r5c-f1-clear-suspect")
         self.adapter.outcome = "unknown"
         self.adapter.reason_code = "wake_daemon_adapter_timeout"
-        self.assertEqual("adapter_unknown", self.daemon().run_cycle(100.0)["state"])
+        first = self.daemon()
+        with mock.patch("floati.wake_daemon._cpu_seconds", return_value=0.0):
+            self.assertEqual("adapter_unknown", first.run_cycle(100.0)["state"])
+        self.assertEqual(102.0, first.read_runtime()["next_poll_at"])
+        self.assertEqual(1, len(self.adapter.calls))
         self.assertEqual(
             "resume_suspect",
             AdapterBindingStore(self.root).read(self.coordinate)["resume_state"],
@@ -552,6 +714,7 @@ class WakeDaemonGreenTests(_WakeDaemonFixture):
         self.adapter.outcome = "woke"
         self.adapter.reason_code = None
         self.assertEqual("woke", self.daemon().run_cycle(102.0)["state"])
+        self.assertEqual(2, len(self.adapter.calls))
         record = AdapterBindingStore(self.root).read(self.coordinate)
         self.assertEqual("resume_proven", record["resume_state"])
 
@@ -582,8 +745,11 @@ class WakeDaemonBreakerNoticeTests(_WakeDaemonFixture):
         self.adapter.outcome = "unknown"
         self.adapter.reason_code = "fake_adapter_unknown"
         daemon = self.daemon()
-        states = [daemon.run_cycle(now)["state"] for now in (100.0, 102.0, 106.0)]
+        # Exercise the adapter reason without the over-budget cycle override.
+        with mock.patch("floati.wake_daemon._cpu_seconds", return_value=0.0):
+            states = [daemon.run_cycle(now)["state"] for now in (100.0, 102.0, 106.0)]
         self.assertEqual(["adapter_unknown"] * 3, states)
+        self.assertEqual(3, len(self.adapter.calls))
         return daemon.read_runtime()
 
     def test_breaker_opening_writes_one_local_notice_naming_session_and_remedy(self) -> None:
@@ -685,7 +851,11 @@ class WakeDaemonBreakerNoticeTests(_WakeDaemonFixture):
         self.send("r5c-proven-message")
         self.adapter.outcome = "unknown"
         self.adapter.reason_code = "wake_daemon_adapter_timeout"
-        self.assertEqual("adapter_unknown", self.daemon().run_cycle(100.0)["state"])
+        first = self.daemon()
+        with mock.patch("floati.wake_daemon._cpu_seconds", return_value=0.0):
+            self.assertEqual("adapter_unknown", first.run_cycle(100.0)["state"])
+        self.assertEqual(102.0, first.read_runtime()["next_poll_at"])
+        self.assertEqual(1, len(self.adapter.calls))
         record = AdapterBindingStore(self.root).read(self.coordinate)
         self.assertEqual("resume_proven", record["resume_state"])
 
@@ -695,6 +865,7 @@ class WakeDaemonBreakerNoticeTests(_WakeDaemonFixture):
         self.adapter.outcome = "woke"
         self.adapter.reason_code = None
         self.assertEqual("woke", self.daemon().run_cycle(102.0)["state"])
+        self.assertEqual(2, len(self.adapter.calls))
         record = AdapterBindingStore(self.root).read(self.coordinate)
         self.assertNotIn("resume_state", record)
 

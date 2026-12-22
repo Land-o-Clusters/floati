@@ -760,12 +760,37 @@ def transact(authority: FloatiRoot, relative: Union[Path, str], decide: Callable
         return result
 
 
+@contextmanager
+def _worker_receipt_prefix_read(authority, lock_path, lock_relative):
+    """Hold the receipt lock SHARED for the byte read of the retained prefix.
+
+    Taking the lock may create its file, which is a mutation of the root, so it
+    is taken the way every writer takes it: inside the shared epoch guard and
+    after epoch admission. Both are released with the read, before the
+    exclusive hold is requested.
+    """
+    from .bus_epoch import _require_epoch_writer_admission
+
+    with epoch_guard(authority, exclusive=False):
+        _require_epoch_writer_admission(authority)
+        with _locked_path(lock_path, exclusive=False, relative=lock_relative):
+            yield
+
+
 def _transact_worker_receipt(authority, record, prepare):
     """Prepare append-only worker history unlocked; serialize only its suffix.
 
     Like the verified cursor, suffix catch-up relies on native append-only
     writers. This is a fixed path/kind seam, not a replacement for generic
     transactions whose callbacks may need to replay arbitrary history.
+
+    Only the byte read of the retained prefix runs under the receipt lock, held
+    shared; decoding and preparation run after it is released. An append moves
+    mtime/ctime when its write begins and the size a moment later, so a read
+    that straddles it sees the same size with a newer version and would refuse
+    a sibling's append as a rewrite. Writers hold the lock exclusively, so no
+    append is in flight while the prefix is read. A writer that does not take
+    the lock is still refused by the guard below.
     """
     relative = Path("receipts/workers.jsonl")
     kinds = frozenset({"worker_receipt"})
@@ -784,10 +809,15 @@ def _transact_worker_receipt(authority, record, prepare):
             "workers.jsonl changed its retained prefix during receipt preparation",
         )
 
+    lock_path, lock_relative = _lock_beside(path, relative)
     captured = None
     data = b""
     try:
-        with path.open("rb") as handle:
+        # The shared hold covers open, both fstats and the read, and ends with
+        # this block, before the exclusive hold below is requested: it is never
+        # upgraded. Appenders hold that lock exclusively for the whole write,
+        # so none can be mid-write between the two fstats.
+        with _worker_receipt_prefix_read(authority, lock_path, lock_relative), path.open("rb") as handle:
             captured = os.fstat(handle.fileno())
             if captured.st_size > MAX_LEDGER_BYTES:
                 raise IntegrityFailure("ledger_too_large", f"{path.name} exceeds {MAX_LEDGER_BYTES} bytes")
@@ -812,7 +842,6 @@ def _transact_worker_receipt(authority, record, prepare):
 
     from .bus_epoch import _require_epoch_writer_admission
 
-    lock_path, lock_relative = _lock_beside(path, relative)
     # This sealed writer participates even when its ordinary receipt path
     # is outside the rolled triple. Admit before taking the receipt lock;
     # preparation and historical replay still run without either lock.

@@ -10,7 +10,9 @@ from .errors import ProtocolRefusal
 
 
 def missing_grant():
-    return ProtocolRefusal("cross_transport_grant_unproved", "Pair again and choose the transport in your terminal.")
+    # The static REM-2 remedy (seat 80, OPUS-RULED); the CLI keeps the no-route rows for this code.
+    return ProtocolRefusal("cross_transport_grant_unproved", "Pair again and choose the transport in your terminal.",
+                           "Send it again while the other machine is connected to this one.")
 
 
 DIAL_FAILURES = frozenset({

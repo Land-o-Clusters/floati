@@ -1777,8 +1777,10 @@ class DoctorContractTests(unittest.TestCase):
         return path
 
     def test_healthy_artifact_reports_every_named_diagnostic_family(self) -> None:
-        artifact, rc = self.doctor(deep=True).artifact()
-        default, default_rc = self.doctor().artifact()
+        with patch("floati.cursor_workers.DEFAULT_SOURCE") as census:
+            census.snapshot.return_value = []
+            artifact, rc = self.doctor(deep=True).artifact()
+            default, default_rc = self.doctor().artifact()
         self.assertEqual(rc, default_rc)
         default_codes = [finding["code"] for finding in default["findings"]]
         self.assertIn("cache_commitments_unavailable", default_codes)

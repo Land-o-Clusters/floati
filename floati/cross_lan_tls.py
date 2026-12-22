@@ -235,6 +235,10 @@ class TlsStream:
     def receive(self, size: int, deadline: float) -> bytes:
         return self._run(lambda: self._tls.read(size), deadline)
 
+    def buffered(self) -> bool:
+        """Bytes already held above the socket, which a select on the socket cannot see."""
+        return self._tls.pending() > 0 or self._incoming.pending > 0
+
     def send(self, payload: bytes, deadline: float) -> None:
         view = memoryview(payload)
         while view:

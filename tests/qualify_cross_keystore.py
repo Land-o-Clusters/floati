@@ -122,7 +122,8 @@ class HelperDeathTests(unittest.TestCase):
             with self.subTest(cut=cut), TemporaryDirectory(dir=Path.home()) as directory:
                 store = _store(directory)
                 try:
-                    store._issue(_SLOT, _OLD)
+                    # The fenced adapter reads only values it wrote, so seed through it.
+                    self.assertIs(store.replace(_SLOT, None, _OLD), WriteOutcome.APPLIED)
                     self.assertEqual(self._conclusive(store), _OLD, "predecessor control failed")
                     self._cut_writer(directory, cut)
                 finally:
@@ -153,7 +154,7 @@ class HelperDeathTests(unittest.TestCase):
             store = _store(directory)
             store.timeout = 1
             try:
-                store._issue(_SLOT, _OLD)
+                self.assertIs(store.replace(_SLOT, None, _OLD), WriteOutcome.APPLIED)
 
                 def freeze(frame, event, arg):
                     if (frame.f_code is subprocess.Popen.__init__.__code__
@@ -194,15 +195,22 @@ class HelperDeathTests(unittest.TestCase):
         return current.value
 
     def _settled(self, directory):
-        """Poll fresh stores until recovery stops reporting a live writer."""
+        """Poll fresh stores until no live writer remains, then recover in the maintenance pass.
+
+        A plain read never settles a dead writer's intent (R1-a); only the
+        maintenance pass's repair does.
+        """
         deadline = monotonic() + _DEADLINE
         while True:
-            current = _store(directory).observe(_SLOT)
-            if current.outcome is not ReadOutcome.OUTSTANDING:
-                self.assertIs(current.outcome, ReadOutcome.PRESENT, "recovery did not settle")
-                return current.value
+            store = _store(directory)
+            if store.observe(_SLOT).outcome is not ReadOutcome.OUTSTANDING:
+                break
             self.assertLess(monotonic(), deadline, "a live writer never finished")
             sleep(0.05)
+        with store.maintenance() as grant:
+            current = store.repair_intent(_SLOT, grant)
+        self.assertIs(current.outcome, ReadOutcome.PRESENT, "recovery did not settle")
+        return current.value
 
     def _await_helper_eof(self, descriptor):
         deadline = monotonic() + _DEADLINE

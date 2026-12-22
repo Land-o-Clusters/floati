@@ -278,8 +278,9 @@ def _fields(value: object, expected: set[str], label: str) -> dict:
 def _native_closure(rows: object) -> dict:
     """Reuse the full frozen grammar validator, never an exclusion prefix."""
     classified = bus_scale_commands._require_closed_contract(rows)
-    if len(rows) != 190:
-        raise ValueError("workload scope requires the reviewed 190 executable rows")
+    # NET-LAN-1b-i adds cross listen and NET-CROSS-PRUNE-1 adds cross prune (both administration).
+    if len(rows) != 196:
+        raise ValueError("workload scope requires the reviewed 196 executable rows")
     return classified
 
 

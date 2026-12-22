@@ -198,7 +198,8 @@ def verify_subprocess(argv, kwargs, fixture, workspace, context):
                     (scratch, ("status", "--porcelain", "--untracked-files=all")),
                     (workspace, ("worktree", "remove", str(scratch)))]
         if any(list(argv) == fixed_git_command("/usr/bin/git", repo, query) for repo, query in hardened):
-            return (kwargs.get("env") == verifier_env and kwargs.get("cwd") is None
+            return (kwargs.get("env") == {**verifier_env, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+                    and kwargs.get("cwd") is None
                     and kwargs.get("stdin") is None and "text" not in kwargs)
         python = (["python3", "-c", "import importlib,sys;[importlib.import_module(name) for name in sys.argv[1:]]",
                    "tests.test_census_delivery"], ["python3", "-m", "unittest", "tests.test_census_delivery"])

@@ -92,26 +92,35 @@ def _resolve_claimed(claimed_trees: Iterable[Path]) -> Set[Path]:
 
 
 def _default_refs(git_run: GitRun, repo: Path) -> Tuple[Optional[str], Optional[str]]:
-    origin_ref = None
-    local_ref = None
-    origin_head = git_run(repo, ("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"))
-    if origin_head.returncode == 0 and origin_head.stdout.strip():
-        origin_ref = origin_head.stdout.strip()
-        local_ref = "refs/heads/" + origin_ref.rsplit("/", 1)[-1]
-    if origin_ref is None:
-        for name in ("main", "master"):
-            remote = git_run(repo, ("rev-parse", "--verify", "refs/remotes/origin/" + name))
-            if remote.returncode == 0:
-                origin_ref = "refs/remotes/origin/" + name
-                local_ref = "refs/heads/" + name
-                break
-    if local_ref is None:
-        for name in ("main", "master"):
-            probe = git_run(repo, ("rev-parse", "--verify", "refs/heads/" + name))
-            if probe.returncode == 0:
-                local_ref = "refs/heads/" + name
-                break
-    return local_ref, origin_ref
+    # show-ref --exists reserves 2 for a missing ref. No other failure
+    # permits falling back to a different branch or a local-only check.
+    try:
+        head = "refs/remotes/origin/HEAD"
+        probe = git_run(repo, ("show-ref", "--exists", head))
+        if probe.returncode == 0:
+            target = git_run(repo, ("symbolic-ref", "--quiet", head))
+            origin = target.stdout.strip()
+            if (target.returncode or target.stderr or not origin.startswith("refs/remotes/origin/")
+                    or len(origin.splitlines()) != 1):
+                return None, None
+            return "refs/heads/" + origin[len("refs/remotes/origin/"):], origin
+        if probe.returncode != 2:
+            return None, None
+
+        for prefix in ("refs/remotes/origin/", "refs/heads/"):
+            for name in ("main", "master"):
+                probe = git_run(repo, ("show-ref", "--exists", prefix + name))
+                if probe.returncode == 0 and not probe.stderr:
+                    return "refs/heads/" + name, prefix + name if prefix.startswith("refs/remotes/") else None
+                if probe.returncode != 2:
+                    return None, None
+            if prefix == "refs/remotes/origin/":
+                remotes = git_run(repo, ("remote",))
+                if remotes.returncode or remotes.stderr or "origin" in remotes.stdout.splitlines():
+                    return None, None
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None, None
+    return None, None
 
 
 def _is_ancestor(git_run: GitRun, repo: Path, commit: str, ref: str) -> Optional[bool]:

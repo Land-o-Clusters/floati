@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import errno
+import subprocess
 import tempfile
 import sys
 import unittest
@@ -238,7 +239,6 @@ class UninstallWriterTests(unittest.TestCase):
         self.assertIn(".floati-install/wiring-journal.v1.jsonl", readme)
 
 
-_REAL_HOME = Path.home()
 
 
 class UninstallReceiptHomeFenceTests(unittest.TestCase):
@@ -263,6 +263,20 @@ class UninstallReceiptHomeFenceTests(unittest.TestCase):
         home_patcher = patch.dict(os.environ, {"HOME": str(self.base)})
         home_patcher.start()
         self.addCleanup(home_patcher.stop)
+        # Hermetic on every leg: the sweep's supervisor reader is injected,
+        # so no test reaches the real launchctl or systemctl. It answers as
+        # an unloaded label does (launchctl print 113, systemctl inactive 3)
+        # and records each vector for the tests to assert.
+        self.supervisor_calls = []
+
+        def supervisor(argv):
+            self.supervisor_calls.append(tuple(argv))
+            code = 113 if argv[0] == "/bin/launchctl" else 3
+            return subprocess.CompletedProcess(list(argv), code, "", "")
+
+        runner_patcher = patch("floati.uninstall._default_supervisor_runner", supervisor)
+        runner_patcher.start()
+        self.addCleanup(runner_patcher.stop)
         self.destination = self.base / "install"
         self.destination.mkdir()
         (self.destination / "scripts").mkdir()
@@ -292,19 +306,21 @@ class UninstallReceiptHomeFenceTests(unittest.TestCase):
 
     def test_control_a_real_shaped_home_plist_survives_the_cli(self) -> None:
         """WD-2 Am.3 control: the uninstall CLI, run from a test with HOME
-        pinned to a scratch root, must never touch the operator's real
-        LaunchAgents. A real-shaped label is planted at the REAL home and
-        asserted to EXIST afterwards - survival is asserted, absence never
-        is."""
+        pinned to a scratch root, must never touch a home other than the
+        pinned one. A real-shaped label is planted in an operator-shaped home
+        that is NOT the pinned HOME and asserted to EXIST afterwards -
+        survival is asserted, absence never is. NET-LAN-1b-ii Addendum B:
+        the operator home is a scratch stand-in, so the test never writes the
+        real ~/Library/LaunchAgents, and the injected supervisor reader must
+        never be asked about it."""
 
-        import os as os_module
         import plistlib
         import uuid as uuid_module
 
         digest = uuid_module.uuid4().hex + uuid_module.uuid4().hex
         digest = (digest[:64])
         label = f"com.landoclusters.floati.wake.{digest}"
-        real_dir = _REAL_HOME / "Library" / "LaunchAgents"
+        real_dir = self.base / "operator-home" / "Library" / "LaunchAgents"
         real_dir.mkdir(parents=True, exist_ok=True)
         planted = real_dir / f"{label}.plist"
         planted.write_bytes(
@@ -331,10 +347,11 @@ class UninstallReceiptHomeFenceTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(0, exit_code, artifact)
+            self.assertEqual([], self.supervisor_calls)
         finally:
             self.assertTrue(
                 planted.exists(),
-                "the CLI sweep touched the operator's real LaunchAgents: "
+                "the CLI sweep touched a home other than the pinned one: "
                 f"{planted} was removed by a test run",
             )
             planted.unlink()
@@ -343,9 +360,11 @@ class UninstallReceiptHomeFenceTests(unittest.TestCase):
     def test_am4_the_sweep_proves_the_platform_supervisor_on_every_leg(self) -> None:
         """WD-2 Am.4 (replaces the Am.3 darwin-only companion): pinning HOME
         does not blind the sweep, and the stop proof is the platform's own
-        road on EVERY leg - launchd on darwin (the real launchctl print,
-        label never loaded) and a systemd user unit on Linux with a stub
-        systemctl answering inactive (the test_wd_2 shape). No skip."""
+        road on EVERY leg - launchd on darwin (launchctl print, label never
+        loaded) and a systemd user unit on Linux (systemctl is-active,
+        inactive). No skip. NET-LAN-1b-ii Addendum B: the supervisor reader
+        is injected on both legs, so the exact vector the sweep asks is
+        asserted and no real launchctl or systemctl runs."""
 
         import plistlib
         import uuid as uuid_module
@@ -406,6 +425,11 @@ class UninstallReceiptHomeFenceTests(unittest.TestCase):
             with locator_patch:
                 exit_code, artifact = run_cli_artifact(argv)
         self.assertEqual(0, exit_code, artifact)
+        if sys.platform == "darwin":
+            asked = ("/bin/launchctl", "print", f"gui/{os.getuid()}/{label}")
+        else:
+            asked = (str(stub), "--user", "is-active", unit_name)
+        self.assertEqual([asked], self.supervisor_calls)
         self.assertFalse(planted.exists())
         removed = artifact["evidence"]["wake_daemons_removed"]
         self.assertEqual(1, len(removed), removed)

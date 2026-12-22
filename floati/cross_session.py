@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import re
+import socket
 import ssl
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from time import monotonic
 
 from .cross_coordinates import MAX_INTEGER, digest, enc, envelope_id, semantic
 from .cross_delivery import charge_ingress, ingress_budget, sender_receipt, validate_sender_replay
 from .cross_journal import CrossJournal
-from .cross_lan import LanSession
+from .cross_lan import JournalLanAuthority, LanSession
 from .cross_reserve import completion_id, delivery_key
 from .errors import FloatiError, ProtocolRefusal
 from .framing import decode_frames, encode_frame
@@ -47,6 +49,8 @@ class ReceiptStatus:
     code: str | None = None
     scan_id: str | None = None
     next_page: int | None = None
+    # The raised failure's own words, kept for the one result row whose remedy is that detail.
+    detail: str | None = field(default=None, compare=False)
 
 
 def _refuse(code="cross_frame_refused"):
@@ -110,10 +114,16 @@ def _blocked(rows):
 
 class _Consumer:
     def __init__(self, session):
-        if type(session) is not LanSession or not isinstance(session._transport._authority, CrossJournal):
+        if type(session) is not LanSession:
+            raise _refuse("cross_stream_owner_invalid")
+        # The stream's owner is the root journal itself, or the installed
+        # authority holding exactly one root journal.
+        owner = session._transport._authority
+        journal = owner.journal if type(owner) is JournalLanAuthority else owner
+        if not isinstance(journal, CrossJournal):
             raise _refuse("cross_stream_owner_invalid")
         self.session = session
-        self.journal = session._transport._authority
+        self.journal = journal
         self.open, = decode_frames(session.opened.record_frame)
         self.scope = _pick(self.open, _SCOPE)
         self.dialler = self.open["local_side"] == "dialler"
@@ -123,6 +133,11 @@ class _Consumer:
         self.hello = {"t": "hello", "v": 6, "pair_id": self.open["pair_id"], "role": direction[0]}
         self.permit = None
         self.offered = False
+        # This side's own direction (R6.7: one inventory page and one response per direction per session).
+        self.offered_out = False
+        self.permit_out = None
+        # Receipts this side sent and the peer has yet to acknowledge: a dialler holds its bye for them.
+        self.unacked = set()
 
     def read(self, deadline):
         wire = self.session._receive_frame(deadline)
@@ -258,6 +273,7 @@ class _Consumer:
             if prior is not None:
                 if prior["envelope_digest"] != wire_digest:
                     return self.refusal("remote_envelope_conflict", sequence)
+                self.unacked.add(sequence)
                 return _receipt_frame(prior)
             frontier = max((row["frontier"] for row in records if row["kind"] == "cross_prune_checkpoint"
                             and row["pair_id"] == envelope["pair_id"] and row["direction"] == self.incoming), default=0)
@@ -297,6 +313,7 @@ class _Consumer:
                 if refusal.code in {"cross_reserve_protected", "cross_data_cap", "cross_storage_cap"}:
                     return self.refusal("cross_storage_cap", sequence)
                 raise
+            self.unacked.add(sequence)
             return _receipt_frame(row)
 
     def check_permit(self, journal_id, records):
@@ -329,6 +346,7 @@ class _Consumer:
             body = _pick(inbound, set(_SCOPE) | {"direction", "delivery_seq", "envelope_digest"} | keys)
             _publish(publish, dict(body, kind=kind, schema_version=2, inbound_id=inbound["id"],
                                    id=completion_id(delivery_key(inbound["id"]), kind)))
+        self.unacked.discard(frame["seq"])
 
     def receipt(self, frame, outbound):
         _exact(frame, {"t", "body", "receipt_digest"})
@@ -425,6 +443,172 @@ def _serve(consumer, deadline):
         consumer.session.close()
 
 
+class _Request:
+    """One local request waiting for an owner, answered exactly once."""
+
+    def __init__(self, caller, record_id, sender):
+        self.args, self.status, self.done = (caller, record_id, sender), None, threading.Event()
+
+    def settle(self, status):
+        if not self.done.is_set():
+            self.status = status
+            self.done.set()
+
+
+class _Slot:
+    """An owner's queue and its wake: the only way a local request reaches its stream."""
+
+    def __init__(self, consumer):
+        self.consumer, self.queue = consumer, []
+        self.wake, self._waker = socket.socketpair()
+
+    def take(self):
+        return self.queue.pop(0) if self.queue else None
+
+    def drain(self):
+        self.wake.setblocking(False)
+        try:
+            while self.wake.recv(64):
+                pass
+        except BlockingIOError:
+            pass
+
+    def poke(self):
+        try:
+            self._waker.send(b"w")
+        except OSError:
+            pass
+
+    def close(self):
+        self.wake.close()
+        self._waker.close()
+
+
+class StreamOwners:
+    """R8.4's hand-off: a local request rides the live accepted stream from its pair, through that stream's owner.
+
+    `submit` waits for an owner of the pair until its deadline. With none, it answers at once
+    with `cross_stream_owner_invalid`, so the caller dials instead.
+    """
+
+    def __init__(self):
+        self._lock = threading.Condition()
+        self._slots = []
+
+    def _attach(self, consumer):
+        """A request may queue as soon as its owner exists, before hello, so the owner finds it at its first look."""
+        slot = _Slot(consumer)
+        with self._lock:
+            self._slots.append(slot)
+            self._lock.notify_all()
+        return slot
+
+    def _detach(self, slot, status):
+        with self._lock:
+            self._slots.remove(slot)
+            waiting, slot.queue = slot.queue, []
+        for request in waiting:
+            request.settle(ReceiptStatus("UNKNOWN", request.args[1], code=status))
+        slot.close()
+
+    def wake_all(self):
+        """A stop reaches every owner waiting on its stream."""
+        with self._lock:
+            slots = list(self._slots)
+        for slot in slots:
+            slot.poke()
+
+    def submit(self, caller, record_id, sender, *, deadline):
+        request = _Request(caller, record_id, sender)
+        with self._lock:
+            slot = None
+            while slot is None:
+                slot = next((slot for slot in self._slots if slot.consumer.scope["pair_id"] == caller.pair_id), None)
+                if slot is None and not self._lock.wait(max(0.0, deadline - monotonic())):
+                    return ReceiptStatus("UNKNOWN", record_id, code="cross_stream_owner_invalid")
+            slot.queue.append(request)
+        slot.poke()
+        if not request.done.wait(max(0.0, deadline - monotonic())):
+            with self._lock:
+                if request in slot.queue:
+                    slot.queue.remove(request)
+                    return ReceiptStatus("UNKNOWN", record_id, code="cross_stream_owner_invalid")
+            request.done.wait(max(0.0, deadline - monotonic()))
+            if not request.done.is_set():
+                return receipt_status(slot.consumer.journal, record_id)
+        return request.status
+
+
+def own_stream(session, owners, stop=None, *, deadline=None):
+    """The listener's one owner of an accepted stream: it serves every frame and runs local requests.
+
+    One thread reads and writes the stream, because TlsStream drives a single SSLObject. It
+    waits on the stream and on its wake from `owners`, so a local request rides the live open
+    between frames (R8.4). A request settles exactly once. Stop ends the stream after the frame
+    in hand, so a deposited envelope leaves whole or not at all.
+    """
+    consumer = _Consumer(session)
+    deadline = monotonic() + 1800 if deadline is None else deadline
+    slot = owners._attach(consumer)
+    exchange = request = None
+    cause = "cross_stream_interrupted"
+    try:
+        consumer.begin(deadline)
+        last = monotonic()
+        reconciling = True
+        while True:
+            if exchange is not None and exchange.status is not None:
+                if request is not None:
+                    request.settle(exchange.status)
+                exchange = request = None
+            if stop is not None and stop.is_set():
+                return ReceiptStatus("stopped")
+            if exchange is None:
+                request = slot.take()
+                if request is not None:
+                    exchange = _Exchange(consumer, *request.args)
+                elif reconciling and not consumer.offered_out:
+                    # R6.7 (l.1691): the barrier runs for each sending direction, independent of who
+                    # dialled, so a session the peer opened also returns its frontier for this side's sends.
+                    exchange = _Exchange(consumer, None, None, None)
+                reconciling = False
+                if exchange is not None:
+                    try:
+                        exchange.prepare()
+                    except (FloatiError, OSError) as failure:
+                        # Nothing was sent: any request is answered and the stream serves on.
+                        if request is not None:
+                            request.settle(exchange.fail(failure))
+                        exchange = request = None
+                        continue
+                    exchange.offer(deadline)
+            waited = session.wait_readable(min(deadline, last + _FRAME_GAP), slot.wake)
+            if waited == "wake":
+                slot.drain()
+                continue
+            if waited == "timeout":
+                raise TimeoutError("the peer's next frame did not arrive in time")
+            frame = consumer.read(deadline)
+            last = monotonic()
+            if frame.get("t") == "bye":
+                _exact(frame, {"t"})
+                return ReceiptStatus("closed")
+            if exchange is not None and exchange.owns(frame):
+                exchange.handle(frame, deadline)
+                continue
+            consumer.dispatch(frame, deadline)
+    except (FloatiError, EOFError, OSError) as failure:
+        cause = getattr(failure, "code", cause)
+        if exchange is not None and request is not None:
+            request.settle(exchange.fail(failure))
+        return ReceiptStatus("UNKNOWN", code=cause)
+    finally:
+        if exchange is not None and request is not None:
+            request.settle(exchange.fail(EOFError()))
+        owners._detach(slot, "cross_stream_owner_invalid")
+        session.close()
+
+
 def _inventory_pages(consumer, rows):
     prior = _latest(rows, "remote_reconcile_frontier")
     header = dict(consumer.scope, direction=consumer.outgoing, frontier=prior["frontier"] if prior else 0,
@@ -449,38 +633,100 @@ def _inventory_pages(consumer, rows):
     return header, pages, chain
 
 
-def send_outbound(session, caller, record_id, sender, *, deadline, page=0, scan_id=None):
-    """A local request drives one reconciliation page and, when checked, one ask/send."""
-    consumer = _Consumer(session)
-    journal = consumer.journal
-    authorized = False
-    try:
-        with journal.ingress_frame(session.opened, "reconcile") as (_, records, _, _):
+_FRAME_GAP = 10  # Section 3.6.1: each header arrives within 10 s of the previous frame.
+
+
+class _Exchange:
+    """One local ask or send on a stream: an inventory page, its checked reply, one deposit, its receipt.
+
+    Section 3.6.1 makes a stream bidirectional and R6.7 runs the barrier per sending direction, so the
+    frames answering this exchange travel in its outgoing direction (R5.9) and every other frame goes
+    to its I row (R7.5, R6.6). The deposit stays under the journal's stop fence (R8.4).
+    """
+
+    def __init__(self, consumer, caller, record_id, sender, *, page=0, scan_id=None):
+        self.consumer, self.caller, self.record_id, self.sender = consumer, caller, record_id, sender
+        self.page, self.scan_id = page, scan_id
+        self.authorized = self.offered = False
+        self.checking, self.status, self.outbound = True, None, None
+
+    def prepare(self):
+        """Authorize and select the exact intent, or (record_id None) only reconcile this side's direction."""
+        consumer, journal = self.consumer, self.consumer.journal
+        outbound = None
+        with journal.ingress_frame(consumer.session.opened, "reconcile") as (_, records, _, _):
             scoped = _scoped(records, consumer.scope, consumer.outgoing)
             _blocked(scoped)
-            outbound = journal._local_dial_source(caller, sender, record_id, records)
-            if (outbound["direction"] != consumer.outgoing
-                or any(outbound[key] != consumer.scope[key] for key in _SCOPE)):
-                raise _refuse("cross_capability_refused")
-            authorized = True
-            header, pages, identity = _inventory_pages(consumer, scoped)
-        if not _number(page) or page >= len(pages) or (page and scan_id != identity):
+            if self.record_id is not None:
+                outbound = journal._local_dial_source(self.caller, self.sender, self.record_id, records)
+                if (outbound["direction"] != consumer.outgoing
+                    or any(outbound[key] != consumer.scope[key] for key in _SCOPE)):
+                    raise _refuse("cross_capability_refused")
+                self.authorized = True
+            self.header, self.pages, self.identity = _inventory_pages(consumer, scoped)
+        if consumer.offered_out and consumer.permit_out is None:
+            # This session already spent its one inventory for this direction without a permit.
+            raise _refuse("cross_stream_owner_invalid")
+        if not _number(self.page) or self.page >= len(self.pages) or (self.page and self.scan_id != self.identity):
             raise _refuse("cross_reconcile_evidence_invalid")
-        consumer.begin(deadline)
-        selected = pages[page]
-        consumer.send(dict(header, **selected, t="reconcile", phase="inventory", scan_id=identity), deadline)
-        checked = consumer.read(deadline)
+        self.outbound, self.selected = outbound, self.pages[self.page]
+
+    def offer(self, deadline):
+        self.offered = True
+        if self.consumer.permit_out is not None and self.record_id is not None:
+            # A later request on a checked stream rides the session's permit: no second inventory.
+            self.checking = False
+            self._deposit(deadline)
+            return
+        self.consumer.offered_out = True
+        self.consumer.send(dict(self.header, **self.selected, t="reconcile", phase="inventory",
+                                scan_id=self.identity), deadline)
+
+    @property
+    def question(self):
+        """The ask's envelope ID, which an answer names in reply_to; None for a send."""
+        envelope = (self.outbound or {}).get("envelope") or {}
+        return self.outbound["envelope_id"] if envelope.get("kind") == "ask_question" else None
+
+    def owns(self, frame):
+        """Frames in this exchange's outgoing direction answer it (R5.9); the peer's own direction is I's."""
+        outgoing, kind = self.consumer.outgoing, frame.get("t")
+        if kind == "reconcile":
+            return frame.get("phase") in ("continue", "checked") and frame.get("direction") == outgoing
+        if kind == "receipt":
+            return isinstance(frame.get("body"), dict) and frame["body"].get("direction") == outgoing
+        return kind == "refusal" and frame.get("direction") == outgoing
+
+    def handle(self, frame, deadline):
+        if self.checking:
+            self._checked(frame, deadline)
+        else:
+            self._answered(frame, deadline)
+
+    def fail(self, failure):
+        """One settled answer after a failure: durable evidence first, else UNKNOWN with the cause."""
+        if self.status is None:
+            status = receipt_status(self.consumer.journal, self.record_id) if self.authorized else None
+            self.status = (status if status is not None and status.outcome != "UNKNOWN" else ReceiptStatus(
+                "UNKNOWN", self.record_id, code=getattr(failure, "code", "cross_stream_interrupted"),
+                detail=getattr(failure, "detail", None)))
+        return self.status
+
+    def _checked(self, checked, deadline):
+        consumer, journal, session = self.consumer, self.consumer.journal, self.consumer.session
+        caller, record_id, sender = self.caller, self.record_id, self.sender
+        header, pages, identity, page = self.header, self.pages, self.identity, self.page
         consumer.coordinate(checked, consumer.outgoing)
         if checked.get("scan_id") != identity or checked.get("t") != "reconcile":
             raise _refuse()
         common = {"t", "phase", "pair_id", "direction", "scan_id"}
-        if not selected["last"]:
+        if not self.selected["last"]:
             _exact(checked, common | {"next_page"})
             if checked["phase"] != "continue" or not _number(checked["next_page"]) or checked["next_page"] != page + 1:
                 raise _refuse()
-            consumer.send({"t": "bye"}, deadline)
-            return ReceiptStatus("UNKNOWN", record_id, code="cross_reconcile_incomplete",
-                                 scan_id=identity, next_page=page + 1)
+            self.status = ReceiptStatus("UNKNOWN", record_id, code="cross_reconcile_incomplete",
+                                        scan_id=identity, next_page=page + 1)
+            return
         _exact(checked, common | {"state", "frontier", "checkpoint_digest"})
         frontier, checkpoint = checked["frontier"], checked["checkpoint_digest"]
         _frontier(frontier, checkpoint)
@@ -503,8 +749,20 @@ def send_outbound(session, caller, record_id, sender, *, deadline, page=0, scan_
                            schema_version=1, frontier=frontier, checkpoint_digest=checkpoint)
                 _publish(publish, dict(row, id=_id("cross-reconcile-frontier", row)))
 
-        position = records[-1]["seq"]
-        prefix = digest(encode_frame(records[-1]))
+        sequences = [entry[0] for entry in self.selected["receipted"] + self.selected["outstanding"]]
+        # The checked permit for this side's direction, kept for the session (R6.7: one page per direction).
+        consumer.permit_out = (journal_id, records[-1]["seq"], digest(encode_frame(records[-1])),
+                               dict(header, frontier=frontier, checkpoint_digest=checkpoint), pages,
+                               max(sequences, default=0))
+        if record_id is None:
+            self.status = ReceiptStatus("reconciled")
+            return
+        self._deposit(deadline)
+
+    def _deposit(self, deadline):
+        """Deposit this exchange's envelope under the session's checked permit (R8.4), then flush it whole."""
+        consumer, journal, session = self.consumer, self.consumer.journal, self.consumer.session
+        journal_id, position, prefix, expected_header, pages, high = consumer.permit_out
 
         def check_output_inventory(current_id, current_records):
             if (current_id != journal_id or len(current_records) < position
@@ -512,29 +770,75 @@ def send_outbound(session, caller, record_id, sender, *, deadline, page=0, scan_
                 return False
             scoped = _scoped(current_records, consumer.scope, consumer.outgoing)
             _blocked(scoped)
-            expected_header = dict(header, frontier=frontier, checkpoint_digest=checkpoint)
-            return _inventory_pages(consumer, scoped)[:2] == (expected_header, pages)
+            # Concurrent appends may extend a verified prefix (R6.7): an intent allocated after the
+            # check, above every checked sequence, is fresh. Anything else must match the checked pages.
+            kept = [row for row in scoped if not (row["kind"] == "remote_outbound" and row["delivery_seq"] > high)]
+            return _inventory_pages(consumer, kept)[:2] == (expected_header, pages)
 
         session._output_inventory = check_output_inventory
         session._output_direction = consumer.outgoing
-        dispatch = journal.prepare_local_output(caller, session.opened, record_id, sender)
+        dispatch = journal.prepare_local_output(self.caller, session.opened, self.record_id, self.sender)
         if not journal.deposit_local_output(dispatch):
             raise _refuse("cross_local_output_pending")
         session._flush_local_output(deadline)
+        self.checking = False
+
+    def _answered(self, result, deadline):
+        consumer, outbound = self.consumer, self.outbound
+        if result.get("t") == "receipt":
+            consumer.send(consumer.receipt(result, outbound), deadline)
+            self.status = receipt_status(consumer.journal, self.record_id)
+            return
+        _exact(result, {"t", "pair_id", "direction", "seq", "code"})
+        consumer.coordinate(result, consumer.outgoing)
+        if (not _number(result["seq"], 1) or result["seq"] != outbound["delivery_seq"]
+            or not isinstance(result["code"], str) or result["code"] not in _TRANSIENT):
+            raise _refuse()
+        self.status = ReceiptStatus("transient_refused", self.record_id, code=result["code"])
+
+
+def send_outbound(session, caller, record_id, sender, *, deadline, page=0, scan_id=None, hold_for_answer=None):
+    """A local request drives one reconciliation page and, when checked, one ask/send.
+
+    The dialler's session is its stream's one reader. Frames answering this exchange go to it,
+    and every other frame goes to its I row, so the peer's reverse exchange may interleave
+    anywhere, ahead of this exchange's own checked reply included (section 3.6.1, R6.7).
+
+    `hold_for_answer` (a monotonic deadline) is the ask path's: an ask the peer accepted keeps
+    the session, and so its bye, until an envelope answering it arrives or that deadline passes
+    (section 3.6.1). The 10 s frame gap still bounds a silent wait. A send never holds.
+    """
+    consumer = _Consumer(session)
+    exchange = _Exchange(consumer, caller, record_id, sender, page=page, scan_id=scan_id)
+    answered = False
+    try:
+        exchange.prepare()
+        consumer.begin(deadline)
+        exchange.offer(deadline)
+        last = monotonic()
         while True:
-            result = consumer.read(deadline)
-            if result.get("t") == "receipt":
-                consumer.send(consumer.receipt(result, outbound), deadline)
-                break
-            if result.get("t") == "refusal":
-                _exact(result, {"t", "pair_id", "direction", "seq", "code"})
-                consumer.coordinate(result, consumer.outgoing)
-                if (not _number(result["seq"], 1) or result["seq"] != outbound["delivery_seq"]
-                    or not isinstance(result["code"], str) or result["code"] not in _TRANSIENT):
-                    raise _refuse()
-                return ReceiptStatus("transient_refused", record_id, code=result["code"])
-            consumer.dispatch(result, deadline)
+            if exchange.status is not None:
+                if exchange.status.outcome == "transient_refused":
+                    return exchange.status
+                held = (hold_for_answer is not None and exchange.question is not None and not answered
+                        and exchange.status.outcome == "delivered_remote")
+                # A receipt this side sent waits for its ack (the peer's own exchange), within the frame gap.
+                if not held and not consumer.unacked:
+                    break
+                until = min(deadline, last + _FRAME_GAP, hold_for_answer if held else deadline)
+                if session.wait_readable(until) == "timeout":
+                    break
+            frame = consumer.read(deadline)
+            last = monotonic()
+            if exchange.status is None and exchange.owns(frame):
+                exchange.handle(frame, deadline)
+                continue
+            consumer.dispatch(frame, deadline)
+            if frame.get("t") == "envelope" and frame["envelope"].get("reply_to") == exchange.question:
+                answered = True
         consumer.send({"t": "bye"}, deadline)
+        if exchange.status.code == "cross_reconcile_incomplete":
+            return exchange.status
         # Keep the carrier open until the receiver has consumed the ack and
         # can close in response to bye. Closing here can invalidate its live
         # endpoint proof while the authenticated ack is already buffered.
@@ -545,14 +849,16 @@ def send_outbound(session, caller, record_id, sender, *, deadline, page=0, scan_
         else:
             raise _refuse()
     except (FloatiError, EOFError, OSError) as failure:
-        if authorized:
-            status = receipt_status(journal, record_id)
-            if status.outcome != "UNKNOWN":
-                return status
-        return ReceiptStatus("UNKNOWN", record_id, code=getattr(failure, "code", "cross_stream_interrupted"))
+        return exchange.fail(failure)
     finally:
         session.close()
-    return receipt_status(journal, record_id)
+    return receipt_status(consumer.journal, record_id)
+
+
+def _cause(result):
+    """The durable refusal code a peer's receipt names, or None for an accepted one."""
+    refused = result.get("refused") if isinstance(result, dict) else None
+    return refused.get("code") if isinstance(refused, dict) else None
 
 
 def receipt_status(journal, record_id):
@@ -575,7 +881,7 @@ def receipt_status(journal, record_id):
         body, witness_digest = sender_receipt(source, witness["receipt_body"]["result"])
         if (body, witness_digest) == (witness["receipt_body"], witness["receipt_digest"]):
             outcome = "delivered_remote" if "accepted" in body["result"] else "refused_remote"
-            return ReceiptStatus(outcome, record_id, body["receipt_id"])
+            return ReceiptStatus(outcome, record_id, body["receipt_id"], code=_cause(body["result"]))
     replay = next((row for row in records if row["kind"] == "remote_sender_replay"
                    and record_id == f"remote-outbound-{row['enable_id']}-{row['envelope_id']}"), None)
     if replay is not None:
@@ -584,7 +890,7 @@ def receipt_status(journal, record_id):
             if replay["result"] is not None:
                 body, _ = sender_receipt(replay, replay["result"])
                 outcome = "delivered_remote" if "accepted" in body["result"] else "refused_remote"
-                return ReceiptStatus(outcome, record_id, body["receipt_id"])
+                return ReceiptStatus(outcome, record_id, body["receipt_id"], code=_cause(body["result"]))
         except ProtocolRefusal:
             return ReceiptStatus("UNKNOWN", record_id, code="cross_receipt_unsettled")
     return ReceiptStatus("UNKNOWN", record_id, code="cross_peer_receipt_unknown")

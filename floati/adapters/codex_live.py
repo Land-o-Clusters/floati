@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, IO, Dict, Optional, Sequence
 
 from ..host_paths import deferred_worker_workspace_root
-from ..git_process import GIT_MAINTENANCE_OPTIONS
+from ..git_process import GIT_MAINTENANCE_OPTIONS, LOCAL_GIT_ENV
 from ..storage_identity import (
     EVIDENCE_DIRECTORY,
     LEGACY_ARTIFACT_PREFIX,
@@ -1121,6 +1121,7 @@ class CodexAppServerAdapter:
         environment.update(
             {
                 "GIT_ATTR_NOSYSTEM": "1",
+                **LOCAL_GIT_ENV,
                 "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_SYSTEM": os.devnull,

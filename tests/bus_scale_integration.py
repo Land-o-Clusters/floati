@@ -257,6 +257,9 @@ def _cached_evidence(artifact):
     del evidence["scope"]
     del evidence["installer_shadow"]
     evidence.pop("fleet_presence", None)
+    from tests.bus_scale_commands import status_live_read_keys
+    for key in status_live_read_keys():  # The reviewed status amendment: projected on read, never cached.
+        evidence.pop(key, None)
     evidence["status_schema_version"] = 0
     return evidence
 
@@ -300,6 +303,9 @@ def normalize_status_cache(cache, stdout_artifact, normalized_artifact):
                "retained installer observation")
         _equal(normalized["evidence"].get("fleet_presence"), stdout_artifact["evidence"].get("fleet_presence"),
                "retained fleet presence")
+        from tests.bus_scale_commands import status_live_read_keys
+        for key in status_live_read_keys():
+            _equal(normalized["evidence"].get(key), stdout_artifact["evidence"].get(key), "retained " + key)
         result, cache_audit = copy.deepcopy(cache), []
         result["payload"]["artifact"] = projected
         for change in audits:

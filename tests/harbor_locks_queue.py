@@ -56,6 +56,49 @@ class LocksQueueTests(unittest.TestCase):
         )
         return completed.stdout.strip()
 
+    def test_unfetched_blob_is_not_a_negative_witness(self):
+        self.git(self.repository, "config", "uploadpack.allowFilter", "true")
+        target = self.base / "partial"
+        self.git(self.base, "clone", "--filter=blob:none", "--no-checkout",
+                 self.repository.as_uri(), str(target))
+        observer = GitObserver(target)
+        ref = "refs/heads/car-one"
+        self.assertEqual(self.source_sha, observer.resolve_ref(ref).oid)
+        with self.assertRaises(ProtocolRefusal) as caught:
+            observer.verify_witness(ref, WITNESS)
+        self.assertEqual("git_observation_failed", caught.exception.code)
+
+    def test_missing_subtree_cannot_prove_path_absence(self) -> None:
+        folder = self.repository / "sub"
+        folder.mkdir()
+        (folder / "feature.txt").write_text("locks-feature", encoding="utf-8")
+        self.git(self.repository, "add", "sub")
+        self.git(self.repository, "commit", "--quiet", "-m", "subtree")
+        ref = "refs/heads/car-one"
+        path = "sub/feature.txt"
+        witness = {"kind": "path_absent", "path": path}
+        self.assertFalse(self.observer.verify_witness(ref, witness).holds)
+        subtree = self.git(self.repository, "rev-parse", "HEAD:sub")
+        (self.repository / ".git/objects" / subtree[:2] / subtree[2:]).unlink()
+        self.assertEqual(self.git(self.repository, "rev-parse", "HEAD"),
+                         self.observer.resolve_ref(ref).oid)
+        for check in (witness, dict(WITNESS, path=path), dict(witness, kind="path_present")):
+            with self.subTest(check=check), self.assertRaises(ProtocolRefusal):
+                self.observer.verify_witness(ref, check)
+
+    def test_literal_path_and_missing_blob_are_distinct_from_absence(self) -> None:
+        ref = "refs/heads/car-one"
+        for path in ("*.txt", "feature.tx?", ":(glob)*"):
+            self.assertTrue(self.observer.verify_witness(ref, {"kind": "path_absent", "path": path}).holds)
+        for path in ("-d", "line\nbreak"):
+            with self.assertRaises(ProtocolRefusal):
+                self.observer.verify_witness(ref, {"kind": "path_absent", "path": path})
+        self.assertFalse(self.observer.verify_witness(ref, dict(WITNESS, path="missing")).holds)
+        blob = self.git(self.repository, "rev-parse", "HEAD:feature.txt")
+        (self.repository / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        with self.assertRaises(ProtocolRefusal):
+            self.observer.verify_witness(ref, WITNESS)
+
     def submit_car_one(self) -> None:
         self.queue.submit(
             car_id="car-one",

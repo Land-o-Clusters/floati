@@ -269,6 +269,63 @@ class _FleetOrchestratorFixture:
 
 
 class FleetOrchestratorTests(_FleetOrchestratorFixture, unittest.TestCase):
+    def test_controller_exit_stops_blocked_sibling(self) -> None:
+        from floati.orchestrate import FleetOrchestrator, OrchestrationPlan, PlanItem
+
+        # Serialize the first two fake adapter launches. Only C can be held
+        # when A's controller is waiting for D, and B can exit normally.
+        a, b, c = self.plan().workers
+        plan = OrchestrationPlan((a, b, c), (
+            PlanItem("a", "First", a, ()),
+            PlanItem("b", "Second", b, ("a",)),
+            PlanItem("c", "Held", c, ("b",)),
+            PlanItem("d", "Dependent", a, ("c",)),
+        ))
+        context = multiprocessing.get_context("fork")
+        waiting = context.Event()
+        exiting = context.Value("d", 0)
+        show = WorkLog.show
+
+        def observe_wait(log, *args, **kwargs):
+            rows = show(log, *args, **kwargs)
+            if multiprocessing.current_process().name == f"floati-orchestrator-{a}":
+                if (any(row["owner"] == c and row["state"] == "claimed" for row in rows)
+                        and any(row["owner"] == a and row["readiness"] == "blocked" for row in rows)):
+                    waiting.set()
+            return rows
+
+        def exit_after_claim(store, *args, **kwargs):
+            receipt = _ORIGINAL_APPEND(store, *args, **kwargs)
+            if receipt["node_id"] == c and receipt["transition"] == "claim":
+                waiting.wait()  # The run deadline bounds this controller.
+                exiting.value = time.monotonic()
+                raise SystemExit(1)
+            return receipt
+
+        with patch.object(WorkLog, "show", observe_wait), patch.object(
+            WorkerReceipts, "append", exit_after_claim
+        ):
+            result = FleetOrchestrator(
+                self.root, {"fixture": _ZeroDelayAdapter()},
+                adapter_name="fixture", redraw_interval=0.02,
+            ).run(plan, deadline_seconds=3)
+        latency = time.monotonic() - exiting.value
+        self.assertTrue(waiting.is_set())
+        self.assertGreater(exiting.value, 0)
+        self.assertEqual([0, 0, 1], result["controller_exit_codes"])
+        self.assertFalse(any(row["state"] == "degraded" for row in result["terminal_sessions"]))
+        work = {row["id"]: row for row in result["final_work"]}
+        held = result["seeded_items"]["c"]
+        self.assertEqual("claimed", work[held]["state"])
+        self.assertEqual("blocked", work[result["seeded_items"]["d"]]["readiness"])
+        self.assertEqual(35, result["return_code"], result["elapsed_seconds"])
+        self.assertEqual("degraded", result["state"])
+        self.assertEqual([{"node_id": c, "exit_code": 1, "held_work_item_ids": [held]}],
+                         result["controller_failures"])
+        self.assertEqual([], result["alive_after_cleanup"])
+        self.assertLess(result["elapsed_seconds"], 3)
+        print(f"Controller exit to return {latency:.6f}s, run {result['elapsed_seconds']}s")
+
     def test_three_controllers_drain_four_item_dag_with_full_receipt_chains(self) -> None:
         """Concurrent progress and complete receipts survive a late controller."""
         from floati.orchestrate import FleetOrchestrator

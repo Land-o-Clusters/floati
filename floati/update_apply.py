@@ -12,7 +12,7 @@ from typing import Dict, Sequence
 from .deploy import DeploymentWriter
 from .errors import IntegrityFailure, ProtocolRefusal
 from .fleet_update import _explicit_executable
-from .git_process import GIT_MAINTENANCE_OPTIONS
+from .git_process import FILE_CLONE_ENV, GIT_MAINTENANCE_OPTIONS, LOCAL_GIT_ENV
 from .ids import uuid7_hex
 from .manifest import verify_manifest
 from .update_check import (
@@ -144,6 +144,7 @@ def _git(
             [executable, *GIT_MAINTENANCE_OPTIONS, *arguments],
             cwd=cwd,
             env={
+                **(FILE_CLONE_ENV if arguments and arguments[0] == "clone" else LOCAL_GIT_ENV),
                 "GIT_ATTR_NOSYSTEM": "1",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_TERMINAL_PROMPT": "0",

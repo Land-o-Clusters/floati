@@ -31,7 +31,7 @@ from .command_scope import CommandScope, resolve_command_scope
 from .deploy import DeploymentWriter
 from .errors import DurabilityFailure, IntegrityFailure, ProtocolRefusal, bind_send_refusal_remedy
 from .events import EventLog
-from .git_process import GIT_MAINTENANCE_OPTIONS
+from .git_process import GIT_MAINTENANCE_OPTIONS, LOCAL_GIT_ENV
 from .installer_shadow import observe_installer_shadow
 from .projection import (
     EffectStatusProjection,
@@ -365,7 +365,7 @@ def _network_setup(args: argparse.Namespace) -> HandlerResult:
     from .network_setup import setup
 
     return 'ok', setup(args.root, seat=args.seat, session=args.session, executable=args.executable, hook=args.hook,
-                       confirmation=args.confirm, teardown=args.teardown), OK
+                       confirmation=args.confirm, teardown=args.teardown, unwire=args.unwire), OK
 
 
 def _retire(args: argparse.Namespace) -> HandlerResult:
@@ -471,9 +471,11 @@ def _require_banked_sha(sha: str, repository: str | None = None) -> None:
                 "--no-optional-locks", "--no-replace-objects",
                 "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
     base = os.getcwd() if repository is None else repository
+    environment = {**os.environ, **LOCAL_GIT_ENV}
     try:
         toplevel = subprocess.run(
             [*hardened, "-C", base, "rev-parse", "--show-toplevel"],
+            env=environment,
             capture_output=True, text=True, timeout=10,
         )
     except subprocess.TimeoutExpired:
@@ -494,13 +496,14 @@ def _require_banked_sha(sha: str, repository: str | None = None) -> None:
     try:
         exists = subprocess.run(
             [*hardened, "-C", repository, "cat-file", "-e", sha + "^{commit}"],
+            env=environment,
             capture_output=True, text=True, timeout=10,
         )
         if exists.returncode != 0:
             raise ProtocolRefusal(
                 "sha_absent",
-                f"{sha} names no commit in {repository} — the repository "
-                "the check ran against",
+                f"{sha} could not be read as a local commit in {repository}. "
+                "The object may not have been fetched.",
                 "derive --sha in the same command that sends "
                 "(S=$(git rev-parse HEAD)), or git fetch --all in "
                 f"{repository} and send again",
@@ -508,11 +511,13 @@ def _require_banked_sha(sha: str, repository: str | None = None) -> None:
         checked = subprocess.run(
             [*hardened, "-C", repository, "for-each-ref",
              "--format=%(refname)", "refs/remotes"],
+            env=environment,
             capture_output=True, text=True, timeout=10,
         )
         banked = subprocess.run(
             [*hardened, "-C", repository, "for-each-ref",
              "--format=%(refname)", "--contains", sha, "refs/remotes"],
+            env=environment,
             capture_output=True, text=True, timeout=10,
         )
     except subprocess.TimeoutExpired:
@@ -579,6 +584,9 @@ def _ask(args: argparse.Namespace, *, timing=None, exact_recipient=False, stop_w
     if not group and (preview_requested or preview_path is not None):
         raise ProtocolRefusal("address_invalid", "recipient preview options require a group address",
                               "use everyone or repo:NAME with recipient preview options")
+    from .cross_address import is_peer_address
+    # NET-CROSS-1e-iii: a peer reply answers, declines or presents a question from another machine.
+    peer = not exact_recipient and is_peer_address(args.recipient)
     if role and (preview_requested or preview_path is None):
         with epoch_guard(root, exclusive=True):
             evidence = role_recipient_preview(root, args.sender, args.recipient, snapshot)
@@ -592,11 +600,20 @@ def _ask(args: argparse.Namespace, *, timing=None, exact_recipient=False, stop_w
         with epoch_guard(root, exclusive=True):
             return "ok", recipient_preview(root, args.sender, args.recipient), OK
     if args.reply_to is not None:
-        if args.wait_seconds is not None:
+        if args.wait_seconds is not None and not peer:
             raise ProtocolRefusal(
                 "arguments_invalid",
                 "DRAFT - reply mode does not accept --wait-seconds",
                 "DRAFT - omit --wait-seconds when recording a reply",
+            )
+        # A peer reply keeps offering its answer for --wait-seconds when given (seat 80's ruling), in the ask range.
+        if args.wait_seconds is not None and (not isinstance(args.wait_seconds, int)
+                                              or isinstance(args.wait_seconds, bool)
+                                              or not 0 <= args.wait_seconds <= 86400):
+            raise ProtocolRefusal(
+                "arguments_invalid",
+                "DRAFT - wait must be a whole number of seconds from 0 through 86400",
+                "DRAFT - pass --wait-seconds as a whole number from 0 through 86400",
             )
         if args.disposition not in {"present", "answer", "decline"}:
             raise ProtocolRefusal(
@@ -623,6 +640,8 @@ def _ask(args: argparse.Namespace, *, timing=None, exact_recipient=False, stop_w
                     "arguments_invalid", "Presentation uses the Git coordinates and note on the question.",
                     "Omit --repo, --sha, --repository, --doc, --note, and --reason.",
                 )
+            if peer:
+                return _peer_reply(args, root, "present")
             return "ok", present_question(
                 root, sender=args.sender, recipient=args.recipient, question_id=args.reply_to,
                 session=args.session, idempotency_key=args.idempotency_key,
@@ -644,6 +663,8 @@ def _ask(args: argparse.Namespace, *, timing=None, exact_recipient=False, stop_w
                     "DRAFT - a decline requires --reason",
                     "DRAFT - pass --reason as one short explanation",
                 )
+        if peer:
+            return _peer_reply(args, root, "reply")
         result = perform_reply(
             root,
             sender=args.sender,
@@ -686,6 +707,8 @@ def _ask(args: argparse.Namespace, *, timing=None, exact_recipient=False, stop_w
                 "DRAFT - pass every question coordinate on the command line",
             )
     _require_banked_sha(args.sha, repository=getattr(args, "repository", None))
+    if peer:
+        return _peer(args, root, "ask")
     if group:
         from .ask import perform_group_ask
         return perform_group_ask(root, args)
@@ -712,6 +735,37 @@ def _ask(args: argparse.Namespace, *, timing=None, exact_recipient=False, stop_w
     return "degraded", evidence, DEGRADED
 
 
+def _peer_reply(args: argparse.Namespace, root, mode: str) -> HandlerResult:
+    """An answer, decline or presentation of a question from another machine, behind the closed gate."""
+    from .cross_address import present, reply
+    from .cross_optin import open_peer
+    from .registry import Registry
+
+    state, evidence = (present if mode == "present" else reply)(
+        args, root, open_peer=open_peer, registry=Registry(root))
+    if state == "ok":
+        return "ok", evidence, OK
+    if state == "refused":
+        return "refused", evidence, CONFIGURATION_REFUSED
+    return "degraded", evidence, DEGRADED
+
+
+def _peer(args: argparse.Namespace, root, verb: str) -> HandlerResult:
+    """A local ask or send to one node on a paired machine, behind the closed gate."""
+    from .cross_address import dispatch
+    from .cross_optin import open_peer
+    from .registry import Registry
+
+    state, evidence = dispatch(args, root, verb=verb, open_peer=open_peer, registry=Registry(root))
+    if state in {"ok", "answered", "declined"}:
+        return "ok", evidence, OK
+    if state == "timeout":
+        return "orchestration_deadline", evidence, 34
+    if state == "refused":
+        return "refused", evidence, CONFIGURATION_REFUSED
+    return "degraded", evidence, DEGRADED
+
+
 def _send(args: argparse.Namespace) -> HandlerResult:
     try:
         _require_authored_note(args.note)
@@ -729,7 +783,15 @@ def _send(args: argparse.Namespace) -> HandlerResult:
         if group and getattr(args, "preview", False):
             with epoch_guard(root, exclusive=True):
                 return "ok", recipient_preview(root, args.sender, args.recipient), OK
+        from .cross_address import is_peer_address, refuse_option
+        peer = is_peer_address(args.recipient)
+        if peer and args.reply_to is not None:
+            refuse_option("reply-to")
+        if peer and args.claim is not None:
+            refuse_option("claim")
         _require_banked_sha(args.sha, repository=getattr(args, "repository", None))
+        if peer:
+            return _peer(args, root, "send")
         claim = None
         if args.claim is not None:
             from .verification import load_claim_document
@@ -807,8 +869,12 @@ def _inbox(args: argparse.Namespace) -> HandlerResult:
             )
         return _scoped_failure(scope, exc)
     from .colleague_frame import framed_messages
+    from .cross_inbox import inbox_section
+    from .cross_optin import open_peer
     from .fleet_presence import presence_line
 
+    # Remote items ride after the local batch and can never fail it (NET-CROSS-1e-i).
+    remote = inbox_section(root, identity["used_node"], session=args.session, peek=args.peek, open_peer=open_peer)
     evidence = _with_scope(
         scope,
         {
@@ -816,9 +882,10 @@ def _inbox(args: argparse.Namespace) -> HandlerResult:
             "receipt": receipt,
             "acknowledgment": acknowledgment,
             **identity,
+            **remote,
         },
     )
-    if not messages:
+    if not messages and not remote.get("remote_messages"):
         return "intentional_silence", evidence, INTENTIONAL_SILENCE
     return "ok", evidence, OK
 
@@ -855,9 +922,27 @@ def _wake_record(args: argparse.Namespace) -> HandlerResult:
     return "ok", receipt, OK
 
 
+def _stdin_piped() -> bool:
+    """True when stdin is a pipe or file, never a terminal: the only channel a release token may use."""
+    try:
+        return not sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 def _ack(args: argparse.Namespace) -> HandlerResult:
     root = _root(args.root)
     require_declared_coordinate(Path.cwd(), args.recipient, root)
+    if any(item.startswith("rmsg-") for item in args.message_ids):
+        # NET-CROSS-1e-ii: a remote item is acknowledged with its release token from a private
+        # pipe (R6.5 l.1651), never by id alone and never from argv. Its grammar is unchanged.
+        from .cross_inbox import ack_command
+        from .cross_optin import open_peer
+
+        state, evidence = ack_command(root, args.recipient, args.session, args.message_ids,
+                                      piped=_stdin_piped(), stdin=sys.stdin,
+                                      open_peer=open_peer)
+        return state, evidence, OK if state == "ok" else DEGRADED
     receipt = SparseCursor(root).ack(
         args.recipient,
         args.message_ids,
@@ -968,8 +1053,11 @@ def _status(args: argparse.Namespace) -> HandlerResult:
         )
     except (ProtocolRefusal, IntegrityFailure, DurabilityFailure) as exc:
         return _scoped_failure(scope, exc)
+    from .cross_findings import pin_mismatch_projection
     from .fleet_presence import presence_status
     snapshot["fleet_presence"] = presence_status(root)
+    # Design l.2887: a pin mismatch is projected when read; nothing files it.
+    snapshot["cross_pin_mismatch"] = pin_mismatch_projection(root)
     shadow = observe_installer_shadow(getattr(args, "destination", None))
     snapshot["installer_shadow"] = shadow
     if args.json:
@@ -1178,6 +1266,13 @@ def _doctor(args: argparse.Namespace) -> HandlerResult:
                 "doctor_probe_source_required",
                 "A loopback probe requires a source checkout.",
                 remedy="Pass --source PATH to run doctor --probe.",
+            )
+        if args.deep:
+            # DRAFT-OPUS 2026-12-11
+            raise ProtocolRefusal(
+                "arguments_invalid",
+                "Doctor --deep requires a source checkout.",
+                remedy="Pass --source PATH to run doctor --deep.",
             )
         artifact, return_code = installed_doctor(
             args.root, codex_hooks=args.codex_hooks, codex_config=args.codex_config,
@@ -2526,6 +2621,7 @@ def _parser(*, package_install: bool = False) -> _ArtifactParser:
     setup_action = setup.add_mutually_exclusive_group()
     setup_action.add_argument('--confirm', metavar='TOKEN')
     setup_action.add_argument('--teardown', action='store_true')
+    setup_action.add_argument('--unwire', action='store_true')
     setup.set_defaults(handler=_network_setup)
 
     from .cross_optin import register_cross

@@ -21,6 +21,16 @@ from floati.errors import ProtocolRefusal
 from tests.temp_roots import REAL_TEMP_ROOT
 
 
+def local_git_supports_ref_probe(repository) -> bool:
+    probe = subprocess.run(["/usr/bin/git", "-C", str(repository), "show-ref", "--exists", "refs/heads/main"],
+                           capture_output=True, timeout=5, check=False)
+    if probe.returncode not in (0, 129):
+        raise AssertionError(f"unexpected capability probe exit {probe.returncode}")
+    if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and probe.returncode:
+        raise AssertionError("hosted Git must support show-ref --exists")
+    return probe.returncode == 0
+
+
 def copy_exact_observer_source_package(destination: Path) -> tuple[Path, Path]:
     """Copy the two descriptor-loaded sources into one private test package."""
 
@@ -256,40 +266,9 @@ class ReconciliationObserverTests(unittest.TestCase):
         finally:
             parent.close()
 
-    # BOX-1-P: observer git on fixture-runner-7 returns nonzero for a present fixture
-    # ref. Hosted ubuntu and Darwin confirm. Each test measures the class once,
-    # prints it, and asserts exactly one code. Never a set, never a skip.
     def measure_observer_git(self) -> str:
-        """Return 'confirmed' or 'unqueryable' from one observer-git probe."""
-
-        descriptor = os.open(
-            self.repository,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-        )
-        try:
-            result = self.observer()._observe_request(self.request(), descriptor)
-        finally:
-            os.close(descriptor)
-        codes = (result.outcome, result.reason_code)
-        if codes == ("unknown", "reconciliation_inconclusive"):
-            host_class = "confirmed"
-        elif codes == ("failed", "confirmation_absent"):
-            host_class = "unqueryable"
-        else:
-            self.fail("observer-git probe returned untyped codes %r" % (codes,))
-        print(
-            "observer-git probe host_class=%s outcome=%s reason_code=%s"
-            % (host_class, result.outcome, result.reason_code),
-            file=sys.stderr,
-            flush=True,
-        )
-        if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
-            self.assertEqual(
-                "confirmed",
-                host_class,
-                "hosted ubuntu observer git must still confirm a fixture ref",
-            )
-        return host_class
+        # Measure the executable independently of the product verdict.
+        return "confirmed" if local_git_supports_ref_probe(self.repository) else "unqueryable"
 
     def local_exact_pin(self, host_class: str):
         """Exactly one local exact-observation code for one measured class."""
@@ -297,17 +276,17 @@ class ReconciliationObserverTests(unittest.TestCase):
         if host_class == "confirmed":
             return ("unknown", "reconciliation_inconclusive")
         if host_class == "unqueryable":
-            return ("failed", "confirmation_absent")
+            return ("unknown", "git_observation_unavailable")
         self.fail(
             "observer-git host class %r is not confirmed or unqueryable"
             % (host_class,)
         )
 
-    def test_forged_unqueryable_probe_pins_exactly_confirmation_absent(self) -> None:
+    def test_forged_unqueryable_probe_pins_exactly_unavailable(self) -> None:
         """Catches a set that still contains hosted-inconclusive for the box class."""
 
         pin = self.local_exact_pin("unqueryable")
-        self.assertEqual(("failed", "confirmation_absent"), pin)
+        self.assertEqual(("unknown", "git_observation_unavailable"), pin)
         self.assertNotEqual(("unknown", "reconciliation_inconclusive"), pin)
 
     def test_forged_confirmed_probe_pins_exactly_inconclusive(self) -> None:
@@ -347,22 +326,133 @@ class ReconciliationObserverTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.local_exact_pin("maybe")
 
-    def test_observer_git_nonzero_for_a_present_ref_is_confirmation_absent(self) -> None:
-        """Catches the box's observer-git failure being relabeled hosted-inconclusive."""
-
-        def failed(*args, **kwargs):
-            return "failed", b"", b"fatal: constructed observer git failure\n"
-
+    def test_git_failure_never_proves_absence(self) -> None:
+        observer = self.observer()
         descriptor = os.open(self.repository, os.O_RDONLY)
-        try:
-            with mock.patch.object(self.observer(), "_run_git", failed):
-                result = self.observer()._observe_request(self.request(), descriptor)
-        finally:
-            os.close(descriptor)
-        self.assertEqual(
-            self.local_exact_pin("unqueryable"),
-            (result.outcome, result.reason_code),
-        )
+        self.addCleanup(os.close, descriptor)
+        for status in (128, 129, -9):
+            with self.subTest(status=status):
+                # A real child exit or signal, with no diagnostic text.
+                executable = self.base / ("git-" + str(status))
+                executable.write_text("#!/bin/sh\n" + ("kill -9 $$" if status < 0 else f"exit {status}") + "\n")
+                executable.chmod(0o700)
+                with mock.patch.object(observer, "_GIT", str(executable)),\
+                        mock.patch.object(observer, "_GIT_PREFIX", (str(executable), "--no-lazy-fetch")):
+                    for locator in ("refs/heads/main", "refs/heads/missing"):
+                        result = observer._observe_request(self.request(locator=locator), descriptor)
+                        self.assertEqual("unknown", result.outcome)
+                        self.assertEqual("git_observation_unavailable", result.reason_code)
+                        self.assertIsNone(result.observation)
+
+    def test_only_a_specific_missing_ref_exit_proves_absence(self) -> None:
+        observer = self.observer()
+        descriptor = os.open(self.repository, os.O_RDONLY)
+        self.addCleanup(os.close, descriptor)
+        for status, expected in ((2, "confirmation_absent"), (1, "git_observation_unavailable"),
+                                 (128, "git_observation_unavailable"), (129, "git_observation_unavailable"),
+                                 (-9, "git_observation_unavailable")):
+            with self.subTest(status=status):
+                executable = self.base / ("probe-" + str(status))
+                executable.write_text(
+                    "#!/bin/sh\ncase \"$*\" in\n"
+                    "*--version) echo 'git version fixture'; exit 0;;\n"
+                    "*'show-ref --exists '*) " + ("kill -9 $$" if status < 0 else f"exit {status}") +
+                    ";;\n*) exit 128;;\nesac\n")
+                executable.chmod(0o700)
+                with mock.patch.object(observer, "_GIT", str(executable)),\
+                        mock.patch.object(observer, "_GIT_PREFIX", (str(executable), "--no-lazy-fetch")):
+                    result = observer._observe_request(self.request(locator="refs/heads/missing"), descriptor)
+                    self.assertEqual(expected, result.reason_code)
+                    self.assertEqual("failed" if status == 2 else "unknown", result.outcome)
+
+    def test_only_a_complete_repository_can_prove_object_absence(self):
+        observer = self.observer()
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                 "commit", "--allow-empty", "-qm", "second")
+        blob = self.git("rev-parse", "HEAD:README.md").stdout.strip()
+        for label, flags, missing in (
+            ("complete", (), "f" * 64),
+            ("partial", ("--filter=blob:none",), blob),
+            ("shallow", ("--depth=1",), self.sha),
+            ("both", ("--depth=1", "--filter=blob:none"), blob),
+        ):
+            with self.subTest(store=label):
+                target = self.base / label
+                self.git("clone", "--no-checkout", *flags, self.repository.as_uri(), str(target))
+                request = self.request(coordinate=str(target), digest=missing,
+                                       repository_identity=self.identity(target))
+                result, _ = self.invoke(request, repository=target)
+                if not local_git_supports_ref_probe(target):
+                    self.assertEqual(self.local_exact_pin("unqueryable"), (result.outcome, result.reason_code))
+                    continue
+                expected = (("failed", "expected_object_absent") if label == "complete"
+                            else ("unknown", "git_object_observation_unavailable"))
+                self.assertEqual(expected, (result.outcome, result.reason_code))
+                # Even when old Git refuses a promisor lookup with 128, force
+                # the clean missing-object exit observed on Apple Git 2.54.
+                run = observer._run_git
+
+                def missing_exit(arguments, environment):
+                    if arguments[-3:-1] == ["cat-file", "-e"]:
+                        return "absent", b"", b""
+                    return run(arguments, environment)
+
+                with mock.patch.object(observer, "_run_git", missing_exit):
+                    result, _ = self.invoke(request, repository=target)
+                self.assertEqual(expected, (result.outcome, result.reason_code))
+
+    def test_uncertain_completeness_never_proves_absence(self):
+        observer = self.observer()
+        for command in ("rev-parse", "config"):
+            for answer in (("failed", b"", b""), ("timeout", b"", b""),
+                           ("ok", b"", b""), ("ok", b"ambiguous\n", b""),
+                           ("ok", b"false\n", b"warning")):
+                with self.subTest(command=command, answer=answer):
+                    def fake(argv, env):
+                        if "show-ref" in argv:
+                            return "ok", b"", b""
+                        if "--verify" in argv:
+                            return "ok", (self.sha + "\n").encode(), b""
+                        if "cat-file" in argv:
+                            return "absent", b"", b""
+                        if command in argv:
+                            return answer
+                        if "--is-shallow-repository" in argv:
+                            return "ok", b"false\n", b""
+                        return "ok", b"core.repositoryformatversion\n", b""
+
+                    with mock.patch.object(observer, "_local_git_support", return_value=None),\
+                            mock.patch.object(observer, "_run_git", fake):
+                        result, _ = self.invoke(self.request(digest="f" * 64), repository=self.repository)
+                    self.assertEqual(("unknown", "git_object_observation_unavailable"),
+                                     (result.outcome, result.reason_code))
+
+    def test_modern_git_distinguishes_missing_objects_from_unreadable_objects(self):
+        observer = self.observer()
+        descriptor = os.open(self.repository, os.O_RDONLY)
+        self.addCleanup(os.close, descriptor)
+        for status, expected in ((0, "reconciliation_inconclusive"),
+                                 (1, "expected_object_absent"),
+                                 (128, "git_object_observation_unavailable"),
+                                 (-9, "git_object_observation_unavailable")):
+            with self.subTest(status=status):
+                executable = self.base / ("object-" + str(status))
+                executable.write_text(
+                    "#!/bin/sh\ncase \"$*\" in\n"
+                    "*--version) echo 'git version fixture'; exit 0;;\n"
+                    "*'show-ref --exists '*) exit 0;;\n"
+                    f"*'rev-parse --verify '*) echo {self.sha}; exit 0;;\n"
+                    "*'rev-parse --is-shallow-repository') echo false; exit 0;;\n"
+                    "*'config --name-only --get-regexp '*) echo core.repositoryformatversion; exit 0;;\n"
+                    "*'cat-file -e '*) " + ("kill -9 $$" if status < 0 else f"exit {status}") +
+                    ";;\n*) exit 128;;\nesac\n")
+                executable.chmod(0o700)
+                with mock.patch.object(observer, "_GIT", str(executable)),\
+                        mock.patch.object(observer, "_GIT_PREFIX", (str(executable), "--no-lazy-fetch")):
+                    result = observer._observe_request(self.request(), descriptor)
+                    self.assertEqual(expected, result.reason_code)
+                    self.assertEqual("failed" if status == 1 else "unknown", result.outcome)
 
     def test_observer_closes_and_reverifies_every_unruled_actual_fd(self) -> None:
         """Catches cwd/session setup or repeated actual-FD closure being skipped."""
@@ -671,13 +761,14 @@ class ReconciliationObserverTests(unittest.TestCase):
 
         def capture(arguments, environment):
             calls.append((arguments, environment))
-            if len(calls) == 1:
+            if "rev-parse" in arguments:
                 return "ok", (self.sha + "\n").encode("ascii"), b""
             return "ok", b"", b""
 
         held = os.open(displaced, os.O_RDONLY)
         try:
-            with mock.patch.object(self.observer(), "_run_git", capture):
+            with mock.patch.object(self.observer(), "_local_git_support", return_value=None),\
+                    mock.patch.object(self.observer(), "_run_git", capture):
                 captured_result = self.observer()._observe_request(request, held)
         finally:
             os.close(held)
@@ -693,6 +784,14 @@ class ReconciliationObserverTests(unittest.TestCase):
                     "-c", "core.hooksPath=/dev/null",
                     "--no-lazy-fetch",
                     "--no-optional-locks", "--no-replace-objects",
+                    "show-ref", "--exists", "refs/heads/main",
+                ],
+                [
+                    "/usr/bin/git", "-c", "gc.auto=0",
+                    "-c", "gc.autoDetach=false", "-c", "maintenance.auto=false",
+                    "-c", "core.hooksPath=/dev/null",
+                    "--no-lazy-fetch",
+                    "--no-optional-locks", "--no-replace-objects",
                     "rev-parse", "--verify", "refs/heads/main^{object}",
                 ],
                 [
@@ -701,7 +800,7 @@ class ReconciliationObserverTests(unittest.TestCase):
                     "-c", "core.hooksPath=/dev/null",
                     "--no-lazy-fetch",
                     "--no-optional-locks", "--no-replace-objects",
-                    "cat-file", "-e", self.sha + "^{object}",
+                    "cat-file", "-e", self.sha,
                 ],
             ],
             [arguments for arguments, _environment in calls],
@@ -744,7 +843,8 @@ class ReconciliationObserverTests(unittest.TestCase):
             return "timeout", b"", b""
 
         for runner, reason in ((malformed, "evidence_malformed"), (timeout, "git_observation_timeout")):
-            with self.subTest(reason=reason), mock.patch.object(self.observer(), "_run_git", runner):
+            with self.subTest(reason=reason), mock.patch.object(self.observer(), "_run_git", runner),\
+                    mock.patch.object(self.observer(), "_local_git_support", return_value=None):
                 descriptor = os.open(self.repository, os.O_RDONLY)
                 try:
                     result = self.observer()._observe_request(self.request(), descriptor)
@@ -872,8 +972,10 @@ class ReconciliationObserverTests(unittest.TestCase):
         hostile, _ = self.invoke(hostile_request, repository=promisor)
         self.assertFalse(marker.exists())
         self.assertEqual(before_hostile, object_store())
+        # Either a hard transport refusal or a clean local miss in a partial
+        # repository leaves the object's remote existence unknown.
         self.assertEqual(
-            ("failed", "expected_object_absent")
+            ("unknown", "git_object_observation_unavailable")
             if host_class == "confirmed"
             else self.local_exact_pin("unqueryable"),
             (hostile.outcome, hostile.reason_code),

@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import Iterable, Mapping, Optional
 
 from ..errors import ProtocolRefusal
-from ..git_process import require_complete_history_for_reachability
+from ..git_process import LOCAL_GIT_ENV, require_complete_history_for_reachability
 from .contracts import validate_full_ref, validate_witness
 
 
@@ -74,6 +74,7 @@ class GitObserver:
     @staticmethod
     def _environment() -> dict[str, str]:
         return {
+            **LOCAL_GIT_ENV,
             "PATH": "/usr/bin:/bin",
             "HOME": "/var/empty",
             "LANG": "C",
@@ -215,29 +216,25 @@ class GitObserver:
             dict(witness) if isinstance(witness, Mapping) else witness,
             integrity=False,
         )
-        coordinate = ref.ref + ":" + str(normalized["path"])
+        path = str(normalized["path"])
+        # A failed object lookup cannot distinguish absence from a damaged
+        # tree. Only a successful literal listing can establish absence.
+        listing = self._run(
+            self.repository, "--literal-pathspecs", "ls-tree", "--full-tree",
+            "-z", "--name-only", ref.tree_oid, "--", path,
+        )
+        if listing.stderr or listing.stdout not in (b"", path.encode("utf-8") + b"\0"):
+            raise ProtocolRefusal("git_observation_malformed", "check the exact Git tree entry and retry")
+        coordinate = ref.tree_oid + ":" + path
         kind = str(normalized["kind"])
-        if kind in {"path_present", "path_absent"}:
-            result = self._run(
-                self.repository,
-                "cat-file",
-                "-e",
-                coordinate,
-                allow_status=(0, 128),
-            )
-            present = result.returncode == 0
-            holds = present if kind == "path_present" else not present
+        if not listing.stdout:
+            holds = kind == "path_absent"
+        elif kind in {"path_present", "path_absent"}:
+            self._run(self.repository, "cat-file", "-e", coordinate)
+            holds = kind == "path_present"
         else:
-            result = self._run(
-                self.repository,
-                "cat-file",
-                "blob",
-                coordinate,
-                allow_status=(0, 128),
-            )
-            if result.returncode != 0:
-                holds = False
-            elif kind == "blob_sha256":
+            result = self._run(self.repository, "cat-file", "blob", coordinate)
+            if kind == "blob_sha256":
                 holds = hashlib.sha256(result.stdout).hexdigest() == normalized["sha256"]
             else:
                 try:

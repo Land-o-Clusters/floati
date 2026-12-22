@@ -122,6 +122,16 @@ class GateImage:
         entries = {key: entry for key, entry in self._entries.items() if key not in keys}
         return GateImage(self.journal_id, entries)
 
+    def retire(self, pair_id: str) -> GateImage:
+        """Drop both entries of one pair. The caller proves it revoked under the journal lock."""
+        if not _hex(pair_id):
+            raise _refused()
+        keys = {f"{pair_id}/{direction}" for direction in DIRECTIONS}
+        return GateImage(self.journal_id, {key: entry for key, entry in self._entries.items() if key not in keys})
+
+    def pair_ids(self) -> frozenset:
+        return frozenset(key.split("/", 1)[0] for key in self._entries)
+
     def advance(self, owner: GateOwner, direction: str, counter: str, value: int) -> GateImage:
         self.counters(owner, direction)
         if counter not in _COUNTERS:

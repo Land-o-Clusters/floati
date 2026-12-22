@@ -131,6 +131,10 @@ class SeatTeardownEventsBoundaryTests(StableSourceFixture, unittest.TestCase):
         def git(workspace, *arguments):
             argv = fixed_git_command("/usr/bin/git", workspace, arguments)
             environment = fixed_git_environment("/usr/bin/git")
+            if (arguments == ("push", "--quiet", "--set-upstream", "origin", "main")
+                    and workspace == seat_home / "repo"
+                    and git(workspace, "remote", "get-url", "--push", "--all", "origin").strip() == str(remote)):
+                environment["GIT_ALLOW_PROTOCOL"] = "file"
             result = subprocess.run(argv, cwd=str(scratch), env=environment,
                 capture_output=True, text=True, timeout=30)
             record["git_commands"].append({"argv": argv, "cwd": str(scratch),

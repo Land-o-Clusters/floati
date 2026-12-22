@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import socket
 import stat
+import struct
+import sys
 from time import monotonic
 
 from .cross_attended import endpoint_refusal
@@ -55,6 +57,32 @@ class PairWindow:
     def require_path(self):
         if _path_identity(self.path) != self.identity:
             raise endpoint_refusal()
+
+
+def peer_process(stream):
+    """The pid the OS recorded for the connected AF_UNIX peer, or None where it records none."""
+    if stream.family != socket.AF_UNIX:
+        return None
+    if sys.platform == "linux":
+        size = struct.calcsize("3i")
+        return struct.unpack("3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size))[0]
+    if sys.platform == "darwin":
+        # SOL_LOCAL is 0 and LOCAL_PEERPID is 2 in <sys/un.h>; Python names neither.
+        return stream.getsockopt(0, 2)
+    return None
+
+
+def peer_user(stream):
+    """The uid the OS recorded for the connected AF_UNIX peer, or None where it records none."""
+    if stream.family != socket.AF_UNIX:
+        return None
+    if sys.platform == "linux":
+        size = struct.calcsize("3i")
+        return struct.unpack("3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size))[1]
+    if sys.platform == "darwin":
+        # SOL_LOCAL 0, LOCAL_PEERCRED 1: struct xucred {u_int cr_version; uid_t cr_uid; ...}.
+        return struct.unpack_from("=II", stream.getsockopt(0, 1, 76))[1]
+    return None
 
 
 @contextmanager
@@ -251,6 +279,7 @@ def run_attended(root, services, *, role, selection, label, label_hint, allowlis
         surface.require_current()
         backend = services.pair_backend(root)
         backend.label = label
+        backend.root = str(root.path)
         backend.verify_terminal = lambda: surface.require_selection(role, selection)
         expires = monotonic() + 600
         connection = PairConnection(backend, surface, services, role, selection, expires)
@@ -297,15 +326,26 @@ def _person_selection(args):
 
 
 def open_pair_services(root):
-    """Installed provider seam for local qualification, custody and ownership."""
-    raise ProtocolRefusal("cross_key_store_unavailable", "Pairing services for this root have yet to qualify.")
+    """Installed provider for local qualification, custody and ownership, only past `open_backend`."""
+    from .cross_optin import _plan, open_backend
+    from .cross_pair_services import InstalledPairServices
+
+    store, effects = open_backend(root, _plan(root)["store"])
+    return InstalledPairServices(root, store, effects)
 
 
 def _run_installed(args):
     root = FloatiRoot.open_direct_home(args.root)
     selection = _person_selection(args)
-    selected_target(selection, args.pair_role)
+    target = selected_target(selection, args.pair_role)
     services = open_pair_services(root)
+    if isinstance(target, SshTarget):
+        from .cross_ssh import _SSH_EXECUTABLE, UNQUALIFIED
+        from .cross_ssh_producer import dial_remedy
+        from .cross_ssh_qualification import qualified
+
+        if not qualified(services.metadata, _SSH_EXECUTABLE, target, True):
+            raise ProtocolRefusal("cross_runtime_unsupported", UNQUALIFIED, dial_remedy(root))
     result = run_attended(root, services, role=args.pair_role, selection=selection,
                           label=args.label, label_hint=args.label, allowlist=args.allow, wake_list=args.wake)
     evidence = {"state": result.state, "pair_id": result.pair_id}

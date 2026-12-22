@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from floati import fixture_ids as public_ids
 from floati.ids import uuid7_hex
@@ -54,6 +55,10 @@ class WakeBreakerAnnouncementTests(_WakeDaemonFixture):
         super().setUp()
         self.bind()
         self.consent()
+        # Keep these notice scenarios below the real cycle CPU budget.
+        cpu_clock = patch("floati.wake_daemon._cpu_seconds", return_value=0.0)
+        cpu_clock.start()
+        self.addCleanup(cpu_clock.stop)
 
     def declare_architect(self, node_id: str = ARCHITECT) -> None:
         """Name the one active architect the way the root names it (ARCH-0)."""
@@ -141,6 +146,8 @@ class WakeBreakerAnnouncementTests(_WakeDaemonFixture):
         self.assertIn("wake_daemon_adapter_timeout", envelope["note"])
         self.assertEqual(self.notice_relative(), envelope["doc"])
         self.assertEqual(self.coordinate.digest, envelope["sha"])
+        notice = json.loads(self.notice_path().read_text(encoding="utf-8"))
+        self.assertEqual("wake_daemon_adapter_timeout", notice["last_reason_code"])
 
     def test_a_budget_exhausted_crossing_names_that_reason_on_the_bus(self) -> None:
         """Catches only one of the two named reason codes reaching the architect."""
@@ -257,6 +264,7 @@ class DoctorListsEveryOpenCircuitTests(_WakeDaemonFixture):
 
     def test_doctor_names_every_open_circuit_with_its_refusal_count(self) -> None:
         from floati.doctor import project_wake_daemon_health
+        from floati.jsonl import read_records
 
         self.bind()
         self.consent()
@@ -264,20 +272,57 @@ class DoctorListsEveryOpenCircuitTests(_WakeDaemonFixture):
         self.adapter.outcome = "unknown"
         self.adapter.reason_code = "fake_adapter_unknown"
         daemon = self.daemon()
-        for now in (100.0, 102.0, 106.0):
-            daemon.run_cycle(now)
 
-        findings = [
-            finding
-            for finding in project_wake_daemon_health(self.root, currency_current=True)
-            if finding["code"] == "wake_daemon_health"
-            and finding["subject"] == f"{public_ids.builder('a')}/cursor"
-        ]
+        def health():
+            return [
+                finding
+                for finding in project_wake_daemon_health(self.root, currency_current=True)
+                if finding["code"] == "wake_daemon_health"
+                and finding["subject"] == f"{public_ids.builder('a')}/cursor"
+            ]
 
+        def displayed_counts(finding):
+            return [token for token in finding["detail"].split() if token.startswith("consecutive_refusals=")]
+
+        def refusal(now, count, backoff, due, circuit, transitions):
+            # An over-budget first cycle would defer the poll at 102 until 104.
+            with patch("floati.wake_daemon._cpu_seconds", return_value=0.0):
+                result = daemon.run_cycle(now)
+            self.assertEqual("adapter_unknown", result["state"])
+            self.assertEqual("fake_adapter_unknown", result["reason_code"])
+            self.assertEqual(count, len(self.adapter.calls))
+            runtime = daemon.read_runtime()
+            self.assertEqual(count, runtime["consecutive_refusals"])
+            self.assertEqual(circuit, runtime["circuit_state"])
+            self.assertEqual(transitions, runtime["breaker_transitions"])
+            self.assertEqual(backoff, runtime["current_backoff"])
+            self.assertEqual(due, runtime["next_poll_at"])
+            return runtime
+
+        refusal(100.0, 1, 2, 102.0, "closed", 0)
+        before = refusal(102.0, 2, 4, 106.0, "closed", 0)
+        early = daemon.run_cycle(105.0)
+        self.assertEqual("backpressure", early["state"])
+        self.assertEqual("wake_daemon_poll_not_due", early["reason_code"])
+        self.assertEqual(2, len(self.adapter.calls))
+        self.assertEqual(before, daemon.read_runtime())
+        healthy, = health()
+        self.assertEqual("ok", healthy["severity"])
+        self.assertEqual(["consecutive_refusals=2"], displayed_counts(healthy))
+
+        refusal(106.0, 3, 8, 114.0, "open", 1)
+
+        attempts = read_records(
+            self.root,
+            public_ids.compose("receipts/wakes/", public_ids.ledger(public_ids.builder("a"))),
+            allowed_kinds={"wake_attempt_receipt"},
+        )
+        self.assertEqual(["refused"] * 3, [row["outcome"] for row in attempts])
+        findings = health()
         self.assertEqual(1, len(findings))
         self.assertEqual("warning", findings[0]["severity"])
         self.assertIn("circuit_state=open", findings[0]["detail"])
-        self.assertIn("consecutive_refusals=3", findings[0]["detail"])
+        self.assertEqual(["consecutive_refusals=3"], displayed_counts(findings[0]))
 
 
 if __name__ == "__main__":  # pragma: no cover - module is run by the discoverer

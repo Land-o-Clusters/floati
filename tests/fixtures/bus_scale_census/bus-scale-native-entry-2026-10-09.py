@@ -107,6 +107,9 @@ def arguments(case, fixture, workspace, context=None):
                             case_context(fixture) if context is None else context)
 
 
+_LOCAL_GIT = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+
+
 def source_only_git(argv, kwargs):
     """Doctor's closed source-identity reads do not read the bus ledger.
 
@@ -143,9 +146,9 @@ def source_only_git(argv, kwargs):
             and home.resolve() == home and home.stat().st_uid == os.getuid()
             and home.stat().st_mode & 0o077 == 0
             and environment.get("PATH") == "/usr/bin:/bin"
-            and environment.get("GIT_ATTR_NOSYSTEM") == "1"
-            and not any(key.startswith("GIT_") and key != "GIT_ATTR_NOSYSTEM"
-                        or key.startswith(("DYLD_", "LD_"))
+            and {k: v for k, v in environment.items() if k.startswith("GIT_")}
+                == dict(_LOCAL_GIT, GIT_ATTR_NOSYSTEM="1")
+            and not any(key.startswith(("DYLD_", "LD_"))
                         or key.startswith("PYTHON") and (key, environment[key]) not in {
                             ("PYTHONNOUSERSITE", "1"), ("PYTHONDONTWRITEBYTECODE", "1")}
                         for key in environment))
@@ -161,7 +164,7 @@ def node_prompt_source_git(case, argv, kwargs):
             and list(argv) == ["/usr/bin/git", *GIT_MAINTENANCE_OPTIONS, "rev-parse", "HEAD"]
             and kwargs == {"cwd": str(ROOT),
                            "env": {key: value for key, value in os.environ.items()
-                                   if not key.startswith("GIT_")},
+                                   if not key.startswith("GIT_")} | _LOCAL_GIT,
                            "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True})
 
 
@@ -187,13 +190,16 @@ def scratch_git_probe(argv, kwargs, workspace):
     commands = {tuple(fixed_git_command("/usr/bin/git", workspace, query)) for query in queries}
     if tuple(argv) not in commands or kwargs.get("cwd") not in (None, workspace):
         return False
-    environment = kwargs.get("env", os.environ)
+    environment = kwargs.get("env")
+    if not isinstance(environment, dict):
+        return False
     home = Path(environment.get("HOME", "/"))
     return (home.is_absolute() and temporary in home.parents and home.is_dir()
             and home.resolve() == home and home.stat().st_uid == os.getuid()
             and home.stat().st_mode & 0o077 == 0
             and environment.get("PATH") == "/usr/bin:/bin"
-            and not any(key.startswith(("GIT_", "LD_", "DYLD_"))
+            and {k: v for k, v in environment.items() if k.startswith("GIT_")} == _LOCAL_GIT
+            and not any(key.startswith(("LD_", "DYLD_"))
                         or key.startswith("PYTHON") and (key, environment[key]) not in {
                             ("PYTHONNOUSERSITE", "1"), ("PYTHONDONTWRITEBYTECODE", "1")}
                         for key in environment))
@@ -214,7 +220,7 @@ def checkout_liveness_git(argv, kwargs, workspace):
         ("rev-parse", "--is-shallow-repository"),
         ("rev-list", "--count", head, "--not", "--remotes"),
     )
-    return (kwargs == {"env": fixed_git_environment("/usr/bin/git", local_only=True),
+    return (kwargs == {"env": fixed_git_environment("/usr/bin/git"),
                        "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
             and tuple(argv) in {tuple(fixed_git_command("/usr/bin/git", workspace, query))
                                 for query in queries})
@@ -228,7 +234,7 @@ def bound_read_git(argv, kwargs, workspace, ref):
         ("rev-parse", "--show-toplevel"),
         ("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"),
     )
-    return (kwargs == {"env": fixed_git_environment("/usr/bin/git", local_only=True),
+    return (kwargs == {"env": fixed_git_environment("/usr/bin/git"),
                        "stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
             and tuple(argv) in {tuple(fixed_git_command("/usr/bin/git", workspace, ("--literal-pathspecs", *query)))
                                 for query in queries})
@@ -248,7 +254,7 @@ def replay_git(argv, kwargs, workspace, context):
              "--format=%H%n%T", sha, "--"),
             ("ls-tree", "--full-tree", "-z", tree, "--", ":(literal)note.md"),
         ))
-    environment = dict(fixed_git_environment("/usr/bin/git", local_only=True),
+    environment = dict(fixed_git_environment("/usr/bin/git"),
                        GIT_CEILING_DIRECTORIES=str(workspace.parent))
     return (kwargs == {"env": environment, "stdin": subprocess.DEVNULL,
                        "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
@@ -349,7 +355,7 @@ def routine_subprocess(case, argv, kwargs, fixture, workspace, context):
                              ("/usr/sbin/lsof", "/usr/bin/lsof") if Path(name).is_file()), None)
                 if tuple(argv) == (lsof, "-nP", "-F", "pn", "+D", str(lane)):
                     return kwargs.get("env") == {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
-        environment = fixed_git_environment("/usr/bin/git", local_only=case == "overlap-report")
+        environment = fixed_git_environment("/usr/bin/git")
         return tuple(argv) in commands and kwargs.get("env") == environment
     except (KeyError, OSError, TypeError, ValueError):
         return False
@@ -414,7 +420,7 @@ def teardown_subprocess(argv, kwargs, fixture, workspace, context):
         environment_ok = environment_ok and not any(key.startswith(("GIT_", "LD_", "DYLD_"))
             or key.startswith("PYTHON") and key not in {"PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE"} for key in os.environ)
         helper.private(Path(inherited["HOME"]))
-        return (environment_ok and kwargs == dict(pipes, text=True)
+        return (environment_ok and kwargs == dict(pipes, text=True, env=dict(os.environ, **_LOCAL_GIT))
                 and tuple(argv) in {tuple(fixed_git_command("/usr/bin/git", workspace, query)) for query in queries})
     except (KeyError, OSError, TypeError, ValueError, IntegrityFailure, ProtocolRefusal, configparser.Error):
         return False

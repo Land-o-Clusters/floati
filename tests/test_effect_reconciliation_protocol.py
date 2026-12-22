@@ -12,6 +12,30 @@ from floati.errors import ProtocolRefusal
 class ReconciliationProtocolTests(unittest.TestCase):
     """Closed request/result values used by the fresh reconciliation observer."""
 
+    def test_all_observer_reasons_are_understood_by_v023(self):
+        from floati.effect_reconciliation_protocol import REASON_CODES
+
+        # Land-o-Clusters/floati v0.2.3, protocol blob 27d49df413874c062c00a9cc725a83889d868a21.
+        accepted = {
+        "contract_invalid", "repository_fence_invalid", "repository_identity_changed",
+        "confirmation_absent", "expected_object_absent", "ref_digest_mismatch",
+        "remote_identity_mismatch", "remote_coordinate_unsupported",
+        "destination_unqueryable", "evidence_malformed", "adapter_unavailable",
+        "reconciliation_inconclusive", "budget_claim_malformed",
+        "exact_ref_and_object", "exact_remote_ref",
+        "git_observation_timeout", "git_observation_unavailable",
+        "git_observation_malformed", "git_object_observation_timeout",
+        "git_object_observation_unavailable", "git_object_observation_malformed",
+        "git_remote_observation_timeout", "git_remote_observation_unavailable",
+        "git_remote_observation_malformed", "observer_launch_failed",
+        "observer_timeout", "observer_protocol_invalid", "observer_child_died",
+        "observer_child_nonzero", "observer_result_missing", "observer_eof_missing",
+        "observer_channel_invalid", "observer_result_binding_invalid",
+        "observer_cleanup_failed", "observer_request_invalid", "protocol_error",
+        "effect_reconciliation_interpreter_untrusted",
+        }
+        self.assertEqual(set(), REASON_CODES - accepted)
+
     def setUp(self) -> None:
         # This fixture intentionally does not import the module under test: the
         # RED bank must prove the new module is the sole missing dependency.

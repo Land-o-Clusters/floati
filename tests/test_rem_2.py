@@ -27,21 +27,21 @@ ROLE_VERB_FILES = frozenset(
     }
 )
 
-PINNED_PROTOCOL_COUNT = 1535
+PINNED_PROTOCOL_COUNT = 1548
 
 PINNED_KIND_NONE_COUNT = 1176
 
-PINNED_BOUND_COUNT = 359
+PINNED_BOUND_COUNT = 372
 
-PINNED_UNBOUND_COUNT = 1148
+PINNED_UNBOUND_COUNT = 1140
 
-PINNED_MIXED_COUNT = 28
+PINNED_MIXED_COUNT = 36
 
-PINNED_UNRESOLVED_PROTOCOL = 142
+PINNED_UNRESOLVED_PROTOCOL = 150
 
 PINNED_INTEGRITY_COUNT = 172
 
-PINNED_DURABILITY_COUNT = 26
+PINNED_DURABILITY_COUNT = 28
 
 PINNED_ROOT_SHARED = frozenset({
     'root_not_absolute',
@@ -103,15 +103,15 @@ PINNED_ROLE_INVALID_OUTSIDE = frozenset({
 
 PINNED_OTHER_COUNT = 1127
 
-PINNED_PROTOCOL_DIGEST = 'ed6692aa38920a861e499fc417913acf70a0555496e8ec4d528cfd3021fe409e'
+PINNED_PROTOCOL_DIGEST = '55ccc7ae0cacd341b519fc41162304eb901e759ee6f21fa1ac50b167e43b4417'
 
-PINNED_KIND_NONE_DIGEST = '7c20e47a5516cae6d7f35c1a340e084d0fd3172321bbe5f43db6a2fe436c7bee'
+PINNED_KIND_NONE_DIGEST = '5e0cc86a4f9f441fa2bc3ae1c0a6d4cf50ae5aa571f898c0b96a99a9c8515e07'
 
-PINNED_OTHER_DIGEST = '34b728a540500e63261b822d24221c7732bcd6143b68faabf35811b1893a9138'
+PINNED_OTHER_DIGEST = '4081efe38f949f6553e086e69c6a81eb0aa7285c24504e30e2a59078db5f92e0'
 
 PINNED_INTEGRITY_DIGEST = 'f04fa3e9989b8b94abbb2b742e9367bed71d32cf6baf17ea4776f114bf2b1a1c'
 
-PINNED_DURABILITY_DIGEST = 'bdf41d0bc0206ba1e3221dfd7f56ad1410ae25bc6a4d357d55eec4649eafd0f5'
+PINNED_DURABILITY_DIGEST = 'aeed22f670d6c326071c0f37d1f83e7e8d4743fac735d25ea0f896da88767908'
 
 PINNED_BOUND = frozenset({
     'ack_item_unknown',
@@ -167,6 +167,15 @@ PINNED_BOUND = frozenset({
     'consume_session_mismatch',
     'consume_session_required',
     'consumption_snapshot_contention',
+    'cross_channel_unavailable',
+    'cross_pairing_busy',
+    'cross_peer_unknown',
+    'cross_prune_archive_exists',
+    'cross_prune_archive_invalid',
+    'cross_prune_pair_unknown',
+    'cross_ssh_qualification_failed',
+    'cross_storage_cap',
+    'cross_transport_grant_unproved',
     'cursor_hook_install_codex_options',
     'cursor_wait_deadline_invalid',
     'cursor_wait_harness_unsupported',
@@ -413,6 +422,10 @@ PINNED_BOUND = frozenset({
     'stop_hold_invalid',
     'stop_hook_definition_change_unacknowledged',
     'supersedes_not_head',
+    'uninstall_cross_disable_unfinished',
+    'uninstall_cross_enabled',
+    'uninstall_cross_listener_installed',
+    'uninstall_cross_state_unknown',
     'uninstall_receipt_dir_absolute_required',
     'uninstall_receipt_dir_dry_run_conflict',
     'uninstall_receipt_dir_symlinked',
@@ -479,9 +492,17 @@ PINNED_MIXED = frozenset({
     'adhoc_dispatch_authentication_failed',
     'adhoc_write_confinement_unsupported',
     'capability_selector_unsatisfied',
+    'cross_enable_inventory_unproved',
+    'cross_key_store_unavailable',
+    'cross_lan_address_invalid',
+    'cross_lan_bind_unapproved',
+    'cross_listener_unavailable',
     'cross_panel_unavailable',
+    'cross_runtime_unsupported',
+    'cross_stream_owner_invalid',
     'effect_launch_binding_invalid',
     'epoch_selected_member_changed',
+    'host_temp_root_invalid',
     'idempotency_conflict',
     'idempotency_key_invalid',
     'lane_workspace_dirty',

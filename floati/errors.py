@@ -68,6 +68,12 @@ SEND_REFUSAL_REMEDIES: Mapping[str, str] = {
     "authority_missing": "ask the coordinator to grant the exact missing authority before retrying send",
     "authority_released": "ask the coordinator for a current authority grant before retrying send",
     "cas_lock_timeout": "retry send once after the named authority lock is released",
+    "cross_enable_inventory_unproved": (
+        "Run `floati cross status` to check this machine's cross-machine setup, then send again."
+    ),
+    "host_temp_root_invalid": (
+        "Point FLOATI_HOST_TEMP_ROOT at a short private folder, or unset it, then send again."
+    ),
     "epoch_carry_evidence_invalid": (
         "do not retry send; preserve the named archive proof source and ask "
         "the coordinator to inspect its exact epoch carry evidence"

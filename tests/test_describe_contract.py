@@ -120,9 +120,16 @@ class DescribeContractTests(unittest.TestCase):
         # NET-MCP-ASK-1 adds the shared roster read.
         # Fleet topology adds role-clear and the net route command family.
         # Cross opt-in adds the public group and its enable and disable verbs.
-        self.assertEqual(230, contract["command_count"])
+        # Installed pairing adds the public cross status and cross unpair verbs.
+        # NET-CROSS-PRUNE-1 adds the public cross prune verb.
+        # NET-LAN-1b-i adds the public cross listen verb (its unit runs it); counted at the wave-3 composition.
+        self.assertIn(("node", "questions"), public)
+        self.assertIn(("cross", "prune"), public)
+        self.assertIn(("cross", "listen"), public)
+        self.assertIn(("cross", "qualify-ssh"), public)
+        self.assertEqual(236, contract["command_count"])
         self.assertEqual(len(described), contract["command_count"])
-        self.assertEqual(219, len(public))
+        self.assertEqual(225, len(public))
         self.assertEqual({
             ("hook", "relay"),
             ("wake-evaluate",),

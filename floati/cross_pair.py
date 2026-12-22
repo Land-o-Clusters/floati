@@ -8,6 +8,7 @@ from hmac import compare_digest
 import json
 import re
 from secrets import token_bytes
+import shlex
 from time import monotonic
 from typing import Callable, ContextManager, Optional, Protocol
 
@@ -200,11 +201,17 @@ _SCREENS = {
 }
 
 
-def outcome(state: str, pair_id: Optional[str] = None) -> PairOutcome:
+def outcome(state: str, pair_id: Optional[str] = None, root: Optional[str] = None) -> PairOutcome:
+    """A settled local result. `root` is the effective root this result was read from.
+
+    The unconfirmed remedy is a runnable command (P17), so it needs that root.
+    """
     remedy = None
     if state == "unconfirmed":
         _hex(pair_id, 16)
-        remedy = f"floati cross unpair --pair-id {pair_id} --idempotency-key {pair_id}"
+        if not isinstance(root, str) or not root:
+            raise ValueError("an unconfirmed result needs its effective root for the unpair remedy")
+        remedy = f"floati cross unpair --root {shlex.quote(root)} --pair-id {pair_id}"
     return PairOutcome(state, pair_id, _SCREENS[state], remedy)
 
 

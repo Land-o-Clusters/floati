@@ -393,8 +393,12 @@ def retires(state: ControlState, record: Mapping[str, object]) -> Optional[str]:
     return None
 
 
-def _refuse(code: str, detail: str) -> ProtocolRefusal:
-    return ProtocolRefusal(code, detail)
+def _refuse(code: str, detail: str, *, limit: Optional[str] = None) -> ProtocolRefusal:
+    """`limit` names which data limit bound a cap ("root" or "pair"), for the words a sender shows."""
+    refusal = ProtocolRefusal(code, detail)
+    if limit is not None:
+        refusal.limit = limit
+    return refusal
 
 
 def _check_ordinary(state: ControlState, record: Mapping[str, object]) -> None:
@@ -506,11 +510,11 @@ def admit(
         price = _data_charge(state, record, size)
         charge = Budget(price.bytes + slots * COMPLETION_PRICE, price.slots + slots)
         pair = record.get("pair_id")
-        data_fits = (
+        root_fits = (
             state.data_bytes + held_data.bytes + charge.bytes <= data.bytes
             and state.data_slots + held_data.slots + charge.slots <= data.slots
-            and _pair_within(state, pair, charge)
         )
+        data_fits = root_fits and _pair_within(state, pair, charge)
         if replacement:
             replacement_data = (
                 state.data_bytes + held_data.bytes + COMPLETION_PRICE <= data.bytes
@@ -527,7 +531,8 @@ def admit(
         if not repair_fits:
             raise _refuse("cross_reserve_protected", "a failed append here would spend the close-out credit")
         if not data_fits:
-            raise _refuse("cross_storage_cap", "the data budget is full")
+            # Which limit bound, for the sender's words: the folder's whole data budget, or only this pair's own.
+            raise _refuse("cross_storage_cap", "the data budget is full", limit="root" if not root_fits else "pair")
         return "data"
     if "disable_started" in state.phases and not rollover and (
         kind in _WIDENING or (kind == "cross_optin" and record.get("phase") in _ENABLE_PHASES)

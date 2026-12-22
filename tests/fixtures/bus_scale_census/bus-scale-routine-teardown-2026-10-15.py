@@ -196,8 +196,12 @@ def prepare(case, home, workspace, bank):
             "teardown preparation must precede census padding")
     origin = scope / "origin.git"
     def git(repository, *query):
+        environment = fixed_git_environment("/usr/bin/git")
+        if query[0] == "push":
+            # Populate only the private local bare fixture before measurement.
+            environment["GIT_ALLOW_PROTOCOL"] = "file"
         return subprocess.run(fixed_git_command("/usr/bin/git", repository, query),
-            env=fixed_git_environment("/usr/bin/git"), check=True, capture_output=True, text=True, timeout=30).stdout
+            env=environment, check=True, capture_output=True, text=True, timeout=30).stdout
     if not origin.exists():
         git(scope, "init", "--quiet", "--bare", str(origin))
         origin.chmod(0o700)

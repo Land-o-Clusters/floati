@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import ipaddress
+import os
 import select
 import socket
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from threading import BoundedSemaphore, Lock
 from time import monotonic
 from typing import ContextManager, Mapping, Protocol
 
+from .cross_attended import endpoint_refusal
 from .cross_authority import Capability
 from .cross_coordinates import MAX_INTEGER
 from .cross_dial import DIAL_FAILURES, DirectTarget, TransportGrant, missing_grant
@@ -124,6 +126,100 @@ class LanAuthority(Protocol):
     def open_authenticated(self, proof: Mapping[str, object], stream: object,
                            *, dial: LocalDial | None = None) -> AuthenticatedOpen: ...
     def close_authenticated(self, opened: AuthenticatedOpen) -> None: ...
+
+
+def _spelled(address: LanAddress) -> dict:
+    return {"host": address.host, "port": address.port}
+
+
+class JournalLanAuthority:
+    """The installed LanAuthority: one process's hold on its root journal.
+
+    Gate, dial and open calls reach the journal unchanged. Listener calls are
+    restated in the journal's terms, and the journal reads each registration
+    back through `observe`, which vouches only for a binding this object
+    registered in this process. It opens no socket itself.
+    """
+
+    _START = Capability("I", verb="endpoint_start")
+
+    def __init__(self, journal, start_token):
+        self.journal = journal
+        self._start_token = start_token
+        self._bindings = {}
+        self._listening = set()
+        self._retired = set()
+
+    def gate_transaction(self):
+        return self.journal.gate_transaction()
+
+    def current_gate(self, *, existing_open: bool):
+        return self.journal.current_gate(existing_open=existing_open)
+
+    def begin_local_dial(self, capability, record_id, sender):
+        return self.journal.begin_local_dial(capability, record_id, sender)
+
+    def dial_current(self, dial):
+        return self.journal.dial_current(dial)
+
+    def discard_local_dial(self, dial):
+        self.journal.discard_local_dial(dial)
+
+    def finish_local_dial(self, dial, code, diagnostic=None):
+        return self.journal.finish_local_dial(dial, code, diagnostic)
+
+    def open_authenticated(self, proof, stream, *, dial=None):
+        return self.journal.open_authenticated(proof, stream, dial=dial)
+
+    def close_authenticated(self, opened):
+        self.journal.close_authenticated(opened)
+
+    def bind_allowed(self, address: LanAddress) -> bool:
+        return self.journal.bind_allowed(_spelled(address)) is True
+
+    def register_listener(self, approved: LanAddress, bound: LanAddress) -> str:
+        token = self._start_token()
+        if not isinstance(token, str) or not token:
+            raise endpoint_refusal()
+        identifier = token_hex(16)
+        record_id = "cross-endpoint-" + identifier
+        binding = {"approved": _spelled(approved), "bound": _spelled(bound), "dual_stack": approved.host == "any",
+                   "pid": os.getpid(), "start_token": token, "socket_token": token_hex(16)}
+        # The journal reads the binding back before it publishes it.
+        self._bindings[record_id] = (approved, binding)
+        try:
+            result = self.journal.register_listener(self._START, identifier, binding, owner=self)
+            if result.status != "committed" or result.record_id != record_id:
+                raise endpoint_refusal()
+        except BaseException:
+            del self._bindings[record_id]
+            raise
+        return record_id
+
+    def listener_current(self, address: LanAddress, endpoint_id: str) -> bool:
+        entry = self._bindings.get(endpoint_id)
+        return (entry is not None and entry[0] == address
+                and self.journal.listener_current(endpoint_id[len("cross-endpoint-"):], entry[1], owner=self) is True)
+
+    def mark_listening(self, endpoint_id: str) -> None:
+        """The owner calls this once its socket listens."""
+        if endpoint_id in self._bindings:
+            self._listening.add(endpoint_id)
+
+    def retire(self, endpoint_id: str) -> None:
+        """The owner calls this after it closed the socket."""
+        if endpoint_id in self._bindings:
+            self._listening.discard(endpoint_id)
+            self._retired.add(endpoint_id)
+
+    def observe(self, record) -> str:
+        endpoint_id = record.get("id")
+        entry = self._bindings.get(endpoint_id)
+        if entry is None or any(record.get(key) != value for key, value in entry[1].items()):
+            return "pending"
+        if endpoint_id in self._retired:
+            return "inert"
+        return "listening" if endpoint_id in self._listening else "bound"
 
 
 def dial_target(pair: GatePair) -> LanAddress | SshTarget:
@@ -576,6 +672,25 @@ class LanSession:
         frame = self._output_frame
         self._output_frame = self._output_direction = self._output_inventory = None
         self._send_frame(frame, deadline)
+
+    def wait_readable(self, until: float, wake=None) -> str:
+        """Wait without reading: "frame" once stream bytes are ready, "wake" if `wake` fired first, "timeout".
+
+        The stream's one owner uses this to multiplex the peer with local requests, so
+        no other thread ever touches the stream. A carrier that cannot be selected
+        reports "frame", and the owner falls back to a plain bounded read.
+        """
+        buffered = getattr(self._stream, "buffered", None)
+        if buffered is not None and buffered():
+            return "frame"
+        carrier = self._raw if hasattr(self._raw, "fileno") else getattr(self._raw, "stream", None)
+        if carrier is None or not hasattr(carrier, "fileno"):
+            return "frame"
+        watched = [carrier] if wake is None else [carrier, wake]
+        ready = select.select(watched, [], [], max(0.0, until - monotonic()))[0]
+        if carrier in ready:
+            return "frame"
+        return "wake" if ready else "timeout"
 
     def _deadline(self, deadline: float) -> float:
         return min(deadline, self._ends, self._idle, monotonic() + 10)

@@ -967,6 +967,7 @@ class WakeHoldController:
     def _evaluate_already_guarded(
         self, recipient: str, *, idempotency_key: str, worker_session_id: Optional[str] = None,
         limit: int = 1000,
+        _recover_hold_only: bool = False,
         _authorize: Optional[Callable[[], bool]] = None,
         _publish: Optional[Callable[[Dict[str, object]], None]] = None,
         _conversation: Optional[Callable[[], Dict[str, object]]] = None,
@@ -1046,6 +1047,8 @@ class WakeHoldController:
             prior = [row for row in deliveries if row.get("kind") == "wake_hold_receipt" and row.get("idempotency_key") == key]
             if len(prior) > 1:
                 raise _unavailable("duplicate wake idempotency receipt")
+            if _recover_hold_only and not prior:
+                raise _unavailable("pending wake attempt lacks its original hold")
             fresh, held = _wake_candidates(states)
             candidates = fresh + held
             fresh, held = withhold_unapproved_states(self.root, node, fresh, held)
@@ -1057,7 +1060,7 @@ class WakeHoldController:
                 selected = [item for item in states if item.message.get("id") in ids]
                 if not isinstance(ids, list) or [item.message.get("id") for item in selected] != ids:
                     raise _unavailable("wake receipt item testimony is no longer present")
-                if all(item.state == "held" for item in selected):
+                if _recover_hold_only or all(item.state == "held" for item in selected):
                     try:
                         if receipt.get("schema_version") == 3:
                             from .epoch_carry import original_carried_hold
@@ -1089,6 +1092,10 @@ class WakeHoldController:
                     original_fresh, original_held = original_wake_selection(original_states, receipt)
                     if [item.message.get("id") for item in original_fresh[:limit]] != ids:
                         raise _unavailable("wake retry receipt differs from its original semantic decision")
+                    if _recover_hold_only:
+                        # Reconcile an already recorded attempt even after ack.
+                        # Never present these items as new work or append a hold.
+                        return finish(receipt)
                     return finish(self._artifact(
                         tenant_id=self.root.tenant_id, recipient=node, worker_session_id=worker_session_id, limit=limit,
                         fresh=original_fresh, held=original_held, receipt=receipt,

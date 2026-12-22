@@ -8,7 +8,8 @@ from .generated_help import PAGES as _RAW
 from .help_copy import name_line_description
 
 HELP: Dict[str, str] = {
-    topic: register('help.root' if not topic else 'help.' + topic.replace(' ', '.'), text, 'CLI help')
+    topic: register('help.root' if not topic else 'help.' + topic.replace(' ', '.'), text,
+                    'CLI help; DRAFT-OPUS 2026-12-19' if topic in ('cross', 'cross qualify-ssh') else 'CLI help')
     for topic, text in _RAW.items()
 }
 

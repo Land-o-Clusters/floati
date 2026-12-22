@@ -25,7 +25,7 @@ def _git(repository: Path, *arguments: str) -> str:
     try:
         result = subprocess.run(
             fixed_git_command("/usr/bin/git", repository, arguments),
-            env=fixed_git_environment("/usr/bin/git", local_only=True),
+            env=fixed_git_environment("/usr/bin/git"),
             capture_output=True,
             text=True,
             check=False,

@@ -78,12 +78,14 @@ class RoutineExternalPolicyTests(unittest.TestCase):
                 self.assertEqual(0, code)
                 self.assertTrue(calls, "control must exercise native external work")
                 for argv, kwargs in calls:
-                    # prep-clear also invokes the existing native send SHA
-                    # proofs with inherited entry environment. Keep their old
-                    # closed contract, rather than widening the new one.
-                    if "env" not in kwargs:
+                    # The four send proofs inherit only the entry environment
+                    # plus the required local transport restrictions.
+                    if kwargs.get("env") == dict(native_environment, GIT_ALLOW_PROTOCOL="",
+                                                 GIT_NO_LAZY_FETCH="1"):
                         with patch.dict(os.environ, native_environment, clear=True):
                             self.assertTrue(entry.scratch_git_probe(argv, kwargs, workspace), argv)
+                            self.assertFalse(entry.scratch_git_probe(
+                                argv, dict(kwargs, env=native_environment), workspace))
                             self.assertFalse(entry.scratch_git_probe(argv + ["--unreviewed"], kwargs, workspace))
                             self.assertFalse(entry.scratch_git_probe(argv, dict(kwargs, shell=True), workspace))
                         continue

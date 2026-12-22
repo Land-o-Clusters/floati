@@ -7,6 +7,18 @@
       "projected_sha256": "77be295ab0b71688682e9ba7915d78068240b633e90112113cd576ec8f0662a1",
       "source_sha256": "f0754d52e0786d434c16c61edac9fcb04ca5be8b9956bf45604c6fa750afe60a"
     },
+    "tests/fixtures/bus-scale-census/installed-listener-contract.v0.json": {
+      "adapters": [],
+      "projected_sha256": "fad6b41c2e9dbfee6615583732d6d738e99bcc417a5942538d3305570852208f",
+      "source_sha256": "fad6b41c2e9dbfee6615583732d6d738e99bcc417a5942538d3305570852208f"
+    },
+    "tests/fixtures/bus-scale-census/installed-pairing-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "e282cb1fdf34712510077fcc7ada39e824151b44354228408ec3bb7a7848264d",
+      "source_sha256": "430229a0b1c6b01c895a576e85273134f15a5b35d667557f680d8c4bc1ec5660"
+    },
     "tests/fixtures/bus-scale-census/native-command-amendment-0aeb5d0a.json": {
       "adapters": [
         "machine_literal_escape"
@@ -74,6 +86,32 @@
       ],
       "projected_sha256": "22f77cfdbc3e4914b98367f680a12b6a9f3d77163753cf0b0aea92d407491c47",
       "source_sha256": "81ebacc8fa0a9661d3e4e8fb268eac3fd88ee4a4b3f544bb0964556572502faf"
+    },
+    "tests/fixtures/bus-scale-census/net-cross-prune-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "8a98776e74002579d02255c585efd8b069be35aa3d06b218f171f3714a8fb74b",
+      "source_sha256": "cdc305437091d070a678d401dd154857a32be7a0c4375c368a25ac517ae25857"
+    },
+    "tests/fixtures/bus-scale-census/node-questions-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "f3c8ea3f7a57d2ba97a5c4a2592d45d385dddbdd7e4bff14027da37131b7f77b",
+      "source_sha256": "4f2e2389867b82bd28ebba58c0c5415fa92f19c12e0ec67caf3593bea2de0afe"
+    },
+    "tests/fixtures/bus-scale-census/ssh-qualification-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "627e1968c8296a046db75784d0dc8f26f13852bf2c7b81918c8d10e7bb466ddd",
+      "source_sha256": "68816bc3233590cdcfc0ee1185e5427798c412f2a0a7c285df7b96bb7932528b"
+    },
+    "tests/fixtures/bus-scale-census/status-live-read-amendment.v0.json": {
+      "adapters": [],
+      "projected_sha256": "cfa0b8ed80761496ec0b6a22c648523cee76c8644508e704fcc8d1dc3b34871a",
+      "source_sha256": "cfa0b8ed80761496ec0b6a22c648523cee76c8644508e704fcc8d1dc3b34871a"
     },
     "tests/fixtures/g1-witness-artifact/native-completed.json": {
       "adapters": [

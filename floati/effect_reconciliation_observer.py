@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -71,9 +72,8 @@ _GIT_PREFIX = (
     "--no-optional-locks",
     "--no-replace-objects",
 )
-# ls-remote only reads the remote ref advertisement; it does not resolve local
-# objects. Keep local object reads fail-closed behind --no-lazy-fetch, but do
-# not require that Git 2.45 global option for the Git 2.43 remote read path.
+# ls-remote only reads the explicit remote ref advertisement. Local reads
+# also disable all transports, including on Git without --no-lazy-fetch.
 _REMOTE_GIT_PREFIX = tuple(option for option in _GIT_PREFIX if option != "--no-lazy-fetch")
 
 
@@ -202,6 +202,9 @@ def _safe_inherited_value(value: object) -> Optional[str]:
 
 def _git_environment(*, remote: bool) -> dict[str, str]:
     environment = dict(_FIXED_GIT_ENVIRONMENT)
+    if not remote:
+        # The isolated observer can import only its descriptor-bound protocol.
+        environment["GIT_ALLOW_PROTOCOL"] = ""
     if remote:
         for name in REMOTE_ENV_ALLOWLIST:
             inherited = _safe_inherited_value(os.environ.get(name))
@@ -299,6 +302,14 @@ def _run_git(arguments: list[str], environment: dict[str, str]) -> tuple[str, by
             return "timeout", b"", b""
         stdout = bytes(streams[process.stdout.fileno()])
         stderr = bytes(streams[process.stderr.fileno()])
+        # Never infer absence from diagnostics, signals or a generic failure.
+        if returncode == 129 and arguments == [*_GIT_PREFIX, "--version"]:
+            return "unsupported", stdout, stderr
+        if not stdout and arguments[-3:-1] == ["show-ref", "--exists"] and returncode == 2:
+            return "absent", stdout, stderr
+        if (not stdout and not stderr and arguments[-3:-1] == ["cat-file", "-e"]
+                and _FULL_OBJECT_ID.fullmatch(arguments[-1]) and returncode == 1):
+            return "absent", stdout, stderr
         return ("ok" if returncode == 0 else "failed"), stdout, stderr
     finally:
         if process.poll() is None:
@@ -307,6 +318,20 @@ def _run_git(arguments: list[str], environment: dict[str, str]) -> tuple[str, by
         selector.close()
         process.stdout.close()
         process.stderr.close()
+
+
+@functools.lru_cache(maxsize=1)
+def _local_git_support(executable: str) -> Optional[str]:
+    status, output, error = _run_git(
+        [*_GIT_PREFIX, "--version"], _git_environment(remote=False),
+    )
+    if status == "unsupported":
+        return "env_only"
+    if status != "ok":
+        return "git_observation_" + ("unavailable" if status == "failed" else status)
+    if error or not output.strip():
+        return "git_observation_malformed"
+    return None
 
 
 def _local_result(request: object, repository_fd: Optional[int]):
@@ -343,21 +368,35 @@ def _local_result(request: object, repository_fd: Optional[int]):
     ).encode("utf-8")).hexdigest()
     if identity_digest != request.target["identity_digest"]:
         return build_result(request, outcome="unknown", reason_code="repository_fence_invalid")
+    support = _local_git_support(_GIT)
+    if support not in (None, "env_only"):
+        return build_result(request, outcome="unknown", reason_code=support)
     common = list(_GIT_PREFIX)
+    if support == "env_only":
+        common.remove("--no-lazy-fetch")
     directory_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     directory_flags |= getattr(os, "O_DIRECTORY", 0)
     previous_directory = os.open(".", directory_flags)
     try:
         os.fchdir(repository_fd)
+        exists, output, error = _run_git(
+            [*common, "show-ref", "--exists", full_ref], _git_environment(remote=False),
+        )
+        if exists == "absent":
+            return build_result(request, outcome="failed", reason_code="confirmation_absent")
+        if exists != "ok":
+            return build_result(request, outcome="unknown", reason_code="git_observation_" +
+                                ("unavailable" if exists == "failed" else exists))
+        if output or error:
+            return build_result(request, outcome="unknown", reason_code="evidence_malformed")
         ref_status, ref_stdout, _ = _run_git(
             [*common, "rev-parse", "--verify", full_ref + "^{object}"],
             _git_environment(remote=False),
         )
-        if ref_status == "failed":
-            return build_result(request, outcome="failed", reason_code="confirmation_absent")
         if ref_status != "ok":
             return build_result(
-                request, outcome="unknown", reason_code="git_observation_" + ref_status,
+                request, outcome="unknown", reason_code="git_observation_" +
+                ("unavailable" if ref_status == "failed" else ref_status),
             )
         try:
             ref_value = ref_stdout[:-1].decode("ascii")
@@ -367,16 +406,33 @@ def _local_result(request: object, repository_fd: Optional[int]):
             return build_result(request, outcome="unknown", reason_code="evidence_malformed")
         expected_digest = expected["expected_digest"]
         object_status, object_stdout, _ = _run_git(
-            [*common, "cat-file", "-e", expected_digest + "^{object}"],
+            [*common, "cat-file", "-e", expected_digest],
             _git_environment(remote=False),
         )
+        if object_status == "absent":
+            # A clean cat-file miss also describes an unfetched object. Demand
+            # positive evidence of complete history and no promisor settings.
+            shallow = _run_git(
+                [*common, "rev-parse", "--is-shallow-repository"],
+                _git_environment(remote=False),
+            )
+            # Include one mandatory key so "no match", malformed output and a
+            # failed config read cannot be confused with a complete repository.
+            settings = _run_git(
+                [*common, "config", "--name-only", "--get-regexp",
+                 r"^(core\.repositoryformatversion|extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"],
+                _git_environment(remote=False),
+            )
+            if (shallow != ("ok", b"false\n", b"")
+                    or settings != ("ok", b"core.repositoryformatversion\n", b"")):
+                object_status = "failed"
     finally:
         try:
             os.fchdir(previous_directory)
         finally:
             os.close(previous_directory)
     observation = {"observed_ref_digest": ref_value}
-    if object_status == "failed":
+    if object_status == "absent":
         return build_result(
             request, outcome="failed", reason_code="expected_object_absent",
             observation=observation,
@@ -385,6 +441,7 @@ def _local_result(request: object, repository_fd: Optional[int]):
         return build_result(
             request, outcome="unknown",
             reason_code="git_object_observation_" + (
+                "unavailable" if object_status == "failed" else
                 object_status if object_status != "ok" else "malformed"
             ),
             observation=observation,

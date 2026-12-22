@@ -299,6 +299,9 @@ class CodexAppServerAdapterTests(unittest.TestCase):
             process = real_popen(*args, **kwargs)
             command = args[0] if args else kwargs.get("args", ())
             if str(HARNESS) in command:
+                environment = kwargs.get("env") or os.environ
+                self.assertNotIn("GIT_ALLOW_PROTOCOL", environment)
+                self.assertNotIn("GIT_NO_LAZY_FETCH", environment)
                 observed_groups.append(os.getpgid(process.pid))
             return process
 

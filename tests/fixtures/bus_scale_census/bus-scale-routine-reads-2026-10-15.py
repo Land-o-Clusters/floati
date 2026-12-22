@@ -494,7 +494,7 @@ def _prepare_replay(root, workspace):
 
     def git(*query):
         return subprocess.run(fixed_git_command("/usr/bin/git", workspace, query),
-            env=fixed_git_environment("/usr/bin/git", local_only=True), check=True,
+            env=fixed_git_environment("/usr/bin/git"), check=True,
             capture_output=True, timeout=15).stdout.decode("ascii").splitlines()
 
     before, = git("rev-parse", "HEAD")

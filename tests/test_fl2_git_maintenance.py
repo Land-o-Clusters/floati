@@ -539,7 +539,8 @@ class ProductGitMaintenanceTests(unittest.TestCase):
                             node.args[1], "_git_environment(remote=True)"))
                     else:
                         self.assertEqual(prefix, tokens[:len(prefix)])
-        self.assertEqual(3, count)
+        # Capability, existence, ref, object, two completeness probes and remote advertisement.
+        self.assertEqual(7, count)
         self.assertEqual(1, remote_count)
 
     def test_product_git_prefix_overrides_hostile_local_config(self):

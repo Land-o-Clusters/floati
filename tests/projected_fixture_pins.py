@@ -18,8 +18,21 @@ from tests.export_inventory import export_policy_is_present
 ROOT = Path(__file__).resolve().parents[1]
 PINS_RELATIVE = "tests/fixtures/projected-fixture-pins.v0.json"
 SOURCE_FIXTURE_DIGESTS = {
+    "tests/fixtures/bus-scale-census/ssh-qualification-contract.v0.json":
+        "68816bc3233590cdcfc0ee1185e5427798c412f2a0a7c285df7b96bb7932528b",
     "tests/fixtures/bus-scale-census/attended-pairing-contract.v0.json":
         "f0754d52e0786d434c16c61edac9fcb04ca5be8b9956bf45604c6fa750afe60a",
+    "tests/fixtures/bus-scale-census/node-questions-contract.v0.json":
+        "4f2e2389867b82bd28ebba58c0c5415fa92f19c12e0ec67caf3593bea2de0afe",
+    "tests/fixtures/bus-scale-census/installed-listener-contract.v0.json":
+        "fad6b41c2e9dbfee6615583732d6d738e99bcc417a5942538d3305570852208f",
+    "tests/fixtures/bus-scale-census/installed-pairing-contract.v0.json":
+        "430229a0b1c6b01c895a576e85273134f15a5b35d667557f680d8c4bc1ec5660",
+    "tests/fixtures/bus-scale-census/net-cross-prune-contract.v0.json":
+        "cdc305437091d070a678d401dd154857a32be7a0c4375c368a25ac517ae25857",
+    # The reviewed status amendment (wave-3 composition, OPUS-RULED): status keys projected on read.
+    "tests/fixtures/bus-scale-census/status-live-read-amendment.v0.json":
+        "cfa0b8ed80761496ec0b6a22c648523cee76c8644508e704fcc8d1dc3b34871a",
     "tests/fixtures/bus-scale-census/native-command-contract-dca44932.json":
         "cf70f08cec6725a53cb58066833495fa68a4b68e16c81bf5b0507b9b2f31889b",
     "tests/fixtures/bus-scale-census/native-command-contract-1f2f40f6.json":

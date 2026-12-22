@@ -4,6 +4,7 @@ The undocumented 2.1.309 Unix protocol accepts newline JSON without auth or
 ``from``. EOF has no delivery meaning. No listener or credential is created.
 """
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import math
@@ -333,7 +334,13 @@ def _ring(state):
         connection.settimeout(0.5)
         connection.connect(state["socket"])
         connection.sendall((json.dumps(body, separators=(",", ":")) + "\n").encode())
-        connection.shutdown(socket.SHUT_WR)
+        try:
+            connection.shutdown(socket.SHUT_WR)
+        except OSError as exc:
+            # The inbox already closed, so there is no input left to end: Darwin
+            # reports ENOTCONN, Linux returns 0. Confirmation is observed separately.
+            if exc.errno != errno.ENOTCONN:
+                raise
 
 
 def notify_send(root, message, *, clock=time.monotonic, wait=None):

@@ -3,9 +3,17 @@
 import copy
 import hashlib
 import importlib
+import io
 import json
+import runpy
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
+
+from tests.temp_roots import REAL_TEMP_ROOT
 
 try:
     planner = importlib.import_module("scripts.parallel_plan")
@@ -44,6 +52,144 @@ def receipt(assignment):
         "fixture_blocked_ids": [], "tests_run": len(ids), "successful": True,
         "duration_seconds": 0.1, "status": "complete",
     }
+
+
+class HostedShardVerifierTests(unittest.TestCase):
+    """Use real plan and worker reconciliation with one file per shard."""
+
+    width = 14
+    head = "a" * 40
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT)
+        self.addCleanup(directory.cleanup)
+        self.paths = [Path(directory.name) / str(i) / "final.json" for i in range(1, self.width + 1)]
+        for path in self.paths:
+            path.parent.mkdir()
+        self.full = {"ids": [], "units": [], "membership": {}, "source": {"head": self.head},
+                     "interpreter": {"version": "3.12.13 (main)", "implementation": "cpython"}}
+        for i in range(2 * self.width):
+            cls = f"m.C{i}"
+            ids = [cls + ".a", cls + ".b"]
+            self.full["ids"].extend(ids)
+            self.full["units"].append({"key": cls, "classes": [cls], "ids": ids, "serial_reason": None})
+            for item in ids:
+                self.full["membership"][item] = {"class": cls, "module": "m", "origin": "m"}
+        self.full["population_digest"] = planner._population_digest(self.full["ids"])
+        self.keys = planner.shard_unit_keys(self.full, self.width)
+        self.rows = [self.report(i, planner.shard_census(self.full, keys))
+                     for i, keys in enumerate(self.keys, 1)]
+
+    def report(self, index, part):
+        plan = planner.make_plan(part, 2)
+        results = [dict(receipt(a), population_digest=part["population_digest"],
+                        source=part["source"], interpreter=part["interpreter"])
+                   for a in plan["assignments"]]
+        return copy.deepcopy({
+            "shard": {"index": index, "count": self.width, "population_ids": self.full["ids"],
+                      "population_digest": self.full["population_digest"]},
+            "source": part["source"], "interpreter": part["interpreter"], "census": part,
+            "plan": plan, "results": results, "aggregate": planner.reconcile(part, plan, results),
+            "status": "complete", "successful": True, "wall_seconds": 1, "cleanup": {"successful": True},
+        })
+
+    def verify(self, *flags, error=None):
+        for path, row in zip(self.paths, self.rows):
+            path.write_text(json.dumps(row), encoding="utf-8")
+        script = Path(__file__).resolve().parents[1] / "scripts/verify-ci-shards.py"
+        argv = [str(script), "--shards", str(self.width), "--head", self.head,
+                *flags, *map(str, self.paths)]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(sys.modules, parallel_plan=planner), mock.patch.object(sys, "argv", argv),\
+                redirect_stdout(out), redirect_stderr(err):
+            main = runpy.run_path(str(script))["main"]
+            code = main()
+        if error:
+            self.assertEqual(1, code)
+            self.assertIn(error, err.getvalue())
+        else:
+            verdict = json.loads(out.getvalue())
+            self.assertEqual(0 if verdict["successful"] else 1, code)
+            self.assertEqual(len(self.full["ids"]), verdict["population_count"])
+            return verdict["successful"]
+
+    def planned(self):
+        for row in self.rows:
+            row.update(status="planned", results=[])
+            del row["aggregate"]
+
+    def test_each_id_once_from_plan_through_physical_callbacks(self):
+        for field in ("selected_ids", "started_ids", "stopped_ids"):
+            self.assertCountEqual(self.full["ids"], [item for row in self.rows for item in row["aggregate"][field]])
+        self.assertTrue(self.verify())
+        self.planned()
+        self.assertTrue(self.verify("--plan-only"))
+
+    def test_last_result_missing_with_all_files_present(self):
+        self.rows[-1]["results"].clear()
+        self.verify(error="missing result")
+
+    def test_duplicate_physical_unit_in_two_locally_valid_shards(self):
+        keys = self.keys[-1] + self.keys[0][:1]
+        self.rows[-1] = self.report(self.width, planner.shard_census(self.full, keys))
+        self.verify(error="duplicate selected shard ID")
+
+    def test_consistent_shards_from_another_commit_refuse(self):
+        self.assertTrue(self.verify())
+        # Keep all 14 receipts intact and change only the requested --head.
+        self.head = "b" * 40
+        self.verify(error="unexpected source commit")
+
+    def test_wrong_commit_or_interpreter_at_each_boundary(self):
+        for field, value in (("source", {"head": "b" * 40}),
+                             ("interpreter", {"version": "3.13.18 (main)", "implementation": "cpython"})):
+            row = self.rows[-1]
+            for name, target in (("report", row), ("discovery", row["census"]), ("worker", row["results"][0])):
+                with self.subTest(field=field, boundary=name), mock.patch.dict(target, {field: value}):
+                    self.verify(error=field)
+            with self.subTest(field=field, boundary="whole shard"), mock.patch.dict(row[field], value):
+                self.verify(error=field)
+
+    def test_expected_version_including_a_whole_foreign_matrix(self):
+        self.assertTrue(self.verify("--python-version", "3.12"))
+        self.assertTrue(self.verify("--python-version", "3.12.13"))
+        for version in ("3.1", "3.12.1", "3.13.18"):
+            with self.subTest(version=version):
+                self.verify("--python-version", version, error="interpreter")
+
+    def test_failed_worker_despite_complete_union(self):
+        row = self.rows[-1]
+        result = row["results"][0]
+        result["events"][0]["kind"] = "failure"
+        result["successful"] = row["successful"] = False
+        row["aggregate"] = planner.reconcile(row["census"], row["plan"], row["results"])
+        self.assertFalse(self.verify())
+
+    def test_cleanup_failure(self):
+        self.rows[-1]["cleanup"]["successful"] = False
+        self.verify(error="cleanup")
+
+    def test_plan_only_checks_assignments_even_when_census_union_is_complete(self):
+        self.planned()
+        self.rows[-1]["plan"]["assignments"][0]["ids"].append(self.full["ids"][0])
+        self.verify("--plan-only", error="foreign assignment ID")
+
+    def test_split_fixture_despite_disjoint_ids_and_local_success(self):
+        first, last = (copy.deepcopy(self.rows[i]["census"]) for i in (0, -1))
+        unit = first["units"][0]
+        moved = unit["ids"].pop()
+        first["ids"].remove(moved)
+        last["ids"].append(moved)
+        last["membership"][moved] = first["membership"].pop(moved)
+        last["units"].append(dict(unit, ids=[moved]))
+        for part in (first, last):
+            part["population_digest"] = planner._population_digest(part["ids"])
+        self.rows[0] = self.report(1, first)
+        for key in (unit["key"], "renamed"):
+            with self.subTest(key=key):
+                last["units"][-1]["key"] = key
+                self.rows[-1] = self.report(self.width, last)
+                self.verify(error="split fixture")
 
 
 class ParallelPlanTests(unittest.TestCase):

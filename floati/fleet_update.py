@@ -852,7 +852,7 @@ def _require_detached_source(source: Path, git: str, expected_sha: str) -> None:
         raise ProtocolRefusal("fleet_update_source_sha_invalid", "explicit Git could not verify detached target source") from exc
     if head.returncode != 0 or head.stdout.strip() != expected_sha:
         raise ProtocolRefusal("fleet_update_source_sha_invalid", "target source HEAD does not equal the planned SHA")
-    if attached.returncode == 0:
+    if attached.returncode != 1:
         raise ProtocolRefusal("fleet_update_source_sha_invalid", "target source must be detached at the planned SHA")
     if dirty.returncode != 0 or dirty.stdout:
         raise ProtocolRefusal("fleet_update_source_sha_invalid", "target source must be clean at the planned SHA")

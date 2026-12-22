@@ -11,7 +11,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Mapping, Optional
+from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional
 
 from .errors import IntegrityFailure, ProtocolRefusal
 from .ids import uuid7_hex
@@ -946,6 +946,15 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             code, detail, remedy=remedy
         )
 
+    record, kind, chain = _record_envelope(record, allowed_kinds, refuse)
+    return _validate_record_kind(record, kind, chain, expected_tenant, integrity, refuse)
+
+
+def _record_envelope(
+    record: Any,
+    allowed_kinds: FrozenSet[str],
+    refuse: Callable[..., None],
+) -> tuple[Dict[str, Any], str, Optional[Dict[str, object]]]:
     if not isinstance(record, dict):
         refuse("record_not_object", "each durable record must be an object")
     chain_fields = frozenset({"seq", "prev"})
@@ -970,6 +979,17 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
     kind = record.get("kind")
     if not isinstance(kind, str) or kind not in allowed_kinds or kind not in _SPECS:
         refuse("record_kind_invalid", "record kind is not permitted by this ledger")
+    return record, kind, chain
+
+
+def _validate_record_kind(
+    record: Dict[str, Any],
+    kind: str,
+    chain: Optional[Dict[str, object]],
+    expected_tenant: str,
+    integrity: bool,
+    refuse: Callable[..., None],
+) -> Dict[str, Any]:
     if kind in ADHOC_KINDS:
         validated = validate_adhoc_record(record, expected_tenant, refuse)
         if chain is not None:
@@ -990,6 +1010,35 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         return validate_work_link(record, expected_tenant, refuse)
     if kind in INBOUND_HOLD_KINDS:
         return validate_inbound_hold_record(record, expected_tenant, refuse)
+    prefix, version, normalized_version = _validate_record_fields(
+        record, kind, expected_tenant, refuse
+    )
+    record, normalized_version = _normalize_record_version(record, kind, normalized_version, refuse)
+    _validate_record_version(record, kind, version, normalized_version, chain, refuse)
+    if record["tenant_id"] != expected_tenant:
+        refuse("tenant_mismatch", "record tenant does not match the selected root")
+    if not _identifier(record["tenant_id"]):
+        refuse("tenant_invalid", "tenant identifier is invalid")
+    if not isinstance(record["id"], str) or re.fullmatch(re.escape(prefix) + _UUID7, record["id"]) is None:
+        refuse("record_id_invalid", "record id must use the kind's UUIDv7 prefix")
+    _timestamp_value(record["timestamp"], "timestamp", refuse)
+    _validate_shared_record_payload(record, kind, refuse)
+    checks = _RecordChecks(record, kind, normalized_version, integrity, expected_tenant, refuse)
+    validator_name = _RECORD_PAYLOAD_VALIDATORS.get(kind, _validate_remaining_record_payload.__name__)
+    globals()[validator_name](checks)
+    if kind in ASK_RECORD_KINDS:
+        _validate_ask_record(record, refuse, checks.ident, checks.integer)
+    if chain is not None:
+        record = dict(record, **chain)
+    return record
+
+
+def _validate_record_fields(
+    record: Dict[str, Any],
+    kind: str,
+    expected_tenant: str,
+    refuse: Callable[..., None],
+) -> tuple[str, object, Optional[int]]:
     prefix, fields = _SPECS[kind]
     # A later dispatch version can change its fields. The compatible reader
     # checks the stable envelope before projecting an unsupported-version row.
@@ -1102,6 +1151,15 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         valid_fields = actual_fields in (fields, fields | {"holder_pid", "process_start_epoch"})
     if not valid_fields:
         refuse("record_fields_invalid", f"{kind} fields do not match the exact record contract")
+    return prefix, version, normalized_version
+
+
+def _normalize_record_version(
+    record: Dict[str, Any],
+    kind: str,
+    normalized_version: Optional[int],
+    refuse: Callable[..., None],
+) -> tuple[Dict[str, Any], Optional[int]]:
     if kind in _V1_FIELDS and normalized_version == 1:
         normalized = dict(record, schema_version=1)
         integer_fields = []
@@ -1188,6 +1246,17 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             schema_version=normalized_version,
             epoch=normalized_epoch,
         )
+    return record, normalized_version
+
+
+def _validate_record_version(
+    record: Dict[str, Any],
+    kind: str,
+    version: object,
+    normalized_version: Optional[int],
+    chain: Optional[Dict[str, object]],
+    refuse: Callable[..., None],
+) -> None:
     version_stamp = record["schema_version"]
     is_v1_record = (
         isinstance(version_stamp, int)
@@ -1323,13 +1392,11 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         )
     ):
         refuse("schema_version_invalid", "schema_version must be integer zero")
-    if record["tenant_id"] != expected_tenant:
-        refuse("tenant_mismatch", "record tenant does not match the selected root")
-    if not _identifier(record["tenant_id"]):
-        refuse("tenant_invalid", "tenant identifier is invalid")
-    if not isinstance(record["id"], str) or re.fullmatch(re.escape(prefix) + _UUID7, record["id"]) is None:
-        refuse("record_id_invalid", "record id must use the kind's UUIDv7 prefix")
-    _timestamp_value(record["timestamp"], "timestamp", refuse)
+
+
+def _validate_shared_record_payload(
+    record: Dict[str, Any], kind: str, refuse: Callable[..., None],
+) -> None:
     if kind == "hold_receipt":
         HoldReceipt.validate_authoring(record, refuse)
     if kind in QUIET_KINDS:
@@ -1369,23 +1436,40 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         else:
             _record_ref(record["compensation_proposal_id"], "compensation-proposed-", "compensation_proposal_id", refuse); _effect_operation_id(record["compensation_operation_id"], "compensation_operation_id", refuse); _effect_evidence_ref(record["compensation_terminal_evidence_id"], "compensation_terminal_evidence_id", refuse); _timestamp_value(record["executed_at_testimony"], "executed_at_testimony", refuse)
 
-    def ident(field: str) -> None:
-        if not _identifier(record[field]):
-            refuse(
+
+@dataclass
+class _RecordChecks:
+    record: Dict[str, Any]
+    kind: str
+    normalized_version: Optional[int]
+    integrity: bool
+    expected_tenant: str
+    refuse: Callable[..., None]
+
+    def ident(self, field: str) -> None:
+        if not _identifier(self.record[field]):
+            self.refuse(
                 f"{field}_invalid",
                 f"{field} must be a bounded identifier",
                 "pass {0} as a bounded identifier matching [a-z0-9][a-z0-9_-]*".format(field),
             )
 
-    def integer(field: str, minimum: int, maximum: int) -> None:
-        value = record[field]
+    def integer(self, field: str, minimum: int, maximum: int) -> None:
+        value = self.record[field]
         if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value <= maximum:
-            refuse(
+            self.refuse(
                 f"{field}_invalid",
                 f"{field} is outside its v0 integer bounds",
                 "pass {0} as an integer within the bounds named in detail".format(field),
             )
 
+
+def _validate_sequencer_and_credential_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
     if kind == "sequencer_epoch":
         integer("epoch", 1, 2**63 - 1)
         ident("sequencer_id")
@@ -1435,7 +1519,16 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         _timestamp_value(
             record["revoked_at_testimony"], "revoked_at_testimony", refuse
         )
-    elif kind == "segment_opened":
+
+
+def _validate_segment_and_registry_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    integrity = checks.integrity
+    if kind == "segment_opened":
         integer("segment_number", 0, 2**63 - 1)
         integer("first_global_ordinal", 1, 2**63 - 1)
         integer("max_records", 1, 100000)
@@ -1462,10 +1555,6 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         ident("node_id")
         validate_role(record["role"], integrity=integrity)
         _enum(record["state"], {"active", "retired"}, "state", refuse)
-    elif kind == "registry_person_record":
-        ident("node_id")
-        if record["person"] is not None:
-            ident("person")
     elif kind == "node_lease":
         ident("node_id")
         if not isinstance(record["workspace"], str) or not Path(record["workspace"]).is_absolute():
@@ -1502,6 +1591,21 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                 continue
             if not isinstance(value, str) or model_pattern.fullmatch(value) is None:
                 refuse("model_invalid", f"{field} is not a bounded model identifier")
+
+
+def _validate_remaining_record_payload(checks: _RecordChecks) -> None:
+    """Keep payload checks whose families lack an accepted golden seed."""
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    normalized_version = checks.normalized_version
+    integrity = checks.integrity
+    if kind == "registry_person_record":
+        ident("node_id")
+        if record["person"] is not None:
+            ident("person")
     elif kind in {"fleet_update_started", "fleet_update_step", "fleet_update_completed"}:
         _sha256(record["plan_digest"], "plan_digest", refuse)
         ident("actor")
@@ -1865,7 +1969,259 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                 or set(move_keys) & set(unchanged_keys)
             ):
                 refuse("fleet_update_completion_invalid", "fleet update completion fields are invalid")
-    elif kind == "role_template_write_receipt":
+    elif kind == "lane_spawn_receipt":
+        ident("profile")
+        ident("node_id")
+        ident("actor")
+        integer("ordinal", 1, 1000000)
+        _enum(record["state"], {"complete", "spawn_incomplete"}, "state", refuse)
+        if record["failing_step"] is not None:
+            _enum(
+                record["failing_step"],
+                {"workspace", "registry"},
+                "failing_step",
+                refuse,
+            )
+        if record["state"] == "complete" and record["failing_step"] is not None:
+            refuse("lane_spawn_receipt_invalid", "complete spawn cannot name a failing step")
+        artifacts = record["artifacts"]
+        if not isinstance(artifacts, dict) or set(artifacts) != {
+            "workspace", "registry_entry_id", "role_record_id", "lease_id",
+            "committer_name", "committer_email",
+        }:
+            refuse("lane_spawn_artifacts_invalid", "spawn artifacts are malformed")
+        for field, value in artifacts.items():
+            if field == "lease_id" and value is None:
+                continue
+            _bounded_string(value, 1, 4096, "spawn artifact", refuse)
+        compensated = record["compensated"]
+        if (
+            not isinstance(compensated, list)
+            or len(compensated) > 8
+            or any(value not in {"workspace"} for value in compensated)
+        ):
+            refuse("lane_spawn_compensation_invalid", "spawn compensation is malformed")
+    elif kind == "journal_checkpoint_state":
+        ident("journal_id")
+        integer("through_seq", 1, 2**63 - 1)
+        integer("byte_length", 1, 64 * 1024 * 1024)
+        _sha256(record["head_sha256"], "head_sha256", refuse)
+        _sha256(record["checkpoint_sha256"], "checkpoint_sha256", refuse)
+    elif kind == "seat_migration_receipt":
+        if normalized_version != 1:
+            refuse("schema_version_invalid", "migration receipts require version one")
+        _identifier(record["node_id"]) or refuse("node_id_invalid", "node_id must be an identifier")
+        _identifier(record["coordinator"]) or refuse("node_id_invalid", "coordinator must be an identifier")
+        for field in ("workspace", "idempotency_key"):
+            _bounded_string(record[field], 1, 1024 if field == "workspace" else 128, field, refuse)
+        if _terminal_unsafe(record["workspace"]) or _terminal_unsafe(record["idempotency_key"]):
+            refuse("seat_migration_record_invalid", "migration identity is terminal-unsafe")
+        if not isinstance(record["coordinate_digest"], str) or re.fullmatch(r"[0-9a-f]{64}", record["coordinate_digest"]) is None:
+            refuse("seat_migration_record_invalid", "migration coordinate digest is invalid")
+        for field in ("declaration_created", "governance_created"):
+            if not isinstance(record[field], bool):
+                refuse("seat_migration_record_invalid", field + " must be a boolean")
+    elif kind == "mcp_integration_pin":
+        if (
+            not isinstance(record["integration_id"], str)
+            or not 1 <= len(record["integration_id"]) <= 256
+            or re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]*", record["integration_id"]
+            ) is None
+        ):
+            refuse(
+                "integration_id_invalid",
+                "integration_id must be a bounded MCP integration identifier",
+            )
+
+        command = record["server_command"]
+        if (
+            not isinstance(command, list)
+            or not 1 <= len(command) <= 128
+            or any(
+                not isinstance(argument, str)
+                or not 1 <= len(argument) <= 4096
+                or _terminal_unsafe(argument)
+                for argument in command
+            )
+            or not Path(command[0]).is_absolute()
+        ):
+            refuse(
+                "server_command_invalid",
+                "server_command must be bounded ordered argv with an absolute executable",
+            )
+
+        nullable_fields = frozenset({
+            "server_executable_digest", "server_config_digest",
+        })
+        for field in nullable_fields:
+            if record[field] is not None:
+                _sha256(record[field], field, refuse)
+        _enum(record["transport"], {"stdio", "local_socket"}, "transport", refuse)
+        _capability_set(
+            record["declared_capabilities"], "declared_capabilities", refuse
+        )
+
+        tools = record["tools"]
+        if not isinstance(tools, list) or len(tools) > 256:
+            refuse("tools_invalid", "tools must be a bounded sorted unique table")
+        names = []
+        for tool in tools:
+            if not isinstance(tool, dict) or set(tool) != {
+                "name", "schema_digest", "description_digest"
+            }:
+                refuse("tools_invalid", "tool pins require the exact closed fields")
+            name = tool["name"]
+            if (
+                not isinstance(name, str)
+                or not 1 <= len(name) <= 256
+                or _terminal_unsafe(name)
+            ):
+                refuse("tools_invalid", "tool names must be bounded safe strings")
+            for field in ("schema_digest", "description_digest"):
+                if (
+                    not isinstance(tool[field], str)
+                    or re.fullmatch(r"[0-9a-f]{64}", tool[field]) is None
+                ):
+                    refuse("tools_invalid", "tool pin digests must be lowercase SHA-256")
+            names.append(name)
+        if names != sorted(set(names)):
+            refuse("tools_invalid", "tool pins must be sorted and unique by name")
+
+        _enum(
+            record["network_posture"],
+            {"none", "pinned_server_only"},
+            "network_posture",
+            refuse,
+        )
+        _timestamp_value(record["first_seen"], "first_seen", refuse)
+        _timestamp_value(record["last_verified"], "last_verified", refuse)
+        _enum(record["pin_state"], {"pinned"}, "pin_state", refuse)
+
+        unknown = record["unknown_fields"]
+        if (
+            not isinstance(unknown, list)
+            or any(
+                not isinstance(field, str) or field not in nullable_fields
+                for field in unknown
+            )
+            or unknown != sorted(set(unknown))
+        ):
+            refuse(
+                "unknown_fields_invalid",
+                "unknown_fields must be a sorted unique subset of nullable pin fields",
+            )
+        for field in nullable_fields:
+            if record[field] is None and field not in unknown:
+                refuse(
+                    "mcp_pin_unknown_unnamed",
+                    f"null {field} must be named in unknown_fields",
+                )
+            if field in unknown and record[field] is not None:
+                refuse(
+                    "mcp_pin_unknown_contradicted",
+                    f"unknown field {field} must be null",
+                )
+    elif kind == "hook_burn_record":
+        # A burn record is testimony about ONE observed hook invocation. Every
+        # refusal here names the way a record could claim behaviour it never
+        # witnessed, or could carry the host it ran on into a durable artifact.
+        if (
+            not isinstance(record["release_id"], str)
+            or _HOOK_BURN_RELEASE.fullmatch(record["release_id"]) is None
+        ):
+            refuse(
+                "hook_burn_release_invalid",
+                "release_id must spell the package version the burn ran against",
+                remedy="record the version floati/__init__.py assigns in the tree that ran the burn",
+            )
+        _sha256(record["hook_command_sha256"], "hook_command_sha256", refuse)
+        group_index = _json_integer(record["hook_group_index"])
+        if group_index is None or not 0 <= group_index <= 1023:
+            refuse(
+                "hook_burn_hook_identity_invalid",
+                "hook_group_index must name the Stop array position that ran",
+                remedy="record the integer index of the executed Stop group",
+            )
+        shape = record["hooks_path_shape"]
+        if (
+            not isinstance(shape, str)
+            or _HOOK_BURN_PATH_SHAPE.fullmatch(shape) is None
+        ):
+            refuse(
+                "hook_burn_path_shape_hostful",
+                "hooks_path_shape must keep the path shape and lose the host prefix",
+                remedy="replace the host root with a <placeholder> segment before recording the path",
+            )
+        _enum(
+            record["invocation_source"],
+            HOOK_BURN_INVOCATION_SOURCES,
+            "invocation_source",
+            refuse,
+        )
+        exit_code = _json_integer(record["observed_exit_code"])
+        if exit_code is None or not 0 <= exit_code <= 255:
+            refuse(
+                "hook_burn_exit_code_invalid",
+                "observed_exit_code must be the status the invocation actually returned",
+                remedy="record the integer exit status the hook invocation returned",
+            )
+        effects = record["observed_effects"]
+        if (
+            not isinstance(effects, list)
+            or not 1 <= len(effects) <= 16
+            or any(effect not in HOOK_BURN_EFFECT_CLASSES for effect in effects)
+            or effects != sorted(set(effects))
+        ):
+            refuse(
+                "hook_burn_effects_invalid",
+                "observed_effects must be a sorted unique subset of the closed effect vocabulary",
+                remedy="derive the effect classes from the observed run rather than naming new ones",
+            )
+        unknown = record["unknown_fields"]
+        if (
+            not isinstance(unknown, list)
+            or any(
+                not isinstance(field, str) or field not in HOOK_BURN_NULLABLE_FIELDS
+                for field in unknown
+            )
+            or unknown != sorted(set(unknown))
+        ):
+            refuse(
+                "hook_burn_unknown_invalid",
+                "unknown_fields must be a sorted unique subset of nullable burn fields",
+                remedy="name only the nullable burn fields that were not measured",
+            )
+        for field in sorted(HOOK_BURN_NULLABLE_FIELDS):
+            if record[field] is None and field not in unknown:
+                refuse(
+                    "hook_burn_unknown_unnamed",
+                    f"null {field} must be named in unknown_fields",
+                    remedy=f"add {field} to unknown_fields or record its measured value",
+                )
+            if field in unknown and record[field] is not None:
+                refuse(
+                    "hook_burn_unknown_contradicted",
+                    f"unknown field {field} must be null",
+                    remedy=f"remove {field} from unknown_fields or clear its value",
+                )
+        if record["capture_sha256"] is None:
+            refuse(
+                "hook_burn_unwitnessed",
+                "a burn record without a capture digest is a declaration, not an observation",
+                remedy="capture the invocation's status, streams and touched paths and record their digest",
+            )
+        _sha256(record["capture_sha256"], "capture_sha256", refuse)
+
+
+def _validate_role_and_route_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    normalized_version = checks.normalized_version
+    if kind == "role_template_write_receipt":
         ident("role")
         _enum(record["operation"], {"new", "import", "edit"}, "operation", refuse)
         _enum(record["state"], {"prepared", "applied"}, "state", refuse)
@@ -1935,40 +2291,17 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             record["vacated_role_record_id"], "registry-role-", "vacated_role_record_id", refuse
         )
         _enum(record["state"], {"complete"}, "state", refuse)
-    elif kind == "lane_workspace_record":
+
+
+def _validate_lane_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    integrity = checks.integrity
+    if kind == "lane_workspace_record":
         _validate_lane_workspace_record(record, integrity=integrity)
-    elif kind == "lane_spawn_receipt":
-        ident("profile")
-        ident("node_id")
-        ident("actor")
-        integer("ordinal", 1, 1000000)
-        _enum(record["state"], {"complete", "spawn_incomplete"}, "state", refuse)
-        if record["failing_step"] is not None:
-            _enum(
-                record["failing_step"],
-                {"workspace", "registry"},
-                "failing_step",
-                refuse,
-            )
-        if record["state"] == "complete" and record["failing_step"] is not None:
-            refuse("lane_spawn_receipt_invalid", "complete spawn cannot name a failing step")
-        artifacts = record["artifacts"]
-        if not isinstance(artifacts, dict) or set(artifacts) != {
-            "workspace", "registry_entry_id", "role_record_id", "lease_id",
-            "committer_name", "committer_email",
-        }:
-            refuse("lane_spawn_artifacts_invalid", "spawn artifacts are malformed")
-        for field, value in artifacts.items():
-            if field == "lease_id" and value is None:
-                continue
-            _bounded_string(value, 1, 4096, "spawn artifact", refuse)
-        compensated = record["compensated"]
-        if (
-            not isinstance(compensated, list)
-            or len(compensated) > 8
-            or any(value not in {"workspace"} for value in compensated)
-        ):
-            refuse("lane_spawn_compensation_invalid", "spawn compensation is malformed")
     elif kind == "lane_teardown_receipt":
         ident("profile")
         ident("node_id")
@@ -1983,7 +2316,16 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                 or any(not isinstance(value, str) or not 1 <= len(value) <= 4096 for value in values)
             ):
                 refuse("lane_teardown_receipt_invalid", f"{field} testimony is malformed")
-    elif kind == "quota_receipt_record":
+
+
+def _validate_quota_and_tide_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    normalized_version = checks.normalized_version
+    if kind == "quota_receipt_record":
         ident("provider")
         _bounded_string(record["endpoint_id"], 1, 256, "endpoint_id", refuse)
         facts = record["facts"]
@@ -2098,7 +2440,17 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         _bounded_string(record["formula"], 1, 500, "formula", refuse)
         _repository_document(record["receipt_path"], refuse)
         _bounded_string(record["idempotency_key"], 1, 128, "idempotency_key", refuse)
-    elif kind == "native_dispatch_launcher_record":
+
+
+def _validate_message_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    integrity = checks.integrity
+    expected_tenant = checks.expected_tenant
+    if kind == "native_dispatch_launcher_record":
         from .native_dispatch_launcher import validate_native_launcher_sender
 
         ident("sender_node_id")
@@ -2269,13 +2621,15 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                 refuse("verification_reason_code_invalid", "unrunnable verification requires a reason")
         elif reason is not None or measurement is None:
             refuse("verification_outcome_invalid", "completed verification cannot carry an unrunnable reason")
-    elif kind == "journal_checkpoint_state":
-        ident("journal_id")
-        integer("through_seq", 1, 2**63 - 1)
-        integer("byte_length", 1, 64 * 1024 * 1024)
-        _sha256(record["head_sha256"], "head_sha256", refuse)
-        _sha256(record["checkpoint_sha256"], "checkpoint_sha256", refuse)
-    elif kind == "bus_epoch_recovery_receipt":
+
+
+def _validate_journal_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    if kind == "bus_epoch_recovery_receipt":
         ident("actor")
         _bounded_string(record["idempotency_key"], 1, 128, "idempotency_key", refuse)
         if not isinstance(record["request_id"], str) or re.fullmatch(_UUID7, record["request_id"]) is None:
@@ -2415,7 +2769,16 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                 "invalidated_followers_invalid",
                 "repair receipt must name the complete invalidated follower classes",
             )
-    elif kind == "message_retracted":
+
+
+def _validate_delivery_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    normalized_version = checks.normalized_version
+    if kind == "message_retracted":
         _record_ref(record["retracted_message_id"], "msg-", "retracted_message_id", refuse)
         _opaque_identifier(record["worker_session_id"], "worker_session_id", refuse)
         _enum(
@@ -2554,7 +2917,16 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                     _bounded_string(source["record_id"], 1, 512, "presenter_evidence.source.record_id", refuse)
                     if _terminal_unsafe(source["record_id"]):
                         refuse("presenter_evidence_invalid", "presenter evidence source receipt is terminal-unsafe")
-    elif kind == "wake_hold_receipt":
+
+
+def _validate_hold_and_presentation_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    normalized_version = checks.normalized_version
+    if kind == "wake_hold_receipt":
         if "selection_reason" in record and record["selection_reason"] != "holder_released":
             refuse("wake_hold_decision_digest_invalid", "release selection must name holder_released")
         if normalized_version == 4:
@@ -2649,7 +3021,16 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             refuse("schema_version_invalid", "readiness testimony requires version one")
         from .readiness_contract import validate_readiness_record
         validate_readiness_record(record, refuse)
-    elif kind == "seat_teardown_epoch_verification":
+
+
+def _validate_seat_receipts(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    normalized_version = checks.normalized_version
+    integrity = checks.integrity
+    expected_tenant = checks.expected_tenant
+    if kind == "seat_teardown_epoch_verification":
         _teardown_epoch_verification(record, refuse)
     elif kind == "epoch_carry_verification":
         _epoch_carry_verification(record, refuse)
@@ -2908,20 +3289,6 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                     refuse("seat_board_progress_invalid", "boarding cannot author ACTED for its newly drained batch")
             else:
                 refuse("seat_board_progress_invalid", "progress requires exact counted or unknown fields")
-    elif kind == "seat_migration_receipt":
-        if normalized_version != 1:
-            refuse("schema_version_invalid", "migration receipts require version one")
-        _identifier(record["node_id"]) or refuse("node_id_invalid", "node_id must be an identifier")
-        _identifier(record["coordinator"]) or refuse("node_id_invalid", "coordinator must be an identifier")
-        for field in ("workspace", "idempotency_key"):
-            _bounded_string(record[field], 1, 1024 if field == "workspace" else 128, field, refuse)
-        if _terminal_unsafe(record["workspace"]) or _terminal_unsafe(record["idempotency_key"]):
-            refuse("seat_migration_record_invalid", "migration identity is terminal-unsafe")
-        if not isinstance(record["coordinate_digest"], str) or re.fullmatch(r"[0-9a-f]{64}", record["coordinate_digest"]) is None:
-            refuse("seat_migration_record_invalid", "migration coordinate digest is invalid")
-        for field in ("declaration_created", "governance_created"):
-            if not isinstance(record[field], bool):
-                refuse("seat_migration_record_invalid", field + " must be a boolean")
     elif kind == "retired_home_disarm_receipt":
         if normalized_version != 1:
             refuse("schema_version_invalid", "disarm receipts require version one")
@@ -2962,7 +3329,15 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                     refuse("retired_home_disarm_record_invalid", field + " must be a sha256 hex digest")
             if (entry.get("before_sha256") is None) != (entry.get("after_sha256") is None):
                 refuse("retired_home_disarm_record_invalid", "byte digests stand or fall together")
-    elif kind == "wake_attempt_receipt":
+
+
+def _validate_waiter_receipts(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    if kind == "wake_attempt_receipt":
         ident("node_id")
         _opaque_identifier(record["acting_session_id"], "acting_session_id", refuse)
         if _terminal_unsafe(record["acting_session_id"]):
@@ -3128,7 +3503,16 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             if record["reason_code"] != "integrity_failure":
                 refuse("record_fields_invalid", "integrity diagnostics require an integrity failure exit")
             _wake_exit_integrity_failure(record["integrity_failure"], refuse)
-    elif kind == "confluence_grant":
+
+
+def _validate_wake_control_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    normalized_version = checks.normalized_version
+    if kind == "confluence_grant":
         _bounded_string(record["consumer"], 1, 64, "consumer", refuse)
         _enum(record["state"], {"granted", "revoked"}, "state", refuse)
         predecessor = record["predecessor_receipt_id"]
@@ -3292,7 +3676,15 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             refuse("provider_banner_invalid", "provider banner must be one Codex version line")
         _enum(record["reason"], {"recorded_path_vanished"}, "reason", refuse)
         _bounded_string(record["idempotency_key"], 1, 128, "idempotency_key", refuse)
-    elif kind == "timing_receipt":
+
+
+def _validate_timing_and_presence_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    if kind == "timing_receipt":
         _bounded_string(record["command"], 1, 64, "command", refuse)
         if "/" in record["command"] or "\\" in record["command"]:
             refuse("command_invalid", "timing command must be a verb path, not a filesystem path")
@@ -3355,7 +3747,14 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         ident("node_id")
         _enum(record["cause"], {"self_wake", "external_injection", "resurrection"}, "cause", refuse)
         integer("context_bytes", 0, 65536); integer("wake_count", 1, 1000000)
-    elif kind == "seat_execution":
+
+
+def _validate_seat_execution_record(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    if kind == "seat_execution":
         if record["schema_version"] != 1:
             refuse("schema_version_invalid", "execution testimony requires schema version one")
         ident("node_id")
@@ -3504,7 +3903,15 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             refuse("seat_execution_envelope_invalid", "notice must name a native message ID")
         if not host_source and (record["event"] == "running") != (record["code"] is None):
             refuse("seat_execution_code_invalid", "only running testimony has no cause code")
-    elif kind == "work_item":
+
+
+def _validate_work_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    if kind == "work_item":
         if record["schema_version"] == 2:
             from .adhoc_workspace import validate_borrowed_binding
             try:
@@ -3683,7 +4090,15 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                 _sha256(artifact["sha256"], "artifact_digest", refuse)
             if paths != sorted(set(paths)):
                 refuse("handoff_artifacts_invalid", "bound artifact paths must be sorted and unique")
-    elif kind == "capability":
+
+
+def _validate_authority_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    if kind == "capability":
         ident("node_id")
         _capability(record["capability"], refuse)
         _enum(record["mode"], {"unavailable", "read_only", "read_write"}, "capability_mode", refuse)
@@ -3744,7 +4159,15 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             _bounded_string(record["reason_code"], 1, 128, "reason_code", refuse)
         if record["schema_version"] == 1:
             _sha256(record["exact_action_digest"], "exact_action_digest", refuse)
-    elif kind == "worker_receipt":
+
+
+def _validate_worker_and_session_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    if kind == "worker_receipt":
         if not isinstance(record["session_id"], str) or re.fullmatch("worker-" + _UUID7, record["session_id"]) is None:
             refuse("session_id_invalid", "session_id must use the worker UUIDv7 prefix")
         if not isinstance(record["work_item_id"], str) or re.fullmatch("work-" + _UUID7, record["work_item_id"]) is None:
@@ -3781,7 +4204,15 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         integer("lease_epoch", 1, 2**63 - 1)
         if not isinstance(record["adoption_id"], str) or re.fullmatch("adoption-" + _UUID7, record["adoption_id"]) is None:
             refuse("adoption_id_invalid", "adoption_id must use the adoption UUIDv7 prefix")
-    elif kind == "bridge_consent":
+
+
+def _validate_bridge_and_gateway_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    if kind == "bridge_consent":
         ident("peer_tenant_id"); ident("actor")
         if record["peer_tenant_id"] == record["tenant_id"]:
             refuse("bridge_same_root", "bridge consent peer must be a different tenant")
@@ -3872,7 +4303,14 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             for item in scope:
                 _repository_document(item, refuse)
             _enum(record["state"], {"forwarded_unresolved"}, "state", refuse)
-    elif kind == "task_contract":
+
+
+def _validate_spawn_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    integer = checks.integer
+    if kind == "task_contract":
         _run_record_binding(record, refuse)
         _bounded_string(record["objective"], 1, 4096, "objective", refuse)
         _contract_string_list(record["non_goals"], "non_goals", 1, 64, refuse); _avoid_areas(record["areas_to_avoid"], refuse)
@@ -3976,108 +4414,13 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             integer("authority_epoch", 1, 2**63 - 1)
             _record_ref(record["capability_record_id"], "capability-", "capability_record_id", refuse)
         _timestamp_value(record["aborted_at_testimony"], "aborted_at_testimony", refuse)
-    elif kind == "mcp_integration_pin":
-        if (
-            not isinstance(record["integration_id"], str)
-            or not 1 <= len(record["integration_id"]) <= 256
-            or re.fullmatch(
-                r"[A-Za-z0-9][A-Za-z0-9._-]*", record["integration_id"]
-            ) is None
-        ):
-            refuse(
-                "integration_id_invalid",
-                "integration_id must be a bounded MCP integration identifier",
-            )
 
-        command = record["server_command"]
-        if (
-            not isinstance(command, list)
-            or not 1 <= len(command) <= 128
-            or any(
-                not isinstance(argument, str)
-                or not 1 <= len(argument) <= 4096
-                or _terminal_unsafe(argument)
-                for argument in command
-            )
-            or not Path(command[0]).is_absolute()
-        ):
-            refuse(
-                "server_command_invalid",
-                "server_command must be bounded ordered argv with an absolute executable",
-            )
 
-        nullable_fields = frozenset({
-            "server_executable_digest", "server_config_digest",
-        })
-        for field in nullable_fields:
-            if record[field] is not None:
-                _sha256(record[field], field, refuse)
-        _enum(record["transport"], {"stdio", "local_socket"}, "transport", refuse)
-        _capability_set(
-            record["declared_capabilities"], "declared_capabilities", refuse
-        )
-
-        tools = record["tools"]
-        if not isinstance(tools, list) or len(tools) > 256:
-            refuse("tools_invalid", "tools must be a bounded sorted unique table")
-        names = []
-        for tool in tools:
-            if not isinstance(tool, dict) or set(tool) != {
-                "name", "schema_digest", "description_digest"
-            }:
-                refuse("tools_invalid", "tool pins require the exact closed fields")
-            name = tool["name"]
-            if (
-                not isinstance(name, str)
-                or not 1 <= len(name) <= 256
-                or _terminal_unsafe(name)
-            ):
-                refuse("tools_invalid", "tool names must be bounded safe strings")
-            for field in ("schema_digest", "description_digest"):
-                if (
-                    not isinstance(tool[field], str)
-                    or re.fullmatch(r"[0-9a-f]{64}", tool[field]) is None
-                ):
-                    refuse("tools_invalid", "tool pin digests must be lowercase SHA-256")
-            names.append(name)
-        if names != sorted(set(names)):
-            refuse("tools_invalid", "tool pins must be sorted and unique by name")
-
-        _enum(
-            record["network_posture"],
-            {"none", "pinned_server_only"},
-            "network_posture",
-            refuse,
-        )
-        _timestamp_value(record["first_seen"], "first_seen", refuse)
-        _timestamp_value(record["last_verified"], "last_verified", refuse)
-        _enum(record["pin_state"], {"pinned"}, "pin_state", refuse)
-
-        unknown = record["unknown_fields"]
-        if (
-            not isinstance(unknown, list)
-            or any(
-                not isinstance(field, str) or field not in nullable_fields
-                for field in unknown
-            )
-            or unknown != sorted(set(unknown))
-        ):
-            refuse(
-                "unknown_fields_invalid",
-                "unknown_fields must be a sorted unique subset of nullable pin fields",
-            )
-        for field in nullable_fields:
-            if record[field] is None and field not in unknown:
-                refuse(
-                    "mcp_pin_unknown_unnamed",
-                    f"null {field} must be named in unknown_fields",
-                )
-            if field in unknown and record[field] is not None:
-                refuse(
-                    "mcp_pin_unknown_contradicted",
-                    f"unknown field {field} must be null",
-                )
-    elif kind == "run_environment_observed":
+def _validate_run_facts(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    if kind == "run_environment_observed":
         _run_id(record["run_id"], refuse)
         _run_item_id(record["item_id"], "item_id", refuse)
         _attempt_id(record["attempt_id"], "attempt_id", refuse)
@@ -4115,96 +4458,6 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                 refuse("run_environment_unknown_invalid", "each absent observation must be named exactly once")
             if record[field] is not None and field not in self_reported:
                 refuse("run_environment_provenance_missing", "each observed value must name its provenance")
-    elif kind == "hook_burn_record":
-        # A burn record is testimony about ONE observed hook invocation. Every
-        # refusal here names the way a record could claim behaviour it never
-        # witnessed, or could carry the host it ran on into a durable artifact.
-        if (
-            not isinstance(record["release_id"], str)
-            or _HOOK_BURN_RELEASE.fullmatch(record["release_id"]) is None
-        ):
-            refuse(
-                "hook_burn_release_invalid",
-                "release_id must spell the package version the burn ran against",
-                remedy="record the version floati/__init__.py assigns in the tree that ran the burn",
-            )
-        _sha256(record["hook_command_sha256"], "hook_command_sha256", refuse)
-        group_index = _json_integer(record["hook_group_index"])
-        if group_index is None or not 0 <= group_index <= 1023:
-            refuse(
-                "hook_burn_hook_identity_invalid",
-                "hook_group_index must name the Stop array position that ran",
-                remedy="record the integer index of the executed Stop group",
-            )
-        shape = record["hooks_path_shape"]
-        if (
-            not isinstance(shape, str)
-            or _HOOK_BURN_PATH_SHAPE.fullmatch(shape) is None
-        ):
-            refuse(
-                "hook_burn_path_shape_hostful",
-                "hooks_path_shape must keep the path shape and lose the host prefix",
-                remedy="replace the host root with a <placeholder> segment before recording the path",
-            )
-        _enum(
-            record["invocation_source"],
-            HOOK_BURN_INVOCATION_SOURCES,
-            "invocation_source",
-            refuse,
-        )
-        exit_code = _json_integer(record["observed_exit_code"])
-        if exit_code is None or not 0 <= exit_code <= 255:
-            refuse(
-                "hook_burn_exit_code_invalid",
-                "observed_exit_code must be the status the invocation actually returned",
-                remedy="record the integer exit status the hook invocation returned",
-            )
-        effects = record["observed_effects"]
-        if (
-            not isinstance(effects, list)
-            or not 1 <= len(effects) <= 16
-            or any(effect not in HOOK_BURN_EFFECT_CLASSES for effect in effects)
-            or effects != sorted(set(effects))
-        ):
-            refuse(
-                "hook_burn_effects_invalid",
-                "observed_effects must be a sorted unique subset of the closed effect vocabulary",
-                remedy="derive the effect classes from the observed run rather than naming new ones",
-            )
-        unknown = record["unknown_fields"]
-        if (
-            not isinstance(unknown, list)
-            or any(
-                not isinstance(field, str) or field not in HOOK_BURN_NULLABLE_FIELDS
-                for field in unknown
-            )
-            or unknown != sorted(set(unknown))
-        ):
-            refuse(
-                "hook_burn_unknown_invalid",
-                "unknown_fields must be a sorted unique subset of nullable burn fields",
-                remedy="name only the nullable burn fields that were not measured",
-            )
-        for field in sorted(HOOK_BURN_NULLABLE_FIELDS):
-            if record[field] is None and field not in unknown:
-                refuse(
-                    "hook_burn_unknown_unnamed",
-                    f"null {field} must be named in unknown_fields",
-                    remedy=f"add {field} to unknown_fields or record its measured value",
-                )
-            if field in unknown and record[field] is not None:
-                refuse(
-                    "hook_burn_unknown_contradicted",
-                    f"unknown field {field} must be null",
-                    remedy=f"remove {field} from unknown_fields or clear its value",
-                )
-        if record["capture_sha256"] is None:
-            refuse(
-                "hook_burn_unwitnessed",
-                "a burn record without a capture digest is a declaration, not an observation",
-                remedy="capture the invocation's status, streams and touched paths and record their digest",
-            )
-        _sha256(record["capture_sha256"], "capture_sha256", refuse)
     elif kind == "run_manifest_fact":
         _attempt_id(record["attempt_id"], "attempt_id", refuse)
         _run_id(record["run_id"], refuse)
@@ -4386,7 +4639,14 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
                 "self_reported_fields_invalid",
                 "self_reported_fields must be a sorted unique subset of manifest fields",
             )
-    elif kind == "child_admitted":
+
+
+def _validate_child_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    integer = checks.integer
+    if kind == "child_admitted":
         _run_id(record["run_id"], refuse)
         _record_ref(record["spawn_group_id"], "spawn-group-created-", "spawn_group_id", refuse)
         _record_ref(record["plan_amendment_id"], "plan-amendment-", "plan_amendment_id", refuse)
@@ -4483,7 +4743,13 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         integer("authority_epoch", 1, 2**63 - 1)
         _record_ref(record["capability_record_id"], "capability-", "capability_record_id", refuse)
         _timestamp_value(record["decided_at_testimony"], "decided_at_testimony", refuse)
-    elif kind in THREAD_OBSERVATION_KINDS:
+
+
+def _validate_thread_and_decision_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    if kind in THREAD_OBSERVATION_KINDS:
         _thread_observation_record(record, refuse)
     elif kind == "decision_record":
         _decision_repository(record["repository"], refuse)
@@ -4507,7 +4773,16 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
         if record["supersedes"] is not None:
             _record_ref(record["supersedes"], "decision-", "supersedes", refuse)
         _decision_digest(record, refuse)
-    elif kind in ({"acceptance_receipt", "approval_consumed_for_resume", "attempt_suspended_for_approval", "run_created", "run_admission_bound", "run_policy_bound", "worker_pool_bound", "capability_set_bound", "dispatch_decision", "result_produced", "result_verified", "result_accepted", "run_terminal", "attempt_opened", "attempt_started", "attempt_terminal", "retry_scheduled", "retry_exhausted", "cancel_requested", "cancel_scope_resolved", "cancel_observed", "cancel_signal_sent", "cancel_terminal", "cancel_unconfirmed", "stale_attempt_evidence", "stale_evidence_adopted", "attempt_harness_session_bound", "supervisor_orphaned"} | TASK3_CANCELLATION_KINDS):
+
+
+def _validate_run_records(checks: _RecordChecks) -> None:
+    record = checks.record
+    kind = checks.kind
+    refuse = checks.refuse
+    ident = checks.ident
+    integer = checks.integer
+    normalized_version = checks.normalized_version
+    if kind in ({"acceptance_receipt", "approval_consumed_for_resume", "attempt_suspended_for_approval", "run_created", "run_admission_bound", "run_policy_bound", "worker_pool_bound", "capability_set_bound", "dispatch_decision", "result_produced", "result_verified", "result_accepted", "run_terminal", "attempt_opened", "attempt_started", "attempt_terminal", "retry_scheduled", "retry_exhausted", "cancel_requested", "cancel_scope_resolved", "cancel_observed", "cancel_signal_sent", "cancel_terminal", "cancel_unconfirmed", "stale_attempt_evidence", "stale_evidence_adopted", "attempt_harness_session_bound", "supervisor_orphaned"} | TASK3_CANCELLATION_KINDS):
         if not isinstance(record["run_id"], str) or re.fullmatch("run-" + _UUID7, record["run_id"]) is None:
             refuse("run_id_invalid", "run_id must use the run UUIDv7 prefix")
         if kind == "attempt_suspended_for_approval":
@@ -4762,60 +5037,6 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             _enum(record["orphan_class"], {"owner_loss", "unregister", "lease_abandonment"}, "orphan_class", refuse)
             ident("authority_subject"); integer("authority_epoch", 1, 2**63 - 1)
             _record_ref(record["capability_record_id"], "capability-", "capability_record_id", refuse)
-        elif kind in EFFECT_KINDS:
-            _effect_binding(record, refuse)
-            if kind == "effect_intent":
-                ident("requested_by")
-                _effect_approval_refs(record, refuse)
-                _timestamp_value(record["intended_at_testimony"], "intended_at_testimony", refuse)
-            elif kind == "effect_dispatched":
-                _record_ref(record["effect_intent_id"], "effect-intent-", "effect_intent_id", refuse)
-                _enum(record["dispatch_adapter"], EFFECT_DISPATCH_ADAPTERS, "dispatch_adapter", refuse)
-                _sha256(record["dispatch_evidence_digest"], "dispatch_evidence_digest", refuse)
-                _timestamp_value(record["dispatched_at_testimony"], "dispatched_at_testimony", refuse)
-            elif kind == "effect_acknowledged":
-                _record_ref(record["effect_intent_id"], "effect-intent-", "effect_intent_id", refuse)
-                _record_ref(record["effect_dispatched_id"], "effect-dispatched-", "effect_dispatched_id", refuse)
-                _sha256(record["acknowledgement_digest"], "acknowledgement_digest", refuse)
-                _timestamp_value(record["acknowledged_at_testimony"], "acknowledged_at_testimony", refuse)
-            elif kind == "effect_confirmed":
-                _effect_outcome_refs(record, refuse, acknowledgement=True)
-                _effect_confirmation(record["confirmation"], "confirmation", refuse)
-                _sha256(record["confirmation_evidence_digest"], "confirmation_evidence_digest", refuse)
-                _effect_budget_rows(record["measured_spend"], "measured_spend", refuse)
-                _timestamp_value(record["confirmed_at_testimony"], "confirmed_at_testimony", refuse)
-            elif kind in {"effect_failed", "effect_unknown"}:
-                _effect_outcome_refs(record, refuse, acknowledgement=False)
-                reasons = EFFECT_FAILURE_REASONS if kind == "effect_failed" else EFFECT_UNKNOWN_REASONS
-                _enum(record["reason_code"], reasons, "reason_code", refuse)
-                _sha256(record["failure_evidence_digest" if kind == "effect_failed" else "unknown_evidence_digest"], "failure_evidence_digest" if kind == "effect_failed" else "unknown_evidence_digest", refuse)
-                _enum(record["spend_status"], EFFECT_SPEND_STATUSES, "spend_status", refuse)
-                _effect_nullable_budget_rows(record["measured_spend"], "measured_spend", refuse)
-                _timestamp_value(record["failed_at_testimony" if kind == "effect_failed" else "unknown_at_testimony"], "failed_at_testimony" if kind == "effect_failed" else "unknown_at_testimony", refuse)
-            elif kind == "effect_reconciled":
-                _record_ref(record["effect_intent_id"], "effect-intent-", "effect_intent_id", refuse)
-                _effect_evidence_ref(record["prior_effect_evidence_id"], "prior_effect_evidence_id", refuse)
-                _enum(record["reconciled_outcome"], {"confirmed", "failed", "unknown"}, "reconciled_outcome", refuse)
-                _sha256(record["reconciliation_evidence_digest"], "reconciliation_evidence_digest", refuse)
-                _effect_nullable_confirmation(record["confirmation"], refuse)
-                _enum(record["spend_status"], EFFECT_SPEND_STATUSES, "spend_status", refuse)
-                _effect_nullable_budget_rows(record["measured_spend"], "measured_spend", refuse)
-                _timestamp_value(record["reconciled_at_testimony"], "reconciled_at_testimony", refuse)
-            elif kind == "compensation_proposed":
-                _record_ref(record["effect_intent_id"], "effect-intent-", "effect_intent_id", refuse)
-                _effect_evidence_ref(record["source_effect_evidence_id"], "source_effect_evidence_id", refuse)
-                _enum(record["reason_code"], EFFECT_COMPENSATION_REASONS, "reason_code", refuse)
-                _sha256(record["compensation_plan_digest"], "compensation_plan_digest", refuse)
-                _sha256(record["compensation_request_digest"], "compensation_request_digest", refuse)
-                _effect_operation_id(record["compensation_operation_id"], "compensation_operation_id", refuse)
-                _enum(record["compensation_risk_class"], {"low", "medium", "high", "critical"}, "compensation_risk_class", refuse)
-                _effect_approval_refs(record, refuse)
-                _timestamp_value(record["proposed_at_testimony"], "proposed_at_testimony", refuse)
-            else:
-                _record_ref(record["compensation_proposal_id"], "compensation-proposed-", "compensation_proposal_id", refuse)
-                _effect_operation_id(record["compensation_operation_id"], "compensation_operation_id", refuse)
-                _effect_evidence_ref(record["compensation_terminal_evidence_id"], "compensation_terminal_evidence_id", refuse)
-                _timestamp_value(record["executed_at_testimony"], "executed_at_testimony", refuse)
     if kind in {"attempt_opened", "attempt_started", "attempt_terminal", "retry_scheduled", "retry_exhausted"}:
         _run_item_id(record["item_id"], "item_id", refuse)
         if kind == "attempt_opened":
@@ -4869,11 +5090,177 @@ def validate_record(record: Any, expected_tenant: str, allowed_kinds: FrozenSet[
             _record_ref(record["attempt_terminal_id"], "attempt-terminal-", "attempt_terminal_id", refuse)
             integer("max_attempts", 1, 32)
             _enum(record["reason_code"], {"max_attempts"}, "reason_code", refuse)
-    if kind in ASK_RECORD_KINDS:
-        _validate_ask_record(record, refuse, ident, integer)
-    if chain is not None:
-        record = dict(record, **chain)
-    return record
+
+
+# The archive contract snapshots this routing table and each validator's code.
+_RECORD_PAYLOAD_VALIDATORS: Mapping[str, str] = {
+    **dict.fromkeys((
+        "credential_lease_consumed",
+        "credential_lease_granted",
+        "credential_lease_revoked",
+        "sequencer_epoch",
+    ), _validate_sequencer_and_credential_records.__name__),
+    **dict.fromkeys((
+        "node_lease",
+        "provider_switch_receipt",
+        "registry_entry",
+        "segment_opened",
+        "segment_sealed",
+    ), _validate_segment_and_registry_records.__name__),
+    **dict.fromkeys((
+        "declared_route_receipt",
+        "registry_role_record",
+        "registry_role_transfer",
+        "role_template_write_receipt",
+    ), _validate_role_and_route_records.__name__),
+    **dict.fromkeys(("lane_teardown_receipt", "lane_workspace_record",), _validate_lane_records.__name__),
+    **dict.fromkeys((
+        "quota_receipt_record",
+        "tide_policy_record",
+        "tide_receipt",
+        "tide_testimony_record",
+    ), _validate_quota_and_tide_records.__name__),
+    **dict.fromkeys((
+        "delivery_claim",
+        "message_envelope",
+        "native_dispatch_launcher_record",
+        "verification_receipt",
+    ), _validate_message_records.__name__),
+    **dict.fromkeys((
+        "bus_epoch_recovery_receipt",
+        "bus_epoch_roll_receipt",
+        "epoch_archive_removal",
+        "epoch_history_commit",
+        "ledger_repair_receipt",
+    ), _validate_journal_records.__name__),
+    **dict.fromkeys((
+        "ack_receipt",
+        "consumption_receipt",
+        "delivered_unpresented",
+        "delivery_receipt",
+        "denial_receipt",
+        "message_retracted",
+    ), _validate_delivery_records.__name__),
+    **dict.fromkeys((
+        "cursor_presentation_receipt",
+        "send_readiness_observation",
+        "stop_hold_receipt",
+        "wake_hold_receipt",
+    ), _validate_hold_and_presentation_records.__name__),
+    **dict.fromkeys((
+        "epoch_carry_verification",
+        "retired_home_disarm_receipt",
+        "seat_board_receipt",
+        "seat_teardown_epoch_verification",
+        "seat_teardown_receipt",
+    ), _validate_seat_receipts.__name__),
+    **dict.fromkeys((
+        "codex_wait_consent_receipt",
+        "codex_wait_exhaustion_receipt",
+        "codex_wait_session_receipt",
+        "prep_clear_receipt",
+        "wake_attempt_receipt",
+        "wake_waiter_exit_receipt",
+    ), _validate_waiter_receipts.__name__),
+    **dict.fromkeys((
+        "codex_binding_repair_receipt",
+        "confluence_grant",
+        "wake_control_receipt",
+        "wake_daemon_consent_receipt",
+        "wake_daemon_directory_ownership_record",
+        "wake_daemon_lifecycle_receipt",
+    ), _validate_wake_control_records.__name__),
+    **dict.fromkeys((
+        "authority_grant",
+        "liveness_presence",
+        "mutual_exclusion_hold",
+        "timing_receipt",
+        "wake_cause",
+    ), _validate_timing_and_presence_records.__name__),
+    **dict.fromkeys(("seat_execution",), _validate_seat_execution_record.__name__),
+    **dict.fromkeys((
+        "dispatch_close",
+        "dispatch_return",
+        "dispatch_revision",
+        "intake_snapshot",
+        "work_handoff_record",
+        "work_item",
+        "work_notification_record",
+        "work_transition",
+    ), _validate_work_records.__name__),
+    **dict.fromkeys((
+        "approval_decision",
+        "approval_request",
+        "capability",
+        "capability_grant",
+        "capability_revoked",
+    ), _validate_authority_records.__name__),
+    **dict.fromkeys(("session_adoption", "session_release", "worker_receipt", "worker_refusal",), _validate_worker_and_session_records.__name__),
+    **dict.fromkeys((
+        "bridge_consent",
+        "bridge_denial",
+        "bridge_forward",
+        "bridge_record",
+        "gateway_approval_forward",
+        "gateway_capability_declaration",
+        "gateway_session_ingress",
+    ), _validate_bridge_and_gateway_records.__name__),
+    **dict.fromkeys((
+        "attempt_spawn_policy_bound",
+        "plan_amendment",
+        "run_spawn_admission_enabled",
+        "spawn_group_aborted",
+        "spawn_group_created",
+        "task_contract",
+    ), _validate_spawn_records.__name__),
+    **dict.fromkeys(("run_environment_observed", "run_manifest_fact",), _validate_run_facts.__name__),
+    **dict.fromkeys((
+        "child_admitted",
+        "child_rejected",
+        "descendant_observation_closed",
+        "spawn_group_closed",
+        "spawn_late_result_disposition",
+        "untracked_descendant",
+    ), _validate_child_records.__name__),
+    **dict.fromkeys((
+        "decision_record",
+        "thread_attachment_detached",
+        "thread_attachment_registered",
+        "thread_observation_recorded",
+    ), _validate_thread_and_decision_records.__name__),
+    **dict.fromkeys((
+        "acceptance_receipt",
+        "approval_consumed_for_resume",
+        "attempt_cancelled_before_start",
+        "attempt_harness_session_bound",
+        "attempt_opened",
+        "attempt_started",
+        "attempt_suspended_for_approval",
+        "attempt_terminal",
+        "cancel_observed",
+        "cancel_requested",
+        "cancel_scope_resolved",
+        "cancel_signal_sent",
+        "cancel_terminal",
+        "cancel_unconfirmed",
+        "capability_set_bound",
+        "dispatch_decision",
+        "result_accepted",
+        "result_produced",
+        "result_verified",
+        "retry_exhausted",
+        "retry_scheduled",
+        "run_admission_bound",
+        "run_created",
+        "run_policy_bound",
+        "run_terminal",
+        "spawn_child_cancelled_without_attempt",
+        "stale_attempt_evidence",
+        "stale_evidence_adopted",
+        "supervisor_orphaned",
+        "worker_pool_bound",
+    ), _validate_run_records.__name__),
+}
 
 
 def is_known_record_kind(kind: object) -> bool:

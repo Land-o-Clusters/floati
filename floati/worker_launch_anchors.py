@@ -45,12 +45,20 @@ def _directory(root, *, create=False):
             except FileNotFoundError:
                 if not create or current not in {root.tenant_home / 'state', path}:
                     raise
-                os.mkdir(part, 0o700, dir_fd=parent)
+                try:
+                    os.mkdir(part, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    # Another runner may have won. Validate its directory below.
+                    pass
                 child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             os.close(parent)
             parent = child
-            if current in {root.tenant_home / 'state', path} and os.fstat(parent).st_uid != os.getuid():
-                raise OSError('worker anchor storage is not owned by the invoking user')
+            if current in {root.tenant_home / 'state', path}:
+                metadata = os.fstat(parent)
+                if metadata.st_uid != os.getuid():
+                    raise OSError('worker anchor storage is not owned by the invoking user')
+                if current == path and stat.S_IMODE(metadata.st_mode) != 0o700:
+                    raise OSError('worker anchor storage mode must be 0700')
         return parent
     except BaseException:
         os.close(parent)

@@ -7,7 +7,8 @@ either installed helper can be used to issue a production replacement.
 from __future__ import annotations
 
 from base64 import b64decode, b64encode
-from dataclasses import dataclass, field
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, fields
 from enum import Enum
 import fcntl
 from hashlib import sha256
@@ -18,10 +19,11 @@ import re
 import stat
 import subprocess
 import sys
-from threading import Lock, RLock
+from threading import Lock, RLock, local
 from typing import Protocol
 
-from .cross_anchor import OutstandingWrite
+from .cross_anchor import (Anchor, EnableCreate, Handoff, Narrowing, NarrowingHandoff, OutstandingWrite,
+                           QuotaMigration, QuotaMigrationPending)
 from .errors import ProtocolRefusal
 
 
@@ -65,14 +67,22 @@ def _verify_slot(slot):
 
 
 class _JournalSlot:
-    def __init__(self, store: KeyStore, slot: str):
+    """The journal's anchor or quota slot. A byte store carries values through the closed codec."""
+
+    def __init__(self, store: KeyStore, slot: str, *, codec: bool = False):
         self.store = store
         self.slot = slot
+        self.codec = codec
 
     def read(self):
         current = self.store.observe(self.slot)
         if current.outcome is ReadOutcome.PRESENT:
-            return current.value
+            if not self.codec:
+                return current.value
+            try:
+                return decode_store_value(current.value)
+            except ValueError:
+                raise OSError("independent store value is not a journal value") from None
         if current.outcome is ReadOutcome.CONFIRMED_ABSENT:
             return None
         if current.outcome is ReadOutcome.OUTSTANDING:
@@ -80,7 +90,69 @@ class _JournalSlot:
         raise OSError("independent store evidence is unavailable")
 
     def compare_and_set(self, expected, successor):
+        if self.codec:
+            expected, successor = (None if value is None else encode_store_value(value)
+                                   for value in (expected, successor))
         return self.store.replace(self.slot, expected, successor) is WriteOutcome.APPLIED
+
+
+_CODEC_TYPES = {kind.__name__: kind for kind in (
+    Anchor, EnableCreate, Handoff, Narrowing, NarrowingHandoff, QuotaMigration, QuotaMigrationPending)}
+_CODEC_LIMIT = 64 * 1024
+
+
+def _encode_part(value):
+    if value is None or isinstance(value, str) or type(value) is int:
+        return value
+    if type(value) is tuple:
+        return {"tuple": [_encode_part(item) for item in value]}
+    if type(value) is bytes:
+        return {"bytes": value.hex()}
+    if _CODEC_TYPES.get(type(value).__name__) is type(value):
+        body = {item.name: _encode_part(getattr(value, item.name)) for item in fields(value)}
+        return dict(body, **{"$": type(value).__name__})
+    raise ValueError("unsupported cross store value")
+
+
+def _decode_part(value):
+    if value is None or isinstance(value, str) or type(value) is int:
+        return value
+    if isinstance(value, dict):
+        if set(value) == {"tuple"} and isinstance(value["tuple"], list):
+            return tuple(_decode_part(item) for item in value["tuple"])
+        if set(value) == {"bytes"} and isinstance(value["bytes"], str) and re.fullmatch(
+                "(?:[0-9a-f]{2})*", value["bytes"]):
+            return bytes.fromhex(value["bytes"])
+        kind = _CODEC_TYPES.get(value.get("$"))
+        if kind is not None:
+            names = {item.name for item in fields(kind)}
+            if set(value) == names | {"$"}:
+                return kind(**{name: _decode_part(value[name]) for name in names})
+    raise ValueError("invalid cross store value")
+
+
+def encode_store_value(value) -> bytes:
+    """The one canonical byte form of a journal store value."""
+    if _CODEC_TYPES.get(type(value).__name__) is not type(value):
+        raise ValueError("unsupported cross store value")
+    payload = json.dumps(_encode_part(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(payload) > _CODEC_LIMIT:
+        raise ValueError("cross store value is too large")
+    return payload
+
+
+def decode_store_value(payload):
+    """Decode only the canonical form of a closed journal value; anything else is a ValueError."""
+    if type(payload) is not bytes or not 0 < len(payload) <= _CODEC_LIMIT:
+        raise ValueError("invalid cross store value")
+    try:
+        body = json.loads(payload)
+        value = _decode_part(body) if isinstance(body, dict) and "$" in body else None
+    except RecursionError:
+        raise ValueError("invalid cross store value") from None
+    if value is None or encode_store_value(value) != payload:
+        raise ValueError("invalid cross store value")
+    return value
 
 
 class FixtureStore:
@@ -185,21 +257,88 @@ def _decode(stdout):
     return Observation(ReadOutcome.PRESENT, value)
 
 
-def _unavailable():
-    return ProtocolRefusal("cross_key_store_unavailable", "The cross-machine key store is unavailable or unqualified.")
+def _unavailable(admission=None):
+    """One refusal code; `admission` names the failed condition for diagnostics, never for display."""
+    refusal = ProtocolRefusal("cross_key_store_unavailable",
+                              "The cross-machine key store is unavailable or unqualified.")
+    refusal.admission = admission
+    return refusal
+
+
+def _contract_ruling():
+    # The production gate. It stays closed until the architect's R8.2 contract
+    # ruling removes this refusal; no flag, setting or environment opens it.
+    raise _unavailable("contract_ruling_pending")
 
 
 _ABSENT = "absent"
 _KILLED = object()
+_DISPUTED = object()
+_TAG = 16  # Bytes of the non-reusable operation tag in front of every stored value.
+_STATE = re.compile(r"absent|[0-9a-f]{32}\Z")
+
+
+def _slot_file(slot, suffix):
+    return sha256(slot.encode("ascii")).hexdigest()[:32] + suffix
+
+
+def _fence_state(descriptor, name):
+    """(slot, state) of a valid fence record named `name`, else None."""
+    info = os.fstat(descriptor)
+    if not _private_file(info, 512):
+        return None
+    payload = os.pread(descriptor, 513, 0)
+    try:
+        record = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+    if (not isinstance(record, dict) or set(record) != {"version", "slot", "state"}
+            or type(record["version"]) is not int or record["version"] != 1
+            or not isinstance(record["slot"], str) or not _SLOT.fullmatch(record["slot"])
+            or _slot_file(record["slot"], ".fence") != name
+            or not isinstance(record["state"], str) or not _STATE.fullmatch(record["state"])
+            or json.dumps(record, sort_keys=True).encode("ascii") != payload):
+        return None
+    return record["slot"], record["state"]
+
+
+def _fence_file(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        return _fence_state(descriptor, path.name)
+    finally:
+        os.close(descriptor)
 
 
 class IntentDirectory:
-    """One root's private intent directory and its creation evidence."""
+    """One root's private intent directory and its creation evidence.
+
+    Besides live intents it holds one fence record per slot the adapter has
+    settled. A record whose state is absent guards nothing teardown keeps, so
+    retirement removes it with the directory; any other entry keeps it.
+    """
 
     def __init__(self, tenant_home):
+        self.home = tenant_home
         self.path = tenant_home / "cross-keystore"
         self.owner = tenant_home / "cross-keystore.owner"
         self.namespace = sha256(os.fsencode(tenant_home)).hexdigest()
+
+    def _retirable(self):
+        """Names of settled-absent fence records, or None if anything else is present."""
+        names = []
+        with os.scandir(self.path) as entries:
+            for entry in entries:
+                state = _fence_file(self.path / entry.name)
+                if not state or state[1] != _ABSENT:
+                    return None
+                names.append(entry.name)
+        return names
 
     def ensure(self):
         try:
@@ -249,7 +388,7 @@ class IntentDirectory:
         if directory is not None and (
             not _private_directory_info(directory)
             or (record["device"], record["inode"]) != (directory.st_dev, directory.st_ino)
-            or (empty and next(self.path.iterdir(), None) is not None)
+            or (empty and self._retirable() is None)
         ):
             return "disputed", None, None
         return "owned", directory, owner
@@ -267,6 +406,13 @@ class IntentDirectory:
         if directory is not None:
             if not os.path.samestat(directory, self.path.lstat()):
                 raise OSError("cross key-store intent directory changed")
+            retired = self._retirable()
+            if retired is None:
+                raise OSError("cross key-store intent directory holds unsettled entries")
+            for name in retired:
+                os.unlink(self.path / name)
+            if retired:
+                _sync_directory(self.path)
             self.path.rmdir()
             _sync_directory(self.path.parent)
         if not os.path.samestat(owner, self.owner.lstat()):
@@ -275,29 +421,41 @@ class IntentDirectory:
         _sync_directory(self.path.parent)
 
 
+class _MaintenanceGrant:
+    """Proof that this store holds the maintenance exclusion right now."""
+
+
 class _PlatformStore:
-    """Replacement that cannot take effect unobserved after its caller dies.
+    """Replacement whose late effects are always observed, after any caller or helper death.
 
-    Neither helper CLI can cancel or version-fence a request whose caller has
-    died, so the adapter orders the write instead:
+    Neither helper CLI can cancel or version-fence a request whose sender has
+    died, and neither offers a barrier for work a daemon has already queued.
+    So the adapter fences what it writes (R8.2, conditional replacement fence):
 
-    1. Before dispatch it durably records an intent naming the slot and keyed
-       digests, never the values, of the expected and successor bytes.
-    2. It holds an exclusive lock on that intent and hands the same open file
-       description to the helper. The caller's death cannot release the lock
-       while the helper lives. The helper runs in its own session, so a
-       terminal hangup cannot end it mid-request.
-    3. Every reader first recovers an intent. A held lock is an outstanding
-       writer and is reported as OUTSTANDING, never as a value. A free lock
-       means the helper has exited: a matching successor digest settles
-       forward, a matching expected digest settles back, and anything else
-       leaves the intent and the slot unknown.
+    1. Every stored value is a fresh 16-byte operation tag followed by the
+       value. A tag is never reused, so a physical value names its operation.
+    2. A per-slot fence record names the slot's settled state: the tag of the
+       last operation settled forward, or absent. A reader accepts a physical
+       state only when it equals that record. Without a record, absence is
+       absent and any present value is UNKNOWN.
+    3. Before dispatch, an intent records the slot, the expected state and the
+       successor state, never a value. It is locked and the same open file
+       description goes to the helper, so a live helper reads as OUTSTANDING.
+    4. A free intent settles forward only on the successor's tag, and back
+       only on the fence record's own state. Either way the record is updated
+       before the intent goes. A helper the adapter had to kill settles only
+       under the maintenance exclusion.
 
-    A helper this adapter had to kill is the one case where its request may
-    still be queued in the backend, so that intent can only settle forward.
+    A request that lands after its intent settled back therefore shows up as a
+    state the fence record does not name: UNKNOWN, never a value or absence.
+    The provenance marker is the one write outside the fence. It is a fixed,
+    write-once value that the adapter never removes, so landing late can only
+    make an established root read as established.
     """
 
     timeout = 10
+    # No qualified mode in which the protected issue cannot prompt (SURFACE-20).
+    noninteractive = None
 
     def __init__(self, root, helper):
         self.helper = helper
@@ -305,11 +463,145 @@ class _PlatformStore:
         self.namespace = self.intent_directory.namespace
         self.intents = self.intent_directory.path
         self.environment = {"HOME": str(Path.home()), "LC_ALL": "C", "PATH": "/usr/bin:/bin"}
+        self.anchor = _JournalSlot(self, "anchor", codec=True)
+        self.quota = _JournalSlot(self, "quota-migration", codec=True)
+        self._held = local()
+        self._grant = None
 
-    def qualified(self):
-        # R8.2 requires ordering through backend completion after caller death.
-        # Neither CLI exposes a qualified operation/version fence on this build.
-        raise _unavailable()
+    # -- admission ------------------------------------------------------------
+
+    def admit(self, *, maintenance=False):
+        """Refuse unless the helper, the root's provenance and its intents are qualified."""
+        if not _trusted_helper(self.helper):
+            raise _unavailable("helper_unqualified")
+        try:
+            owned = self.intent_directory._identity()[0]
+            names = [entry.name for entry in os.scandir(self.intents)] if (
+                owned == "owned" and self.intents.is_dir()) else []
+            fences = [_fence_file(self.intents / name) for name in names if name.endswith(".fence")]
+        except OSError:
+            owned, names, fences = "disputed", [], []
+        # A foreign owner record or a fence record the adapter did not write
+        # cannot be repaired, so maintenance refuses them too.
+        if owned == "disputed" or not all(fences):
+            raise _unavailable("provenance_disputed")
+        # An open, killed, corrupt or unexplained entry: only maintenance proceeds.
+        if not maintenance and any(not name.endswith(".fence") for name in names):
+            raise _unavailable("intent_unsettled")
+        if self.noninteractive is None:
+            raise _unavailable("noninteractive_unqualified")
+
+    def qualified(self, *, maintenance=False):
+        self.admit(maintenance=maintenance)
+        _contract_ruling()
+        return self
+
+    # -- exclusion, maintenance and provenance -----------------------------
+
+    @contextmanager
+    def _exclusion(self, *, blocking):
+        depth = getattr(self._held, "depth", 0)
+        if depth:
+            self._held.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._held.depth = depth
+            return
+        # The lock is on the root's own directory, which every validated root
+        # already has, so taking it creates nothing: readers stay side-effect free.
+        home = self.intent_directory.home
+        descriptor = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            if (not os.path.samestat(os.fstat(descriptor), home.lstat())
+                    or self.intent_directory._identity()[0] not in ("owned", "safe_absent")):
+                raise OSError("cross key-store root or intent directory changed")
+            self._held.depth = 1
+            try:
+                yield
+            finally:
+                self._held.depth = 0
+        finally:
+            os.close(descriptor)
+
+    def exclude(self, root):
+        """The root's stable exclusion, outside the journal restore set. It never writes."""
+        if root.tenant_home != self.intent_directory.home:
+            raise OSError("cross key-store exclusion names another root")
+        return self._exclusion(blocking=True)
+
+    @contextmanager
+    def maintenance(self):
+        """The authorized maintenance exclusion. Only its live grant can repair an intent."""
+        stack = ExitStack()
+        try:
+            stack.enter_context(self._exclusion(blocking=False))
+        except BlockingIOError:
+            stack.close()
+            raise _unavailable("maintenance_exclusion_held") from None
+        except OSError:
+            stack.close()
+            raise _unavailable("provenance_disputed") from None
+        with stack:
+            self._grant = _MaintenanceGrant()
+            try:
+                yield self._grant
+            finally:
+                self._grant = None
+
+    def intent_slots(self):
+        """Slots with a readable intent. An unreadable one stays where it is."""
+        slots = []
+        try:
+            entries = sorted(os.scandir(self.intents), key=lambda entry: entry.name)
+        except FileNotFoundError:
+            return slots
+        for entry in entries:
+            if not entry.name.endswith(".intent"):
+                continue
+            try:
+                record = json.loads((self.intents / entry.name).read_bytes()[:4097])
+            except (OSError, ValueError, RecursionError):
+                continue
+            slot = record.get("slot") if isinstance(record, dict) else None
+            if isinstance(slot, str) and _SLOT.fullmatch(slot) and _slot_file(slot, ".intent") == entry.name:
+                slots.append(slot)
+        return slots
+
+    def _marker(self):
+        return b"floati-cross-provenance-v1:" + self.namespace.encode("ascii")
+
+    def read(self, root):
+        if root.tenant_home != self.intent_directory.home:
+            return None
+        current = self._lookup("provenance")
+        if current.outcome is ReadOutcome.PRESENT and current.value == self._marker():
+            return "established"
+        if current.outcome is ReadOutcome.CONFIRMED_ABSENT:
+            return "never_established"
+        return None
+
+    def mark_established(self, root):
+        state = self.read(root)
+        if state == "never_established":
+            result = self._issue("provenance", self._marker())
+            if result is None or result is _KILLED or result.returncode != 0:
+                return False
+            state = self.read(root)
+        return state == "established"
+
+    def prove_unbound(self):
+        """No journal slot was ever settled present and no intent is open."""
+        if any(self.observe(slot).outcome is not ReadOutcome.CONFIRMED_ABSENT
+               for slot in ("anchor", "sentinel", "quota-migration")):
+            return False
+        try:
+            return not self.intents.exists() or self.intent_directory._retirable() is not None
+        except OSError:
+            return False
+
+    # -- reads and writes ---------------------------------------------------
 
     def _run(self, args, payload=b"", pass_fds=()):
         try:
@@ -326,11 +618,14 @@ class _PlatformStore:
             return None
 
     def observe(self, slot):
+        """A read never settles: a dead writer's intent reads UNKNOWN and stays for the maintenance pass."""
         _verify_slot(slot)
-        return self._recovered(slot)
+        return self._recovered(slot, settle=False)
 
-    def repair_intent(self, slot):
-        """Settle an exact intent only when its surviving evidence proves the outcome."""
+    def repair_intent(self, slot, grant=None):
+        """Settle an exact intent only under this store's live maintenance grant."""
+        if grant is None or grant is not self._grant:
+            raise _unavailable("maintenance_exclusion_required")
         _verify_slot(slot)
         return self._recovered(slot, repair=True)
 
@@ -356,40 +651,84 @@ class _PlatformStore:
                     return WriteOutcome.UNAPPLIED
             else:
                 return WriteOutcome.UNKNOWN
-            return self._issue_recorded(slot, expected, successor)
+            fence = self._fence(slot)
+            if fence is _DISPUTED:
+                return WriteOutcome.UNKNOWN
+            return self._issue_recorded(slot, _ABSENT if fence is None else fence, successor)
         except OSError:
             return WriteOutcome.UNKNOWN
 
+    @staticmethod
+    def _unlink_staging(staging, descriptor):
+        # Only the writer can attribute this temporary name to its open file.
+        # Never sweep unrecognized entries during repair or disable.
+        if not os.path.samestat(os.fstat(descriptor), staging.lstat()):
+            raise OSError("cross key-store staging file changed")
+        os.unlink(staging)
+        _sync_directory(staging.parent)
+
     def _issue_recorded(self, slot, expected, successor):
         path = self._intent_path(slot)
-        nonce = os.urandom(16).hex()
+        tag = os.urandom(_TAG)
+        nonce = tag.hex()
         record = {
-            "version": 1, "slot": slot, "nonce": nonce, "state": "issuing",
-            "expected": _digest(nonce, expected), "successor": _digest(nonce, successor),
+            "version": 2, "slot": slot, "nonce": nonce, "state": "issuing",
+            "expected": expected, "successor": _ABSENT if successor is None else nonce,
         }
         # The intent becomes visible only complete and already locked, so no
         # reader can take an empty file or the lock before its writer does.
         staging = self.intents / f".{nonce}.staging"
         descriptor = os.open(staging, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._write_record(descriptor, record)
             try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._write_record(descriptor, record)
                 os.link(staging, path)
             finally:
-                os.unlink(staging)
-            _sync_directory(self.intents)
-            if self._issue(slot, successor, lock=descriptor) is _KILLED:
+                self._unlink_staging(staging, descriptor)
+            # Owning the intent orders writers; a settlement in between moved the fence.
+            if (self._fence(slot) or _ABSENT) != expected:
+                os.unlink(path)
+                _sync_directory(self.intents)
+                return WriteOutcome.UNAPPLIED
+            payload = None if successor is None else tag + successor
+            if self._issue(slot, payload, lock=descriptor) is _KILLED:
                 record["state"] = "killed"
                 self._write_record(descriptor, record)
                 return WriteOutcome.UNKNOWN
-            settled = self._settle(path, descriptor, record, self._lookup(slot))
+            settled = self._settle(path, descriptor, record, self._physical(slot))
             return WriteOutcome.UNKNOWN if settled is None else settled
         finally:
             os.close(descriptor)
 
-    def _recovered(self, slot, *, repair=False):
-        """Settle a dead writer's intent, then read the slot."""
+    def _physical(self, slot):
+        """(state, value, observation): state is absent, the writing operation's tag, or None."""
+        observed = self._lookup(slot)
+        if observed.outcome is ReadOutcome.CONFIRMED_ABSENT:
+            return _ABSENT, None, observed
+        if observed.outcome is ReadOutcome.PRESENT and len(observed.value) > _TAG:
+            return observed.value[:_TAG].hex(), observed.value[_TAG:], observed
+        return None, None, observed
+
+    def _settled(self, slot):
+        """Read a slot with no open intent, accepting only the state its fence names."""
+        fence = self._fence(slot)
+        state, value, observed = self._physical(slot)
+        if state is None:
+            if observed.outcome is ReadOutcome.PRESENT:
+                return Observation(ReadOutcome.UNKNOWN)
+            return observed
+        if fence is _DISPUTED or state != (fence or _ABSENT):
+            return Observation(ReadOutcome.UNKNOWN)
+        if state == _ABSENT:
+            return Observation(ReadOutcome.CONFIRMED_ABSENT)
+        return Observation(ReadOutcome.PRESENT, value)
+
+    def _recovered(self, slot, *, repair=False, settle=True):
+        """Settle a dead writer's intent, then read the slot through its fence.
+
+        With `settle=False` (every plain read) an intent is reported, never settled.
+        """
         path = self._intent_path(slot)
         try:
             if not _private_directory_info(self.intents.lstat()):
@@ -398,7 +737,7 @@ class _PlatformStore:
                 return Observation(ReadOutcome.UNKNOWN)
             descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         except FileNotFoundError:
-            return self._lookup(slot)
+            return self._settled(slot)
         except OSError:
             return Observation(ReadOutcome.UNKNOWN)
         try:
@@ -407,45 +746,85 @@ class _PlatformStore:
             except OSError:
                 return Observation(ReadOutcome.OUTSTANDING)
             record = self._read_record(descriptor, slot)
-            if record is None or (record["state"] == "killed" and not repair):
+            if record is None or not settle or (record["state"] == "killed" and not repair):
                 return Observation(ReadOutcome.UNKNOWN)
-            observed = self._lookup(slot)
-            if self._settle(path, descriptor, record, observed) is None:
+            if self._settle(path, descriptor, record, self._physical(slot), repair=repair) is None:
                 return Observation(ReadOutcome.UNKNOWN)
-            return self._lookup(slot)
+            return self._settled(slot)
         except OSError:
             return Observation(ReadOutcome.UNKNOWN)
         finally:
             os.close(descriptor)
 
-    def _settle(self, path, descriptor, record, observed):
-        """Remove the intent only when a conclusive readback matches a digest."""
-        if observed.outcome is ReadOutcome.PRESENT:
-            digest = _digest(record["nonce"], observed.value)
-        elif observed.outcome is ReadOutcome.CONFIRMED_ABSENT:
-            digest = _digest(record["nonce"], None)
-        else:
+    def _settle(self, path, descriptor, record, observed, *, repair=False):
+        """Move the fence and remove the intent only when the physical state proves the outcome.
+
+        Forward needs the successor's own tag. Back needs the fence record's
+        own state; a later landing of this operation is then a state no fence
+        record names. A killed helper's intent settles back only in repair.
+        """
+        state = observed[0]
+        fence = self._fence(record["slot"])
+        if state is None or fence is _DISPUTED:
             return None
-        if digest == record["successor"]:
+        if state == record["successor"]:
             result = WriteOutcome.APPLIED
-        elif digest == record["expected"] and record["state"] == "issuing":
+        elif (state == record["expected"] == (fence or _ABSENT)
+              and (record["state"] == "issuing" or repair)):
             result = WriteOutcome.UNAPPLIED
         else:
             return None
         if not os.path.samestat(os.fstat(descriptor), path.lstat()):
             return None
+        self._write_fence(record["slot"], state)
         os.unlink(path)
         _sync_directory(self.intents)
         return result
 
     def _intent_path(self, slot):
-        return self.intents / (sha256(slot.encode("ascii")).hexdigest()[:32] + ".intent")
+        return self.intents / _slot_file(slot, ".intent")
+
+    def _fence(self, slot):
+        """The slot's fenced state, None with no record, or _DISPUTED."""
+        state = _fence_file(self.intents / _slot_file(slot, ".fence"))
+        if state is False:
+            return None
+        if state is None or state[0] != slot:
+            return _DISPUTED
+        return state[1]
+
+    def _write_fence(self, slot, state):
+        payload = json.dumps({"version": 1, "slot": slot, "state": state}, sort_keys=True).encode("ascii")
+        staging = self.intents / f".{os.urandom(16).hex()}.fence-staging"
+        descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            if os.write(descriptor, payload) != len(payload):
+                raise OSError("short cross key-store fence write")
+            os.fsync(descriptor)
+            os.replace(staging, self.intents / _slot_file(slot, ".fence"))
+        except (OSError, KeyboardInterrupt):
+            # Keep the published intent for maintenance, even if the write landed.
+            self._unlink_staging(staging, descriptor)
+            raise
+        finally:
+            os.close(descriptor)
+        _sync_directory(self.intents)
 
     @staticmethod
     def _write_record(descriptor, record):
+        payload = json.dumps(record, sort_keys=True).encode("ascii")
         os.ftruncate(descriptor, 0)
-        os.pwrite(descriptor, json.dumps(record, sort_keys=True).encode("ascii"), 0)
+        written = os.pwrite(descriptor, payload, 0)
+        # The killed marker updates an already published intent under its lock.
+        # Finish only that record in place. A short initial write must abort dispatch.
+        while record["state"] == "killed" and 0 < written < len(payload):
+            count = os.pwrite(descriptor, payload[written:], written)
+            if count <= 0:
+                break
+            written += count
         os.fsync(descriptor)
+        if written != len(payload):
+            raise OSError("short cross key-store intent write")
 
     @staticmethod
     def _read_record(descriptor, slot):
@@ -460,11 +839,12 @@ class _PlatformStore:
         valid = (
             len(payload) == info.st_size and isinstance(record, dict)
             and set(record) == {"version", "slot", "state", "nonce", "expected", "successor"}
-            and type(record["version"]) is int and record["version"] == 1 and record["slot"] == slot
+            and type(record["version"]) is int and record["version"] == 2 and record["slot"] == slot
             and record["state"] in ("issuing", "killed")
             and isinstance(record["nonce"], str) and re.fullmatch("[0-9a-f]{32}", record["nonce"])
-            and all(isinstance(record[name], str) and re.fullmatch("absent|[0-9a-f]{32}", record[name])
+            and all(isinstance(record[name], str) and _STATE.fullmatch(record[name])
                     for name in ("expected", "successor"))
+            and record["successor"] in (_ABSENT, record["nonce"]) and record["expected"] != record["nonce"]
             and json.dumps(record, sort_keys=True).encode("ascii") == payload
         )
         return record if valid else None

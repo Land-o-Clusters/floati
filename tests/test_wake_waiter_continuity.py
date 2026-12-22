@@ -189,15 +189,23 @@ class WakeWaiterContinuityTests(unittest.TestCase):
         CodexWaitSessionLedger(root).arm(
             participant.binding, consent, "seat-integrity", idempotency_key="integrity-arm"
         )
+        clock = [0.0]
+        def advance(seconds):
+            clock[0] += seconds
+
         with mock.patch(
             "floati.codex_wait.WakeHoldController.evaluate",
             side_effect=IntegrityFailure("fixture_integrity", "fixture"),
-        ):
+        ) as evaluate:
             run_stop_waiter(
                 bus_home=root.path,
                 hook_payload={"cwd": str(workspace), "session_id": "seat-integrity"},
                 stdout=io.StringIO(), stderr=io.StringIO(),
+                # Exercise the read fault before the independent deadline.
+                monotonic=lambda: clock[0], sleep=advance,
+                wait_readable=scripted_readiness(advance, interval=1.0),
             )
+        evaluate.assert_called_once()
         self.assertEqual(
             ["integrity_failure"], [row["reason_code"] for row in self.rows(root)]
         )

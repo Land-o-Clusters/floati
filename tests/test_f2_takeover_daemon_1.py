@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from floati import fixture_ids as public_ids
 from floati.errors import ProtocolRefusal
@@ -280,6 +281,7 @@ class ForcedConflictTests(_Fixture):
 class CodexBreakerRemedyTests(_Fixture):
     """RED at base: the Codex breaker notice prints the refused bind remedy."""
 
+    @patch("floati.wake_daemon._cpu_seconds", new=lambda: 0.0)
     def open_breaker(self):
         self.send("breaker-open")
         self.adapter.outcome = "unknown"
@@ -395,6 +397,7 @@ class GreenControls(_Fixture):
 class CursorBreakerControl(_Fixture):
     harness = "cursor"
 
+    @patch("floati.wake_daemon._cpu_seconds", new=lambda: 0.0)
     def test_a_non_codex_breaker_notice_keeps_its_remedy_byte_identical(self) -> None:
         import json
 
@@ -404,7 +407,7 @@ class CursorBreakerControl(_Fixture):
         self.adapter.outcome = "unknown"
         daemon = self.daemon()
         for now in (100.0, 102.0, 106.0):
-            daemon.run_cycle(now)
+            self.assertEqual("adapter_unknown", daemon.run_cycle(now)["state"])
         path = self.root.resolve_relative(
             Path("state/wake-daemon/notices") / f"{self.coordinate.digest}.json"
         )
