@@ -1,0 +1,12 @@
+{
+  "amends": "tests/fixtures/bus_scale_census/census-bus-scale-2026-10-09.py",
+  "command": "status",
+  "live_read_keys": {
+    "cross_pin_mismatch": {
+      "reason": "A read-only projection of an existing journal record (design l.2887): no new write, no new command.",
+      "row": "FLOATI-20-PIN-MISMATCH-NEEDS-1",
+      "ruling": "OPUS-RULED, seat 80, 2026-12-14"
+    }
+  },
+  "schema_version": 0
+}

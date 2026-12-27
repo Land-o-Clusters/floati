@@ -1,0 +1,63 @@
+{
+  "commands": [
+    {
+      "arguments": [
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": "PATH",
+          "mutually_exclusive_group": 0,
+          "name": "path",
+          "nargs": "?",
+          "option_strings": [],
+          "positional": true,
+          "repeat": false,
+          "required": false,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": false,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": 0,
+          "name": "forget",
+          "nargs": 0,
+          "option_strings": [
+            "--forget"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": false,
+          "type": "boolean"
+        }
+      ],
+      "artifact_schema_version": null,
+      "example_argv": [
+        "cross",
+        "python"
+      ],
+      "executable": true,
+      "mcp_exposure": "never",
+      "mcp_omit": [],
+      "mcp_required": [],
+      "mutually_exclusive_groups": [
+        {
+          "arguments": [
+            "path",
+            "forget"
+          ],
+          "required": false
+        }
+      ],
+      "path": [
+        "cross",
+        "python"
+      ],
+      "program": "floati cross python",
+      "public": true
+    }
+  ],
+  "schema_version": 0
+}

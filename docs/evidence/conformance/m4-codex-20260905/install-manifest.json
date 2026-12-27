@@ -1,0 +1,1511 @@
+{
+  "files": [
+    {
+      "path": "LICENSE",
+      "sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+    },
+    {
+      "path": "bundle/c7.1/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "bundle/c7.1/README.md",
+      "sha256": "4598be7424cb9a45c300d7871d5fbafc676b5c049f35a19428d04c0b49f96e97"
+    },
+    {
+      "path": "bundle/c7.1/bundle-index.json",
+      "sha256": "ea33b5d3b0eaf35d47077fcf6418507dee130f015ecc1ed9b06a20cdd46ce302"
+    },
+    {
+      "path": "bundle/c7.1/schema-catalog.json",
+      "sha256": "a1619f39ba13bd989e28a4b0cf6d1e8bb38aebc80e7764b7b495df2889f9ef39"
+    },
+    {
+      "path": "bundle/c7.1/schemas/c7-read-bundle.schema.json",
+      "sha256": "6139fa83e06d7726c98b15318478a0b2413184021fec7587438a558a94bc8b83"
+    },
+    {
+      "path": "bundle/c7.1/schemas/canonical-projection.schema.json",
+      "sha256": "a4f1886cf156bd510cf5030eae63d25a413a272e9b2edcbcf640a837bf0ced1b"
+    },
+    {
+      "path": "bundle/c7.2/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "bundle/c7.2/README.md",
+      "sha256": "4b825c95bd65cee59dae1060dd12cadcf1e0cb446f9e7138bb6956b13dbd489a"
+    },
+    {
+      "path": "bundle/c7.2/bundle-index.json",
+      "sha256": "6bfff0da0ccc4a790ea21bed7dd346a2348e05bbbb014d54f4f9a93c2164f42b"
+    },
+    {
+      "path": "bundle/c7.2/schema-catalog.json",
+      "sha256": "671ec615ff79634e11b0134dd1e6b1b94e3ec7ba9b621799920e7d7f7947ff3b"
+    },
+    {
+      "path": "bundle/c7.2/schemas/c7-read-bundle.schema.json",
+      "sha256": "8f4bb0a86d45bd446074520bce0aa324a7512b9c58cbb6546d86422f029bdc1e"
+    },
+    {
+      "path": "bundle/c7.2/schemas/canonical-projection.schema.json",
+      "sha256": "11c944a26c045efcf34231b5242180615b1f425a672c3d0795a0737041f5d129"
+    },
+    {
+      "path": "floati/__init__.py",
+      "sha256": "d349f3ae55156f8142230c869810dbcceda89db0eb59b405f829b2dc63a0180c"
+    },
+    {
+      "path": "floati/__main__.py",
+      "sha256": "d8f4d46c320394c6141778ce7c885b0daba2f898a5550b3bc203c23d4be68d85"
+    },
+    {
+      "path": "floati/adapters/__init__.py",
+      "sha256": "d04920e035ac43febe20933895c05da98b3667776ddff43f85e295f07856fe97"
+    },
+    {
+      "path": "floati/adapters/acp.py",
+      "sha256": "7ae6bfd2c5e0417c500073a1abe4543df03cca283dfd2a823dc6a05b4054191e"
+    },
+    {
+      "path": "floati/adapters/antigravity.py",
+      "sha256": "2d6ee8899bcabb661e53b792588618361ccb33a449975678688a3e00420ff20b"
+    },
+    {
+      "path": "floati/adapters/claude.py",
+      "sha256": "2f3e5cac3b8b02c0b8c11b453a23705b0fda93b7c7dfe22a026d5f46703ec7b8"
+    },
+    {
+      "path": "floati/adapters/cline.py",
+      "sha256": "01ab475d4aa49a96c524310842464a3d9151e7f5a578751c8e18b04672fd4442"
+    },
+    {
+      "path": "floati/adapters/codex.py",
+      "sha256": "c5aacfe1cd245271bf2210d90141573f8fda18d655e993ac62824171dd325814"
+    },
+    {
+      "path": "floati/adapters/codex_live.py",
+      "sha256": "d064758d005fcdcb92923993873a326aafe59b09931d4a344f20c0f1a3fbc180"
+    },
+    {
+      "path": "floati/adapters/cursor.py",
+      "sha256": "331b4f508aabb593d6778ba224510470bf59eab529d6db7a1fdc44c3b309564e"
+    },
+    {
+      "path": "floati/adapters/deepseek_usage.py",
+      "sha256": "6cbe9b4fda1ca5ca29ee6c9ab2c6dd12186177527a30306c360874b83a1da14a"
+    },
+    {
+      "path": "floati/adapters/devin.py",
+      "sha256": "0960a75d5dd35b053d2ba441fc64d8e751a103fbc5e0058da9022e8cbcbbb050"
+    },
+    {
+      "path": "floati/adapters/grok_build.py",
+      "sha256": "63912028817d2850cc5ea95f2e49afab4d6b715268b535f1552b3ebfd2f76e6b"
+    },
+    {
+      "path": "floati/adapters/headless_template.py",
+      "sha256": "108bc3c13fd7195f0f1da2c72430b208470e20d2c80c52ef9e43cb2b7a0c4ae2"
+    },
+    {
+      "path": "floati/adapters/herdr.py",
+      "sha256": "de20dcf74cc82e46047696e298fa120cf6906232e8adb1877c7169c8e5308f94"
+    },
+    {
+      "path": "floati/adapters/herdr_host.py",
+      "sha256": "5182454dc490732a2fde77a96a36c52f2aeaf6d21a751e8a5376bac602396c0c"
+    },
+    {
+      "path": "floati/adapters/mistral_usage.py",
+      "sha256": "26a31e587a396e669f833d6416f551a333cb9055bfa441ff40499efd274ecf69"
+    },
+    {
+      "path": "floati/adapters/openai_usage.py",
+      "sha256": "19e0300971abb1e7c34591322241c47ab3066a4df60e664d73c5845ebfd8e615"
+    },
+    {
+      "path": "floati/adapters/opencode.py",
+      "sha256": "193f666366cba7411cc07c5a8ae98be27f3b923bb7315fa0f474fc7221cd4e82"
+    },
+    {
+      "path": "floati/adapters/pi.py",
+      "sha256": "b0cad001974c6195027e123c83fd445e5da215ad2a44af44d3aa2b36bb92885e"
+    },
+    {
+      "path": "floati/adapters/pi_observation.py",
+      "sha256": "edc28c266d66cb2123043a15602a7672b21f4760e9f952046059cffffc203053"
+    },
+    {
+      "path": "floati/adapters/t3.py",
+      "sha256": "2e43ab50c9068198896b976f8d348e075bf83d8781b0fd019273934e72e922bb"
+    },
+    {
+      "path": "floati/adapters/xai_usage.py",
+      "sha256": "9ae3921f75cd1641122a2d62af519bb9b4ee3d35ff73a5b845bee3d935728a50"
+    },
+    {
+      "path": "floati/adapters/zcode.py",
+      "sha256": "d1524b8f68ba8c4d2632f6dd0466b545c531b7a315ba179af009b79228bf6df0"
+    },
+    {
+      "path": "floati/admin_cli.py",
+      "sha256": "e1c791fad9d02e9a15a55a58c6abe680108fa0408c8cb5ae06ae5ea52d622930"
+    },
+    {
+      "path": "floati/admin_registry.py",
+      "sha256": "fa78515b0133c9efd2d98c403523322e945b0a408a65202248d4513c112884de"
+    },
+    {
+      "path": "floati/admission.py",
+      "sha256": "3e1d6e92bbb1fb6199f5f57c7bf583db7fe272984d8aa74662b607c5c9344d7c"
+    },
+    {
+      "path": "floati/approvals.py",
+      "sha256": "42ee01aa94dbdd77adf3c60e5ca70ea8390c34ef8176e89e39995e3bedf80d8a"
+    },
+    {
+      "path": "floati/artifact_subject.py",
+      "sha256": "dbaa5a9e9252f96d83adff8f97c45f477d4637866387646f224c18276faefb21"
+    },
+    {
+      "path": "floati/brand.py",
+      "sha256": "c38ee24da1abd2a627559c884a72c0acc39b0c96559033a461c5b51a5bd2a647"
+    },
+    {
+      "path": "floati/bridge.py",
+      "sha256": "6f34727032e81e2d6a785ea142451693c70f36c23d24a30052d8512ac98a8ac8"
+    },
+    {
+      "path": "floati/bus_epoch.py",
+      "sha256": "3060e26e6c6814ca9852a0e3edefcfef526644223d3ee0d5b99217abf41c8d42"
+    },
+    {
+      "path": "floati/c7_2_bundle.py",
+      "sha256": "b57492464722aa14cb6dd9ada2467e8b799e57db6d3e3abb5ffc40920a86395f"
+    },
+    {
+      "path": "floati/c7_bundle.py",
+      "sha256": "a0011d0d47c73f5ab44bbde0c39e3dbd15140a752c8d65620a1e03d6460456cf"
+    },
+    {
+      "path": "floati/cancellation.py",
+      "sha256": "650a1e9e7220a7d786fbfd0542d6f88a6d1ae536f65a191cabfdbbbf66dad27d"
+    },
+    {
+      "path": "floati/capabilities.py",
+      "sha256": "baa349b87fc5650380a27e4092b83768fd234b6c6f2479ec60243d401cb7ea69"
+    },
+    {
+      "path": "floati/capability_binding.py",
+      "sha256": "673c40aa45c483172a67a6c9b1dee9fcda5ef90f1200dffabdcac3122eb98618"
+    },
+    {
+      "path": "floati/cli.py",
+      "sha256": "7b82da2d365319b7dc5c8a9cfc36d47a0c583ae72f2144488661e6ccce8eba95"
+    },
+    {
+      "path": "floati/codex_hook_install.py",
+      "sha256": "a4920dd2b81f812130534695df3121e8236824161d6c9651cdaf9ec5bf34ae6a"
+    },
+    {
+      "path": "floati/codex_hook_trust.py",
+      "sha256": "13738788eb3a9a86de98b9bfd986347b389f7ea6a070bf898d20b7db7b9f2269"
+    },
+    {
+      "path": "floati/codex_wait.py",
+      "sha256": "8c32687434c7be4e51e4c5b86e33351c54fd1776a44aa8411b9e2ffc4ae28ee2"
+    },
+    {
+      "path": "floati/codex_wait_contract.py",
+      "sha256": "52682dafa73e3d3a8449ebf0e93b61b193adab7a249b7ed79b47ebb307425f29"
+    },
+    {
+      "path": "floati/command_contract.py",
+      "sha256": "588c0f7859d75cf6de6977bc388f6c8fb7b32e76eb46d2c466e5e11e11fa4537"
+    },
+    {
+      "path": "floati/command_scope.py",
+      "sha256": "324db0d80f88f7087c79c688dbfb8f6078d946f7291bc0cebabc9f353ba737ea"
+    },
+    {
+      "path": "floati/confluence.py",
+      "sha256": "738dd13cf6fd6bf764332ab926242c8c69a2125c19d355a39a4e204db1085500"
+    },
+    {
+      "path": "floati/conformance.py",
+      "sha256": "4997d6053996f29dbc6a920bdb49354337d30a619c30d49fcee0d6213e0ea8f9"
+    },
+    {
+      "path": "floati/consumption.py",
+      "sha256": "add423741169e847a082f3cc0bbb2d048ae1fb7f1873ab6aa31a78ecd217ca20"
+    },
+    {
+      "path": "floati/context.py",
+      "sha256": "93c1d1029aa922ea56b0a337cbcf1b659a7c3ddb5dbf9dc08c9d2f407d1ef454"
+    },
+    {
+      "path": "floati/context_absences.py",
+      "sha256": "2d04e2f21d419a643f8f0946b3ff7a7a85878eba58beb30d94ab5c3b3354aec3"
+    },
+    {
+      "path": "floati/context_absences_v0.py",
+      "sha256": "5ee37ab5189446961eae1f70d559d2078d6968389acc617d06e2a86dce90bd94"
+    },
+    {
+      "path": "floati/contracts.py",
+      "sha256": "b8625c58dc63e41c29ea31fddc3c88873f98a1bb330ca58671c7d50b56e8724d"
+    },
+    {
+      "path": "floati/copy.py",
+      "sha256": "d1f4fad188f797e02b5c9466f30a516b6700c636b688da46e3a268da97ee86d8"
+    },
+    {
+      "path": "floati/credential_leases.py",
+      "sha256": "1c7b340aa6324f43186f164f4b92cee9682e9a6189d31d0496adec96bf396743"
+    },
+    {
+      "path": "floati/cursor.py",
+      "sha256": "445e043afc0852b1c562412e0b0f919ac7f23bdba2516dba4893289459db935f"
+    },
+    {
+      "path": "floati/decisions.py",
+      "sha256": "d040fb549c8c3feb01640ecd732b06ffa84fcb18c491260bb8512b36d1ac9daa"
+    },
+    {
+      "path": "floati/delivery_health.py",
+      "sha256": "febff11e892ef6bc8a99a4ecd2cb3b5aff7d644a4aebe36e4103ad58257ae3c6"
+    },
+    {
+      "path": "floati/demo.py",
+      "sha256": "d7849307a0cfb445787021405e69474bc02b2717cc29d623ac10b674f39e18cd"
+    },
+    {
+      "path": "floati/deploy.py",
+      "sha256": "5fcb552ba7da33f963857a7cf64e0b61a4e93dad4bbeda84ce548f2c4d15d2ed"
+    },
+    {
+      "path": "floati/doctor.py",
+      "sha256": "87a245f032e45e9251966dedb0283f3262c8ab3e381ee2234a0ea4840320be28"
+    },
+    {
+      "path": "floati/doctor_probe.py",
+      "sha256": "cc9cd20ece72907074215396d2f9af94d634e40e05f5c4c7eae68910a5a92397"
+    },
+    {
+      "path": "floati/effect_reconciliation_exec.py",
+      "sha256": "c15a0b8aea8a7b5800c8a65e79060ad553b4b8cb12b783189e6a4c2ff37fdb1d"
+    },
+    {
+      "path": "floati/effect_reconciliation_observer.py",
+      "sha256": "1270e4ea20280bd557fe9e69e6eb0bfd6eefef8927a5095f887c664d71ebe579"
+    },
+    {
+      "path": "floati/effect_reconciliation_protocol.py",
+      "sha256": "21997a0b7902db894187e7f177bf940d11b0ee72edd1ad805082d56f83e908b8"
+    },
+    {
+      "path": "floati/effects.py",
+      "sha256": "d2ab04f4b8b110a2fb07dfc2106e93ac7f94b75ce43fec3d808ba9da1a0128c4"
+    },
+    {
+      "path": "floati/entrypoint_contract.py",
+      "sha256": "e3beafbf50c4392d464dc11a739c002242ae8271cb7850411db9958f26832758"
+    },
+    {
+      "path": "floati/errors.py",
+      "sha256": "558660a794f5582008b5be115194ca6f65de1bf92f162fbc40ec2c6c0a7a54c7"
+    },
+    {
+      "path": "floati/events.py",
+      "sha256": "48bf413b706bd90efee176879c03ac7a002367981b674d609349e7f6fc90a8a8"
+    },
+    {
+      "path": "floati/fcd20_conformance.py",
+      "sha256": "e73f2f594a3a8f55f16dc7894373b16e05e93743787113667f76b85e3768bc53"
+    },
+    {
+      "path": "floati/fixture_ids.py",
+      "sha256": "44fa97d255733749a53533522d39fa4b77ff4c89e0a8851a176af1b6dfe0907a"
+    },
+    {
+      "path": "floati/fleet_update.py",
+      "sha256": "5f17e7205e8abc55be131e4bc30dd4fd007612067139c8772585d3e94591fde1"
+    },
+    {
+      "path": "floati/fleet_update_receipts.py",
+      "sha256": "8506501d7e5efd22c6894f7062dde773ff2c809c52472c2f1c8379a1c24d4976"
+    },
+    {
+      "path": "floati/fleet_update_registry.py",
+      "sha256": "4e6d2237d451e195aa2bd36d063dcddfd437ce816c252d97a8219af92a1dc131"
+    },
+    {
+      "path": "floati/foreign_bus_survey.py",
+      "sha256": "a0b5dab5869b12a818500c03c7295b49ec4cc8d680ecc83a511beb67afae7631"
+    },
+    {
+      "path": "floati/framing.py",
+      "sha256": "dc9b9da12c9a0728a8524db3f335e8bb87e83153c52ebdc3f295f8be63517d44"
+    },
+    {
+      "path": "floati/gateway.py",
+      "sha256": "6c8295348e77b2feebe2cd765f52e72c29a7b22504505a07ceee1bee65680761"
+    },
+    {
+      "path": "floati/gh_process.py",
+      "sha256": "99b4fd401bab262e2f92accdaa7dd1793ea8f7e4e84ef39ce2c705a0213b6625"
+    },
+    {
+      "path": "floati/git_process.py",
+      "sha256": "b3805aa57b02ad18c42d4bf52f16d3652f5d2ee82cb5ba706204810fd1093de6"
+    },
+    {
+      "path": "floati/grants.py",
+      "sha256": "7cee835f1b68f601f96ae1ec705b8d8d0715340ee2ee3eb398e79ddae53d717d"
+    },
+    {
+      "path": "floati/graph.py",
+      "sha256": "7664e6a42aa3ee39d32915c7a7db338874dc0c700a2d67dd3e57130e85cd8eea"
+    },
+    {
+      "path": "floati/graph_render.py",
+      "sha256": "6c2561b7f5726b90c7975cbf1a00fe986dfa269bc366eac5b39b7cc17525ae6c"
+    },
+    {
+      "path": "floati/helptext.py",
+      "sha256": "b0a0703d3bac46515df0556ec3bdc3fe66b1de79f4668c6c497b8c1cf1cc5306"
+    },
+    {
+      "path": "floati/host_facts.py",
+      "sha256": "6b8d33ef062b6c6c1a43803541b4b9ffd8c1fd56f6ba39976131bfb6bb9f9baa"
+    },
+    {
+      "path": "floati/host_paths.py",
+      "sha256": "9129a230c4a34a95562d4ec5bdf5fadb3113d33c0a203798a625d390d21ae67e"
+    },
+    {
+      "path": "floati/identity_fence.py",
+      "sha256": "6e942a5e411096ce8ecdae51e52854a367540ac1e11fd0a6e7689ac646e6594b"
+    },
+    {
+      "path": "floati/ids.py",
+      "sha256": "8f68772e1031fe39fed0f38691d46f98804285ad4576c9c54d196b76fce74520"
+    },
+    {
+      "path": "floati/installer_shadow.py",
+      "sha256": "03264d7f9ffef659e74f0d980565e1b41a2702db660c63a0450235f82c2164f1"
+    },
+    {
+      "path": "floati/intake.py",
+      "sha256": "498cdbf0ad6c8f75de1fef54fe2444b62312db9ce8f9141a918847cb8d7875cc"
+    },
+    {
+      "path": "floati/journal_chain.py",
+      "sha256": "985006c28a06ce0bcb4af6954d65e6d27efb6778805b908baeae01b28a7857cf"
+    },
+    {
+      "path": "floati/jsonl.py",
+      "sha256": "76275d6c05a2b19bdcb8e0d7e3af5a95636635d562480d41c907b9c4805fe1bb"
+    },
+    {
+      "path": "floati/lane_scaling.py",
+      "sha256": "a4bf7d5433f3afa87e2bd3ee2e9cd5c477e1ece348d6383f2507fcaa0c6a6d62"
+    },
+    {
+      "path": "floati/ledger_repair.py",
+      "sha256": "79c492e79928d03f830fd269644d93c4dd4ca0a39c3ee2b32c50dc84e2980551"
+    },
+    {
+      "path": "floati/mail_health.py",
+      "sha256": "4e1396f806a9055e7e8e32ab4c2fa7f0a964fa8800941a16878e1d723444d177"
+    },
+    {
+      "path": "floati/managed.py",
+      "sha256": "4c0ab4e19170af462b4d85cf5e9d66addcb9eced678be1ec11ad18341cb98be9"
+    },
+    {
+      "path": "floati/manifest.py",
+      "sha256": "ecd98de6a21fd44b471682c02d70ed47fab902375ab587787eda200c24073089"
+    },
+    {
+      "path": "floati/mcp.py",
+      "sha256": "62f6222b1ab42f020b484fbe287e32792bc9c97e848d87af7a7d4fd5558ff502"
+    },
+    {
+      "path": "floati/mcp_pin.py",
+      "sha256": "11e57af7efdcbe60781a4adb80f51ddbff1b923a8f50b83faa7d58cb1d4eb839"
+    },
+    {
+      "path": "floati/multi_bus_chart.py",
+      "sha256": "707089d653c3a659203b5ef327a4ee71d0cb13edb2db11fd912f741c8b5bfb40"
+    },
+    {
+      "path": "floati/node_explain.py",
+      "sha256": "fca5609720adb7be2b35b6abb2cf4099c323f4031da3a87643ed9108ae205dc3"
+    },
+    {
+      "path": "floati/node_projections.py",
+      "sha256": "bf2bef65faff0152ee30238ca000e3f6e1da05c048f63df78732fe728ccea02f"
+    },
+    {
+      "path": "floati/node_wizard.py",
+      "sha256": "f950c9278ace6ebd1af074e70eea077032b18352c5b9e6735ca5086537958d9d"
+    },
+    {
+      "path": "floati/orchestrate.py",
+      "sha256": "d24d0e56e06ad7599833278f3793888fd73fae5a4eff27644e434c59a71dd3fd"
+    },
+    {
+      "path": "floati/overlap_radar.py",
+      "sha256": "d3e025e85494016919acdc557663664820aa727131f7f46777cf5fc4c0cf3c2d"
+    },
+    {
+      "path": "floati/planes.py",
+      "sha256": "40408a2a81ced0fdd9d844ba6722372e8144735e8e200f7b245885ff7d591be4"
+    },
+    {
+      "path": "floati/policy.py",
+      "sha256": "edd9bf1dc793e211604d2325f5049c7a25809342800a22d6c6385430cb665b46"
+    },
+    {
+      "path": "floati/presence.py",
+      "sha256": "e59fdce981fc4124cdfd0021da8fd01b0a0d78405ad94f85c6abfc2b974d03aa"
+    },
+    {
+      "path": "floati/projection.py",
+      "sha256": "6a14063181b07f4ec875853002a7083bb945bf4a2eb4a68270fd0db7e5414918"
+    },
+    {
+      "path": "floati/provider_switch.py",
+      "sha256": "682f65ab096498c7e80a4dbfa8fc37eca3af354df9ba1b38c3b74024f6206e64"
+    },
+    {
+      "path": "floati/purge.py",
+      "sha256": "8261ecb7f1fbe8c04ccca1638ab8c3b84d881190ceb4736929d89333664c2057"
+    },
+    {
+      "path": "floati/quota.py",
+      "sha256": "51b630096c5155db88f236bcb89dafa4583e9b9e8641b62fb050fb01f9849299"
+    },
+    {
+      "path": "floati/quota_adapters.py",
+      "sha256": "aa4ac46c5ccef7055ccb8b2afd833bfdcf17d0a79f5b2657305c080f684ebe54"
+    },
+    {
+      "path": "floati/records.py",
+      "sha256": "519d0be6e218a54a428e42efa7766de2e2b9e97a676346be8f0a67e8bfa244db"
+    },
+    {
+      "path": "floati/registry.py",
+      "sha256": "22b761ce54b5848aee6f98bb9bcc5753fbe71d3d8e0bbed0e6461e6f130f1120"
+    },
+    {
+      "path": "floati/release.py",
+      "sha256": "09dd8e16f8c39140c5a5e250d5c31bca080a34cce3210a087cca14e83a9e0b01"
+    },
+    {
+      "path": "floati/replay.py",
+      "sha256": "23469025aa8971521b542b7de2a0c527e975e5344760d603cb9448a2a6120703"
+    },
+    {
+      "path": "floati/replay_render.py",
+      "sha256": "104567fc74e61fe2a462b6ac1e7be3af397a42f5ea26d390de8e683b6204afa1"
+    },
+    {
+      "path": "floati/role_assignment.py",
+      "sha256": "5fd86fd208ca26c5a73ce38093883b9a21eecacf87746741f708216b81fdb051"
+    },
+    {
+      "path": "floati/role_templates.py",
+      "sha256": "7998aa63ecbb271bab3574256b35afedb23101cb183006d2576d53ef734ca7a4"
+    },
+    {
+      "path": "floati/root.py",
+      "sha256": "1772d6fb48288d0d092cf5cbac5db672062e593af6dd44ecba12bdbd9202cc4e"
+    },
+    {
+      "path": "floati/run_limits.py",
+      "sha256": "aea8fd48953045b135fe26b5a0dce484af50d49a594f6acd5bb2b69a3f10e4a9"
+    },
+    {
+      "path": "floati/run_manifest.py",
+      "sha256": "8c40a8cce0e1b0f3bb84623b3957b188bc61da7afef25f51e647f2920dbee997"
+    },
+    {
+      "path": "floati/run_segments.py",
+      "sha256": "a9ef7831094dd2ae2404f94470c2745d0c3a56e09158f56cf279f8cf98b80583"
+    },
+    {
+      "path": "floati/runtruth.py",
+      "sha256": "eef3d664dd7fa49b7da91247239873d56bce299f19b58be6328954e31a3b2dab"
+    },
+    {
+      "path": "floati/sandbox_probe.py",
+      "sha256": "07b04e399d09099952eeed270251d31632ba6a5844ab2ea7d919d29da57b3f61"
+    },
+    {
+      "path": "floati/sandbox_remedy.py",
+      "sha256": "1ebafea52bab7d4a94766f0435d9563275e0535192066e500f93fd0f15a1edd8"
+    },
+    {
+      "path": "floati/scheduler.py",
+      "sha256": "a60e67d178cf57cfb7c0bc625bfcb449ea1982e9a8f59d4f456f815f42b5c26a"
+    },
+    {
+      "path": "floati/scrub.py",
+      "sha256": "fa673d4e9636bd19752f5215f4c8347ea1d4b9750849cdaa0bf7fb6477f0f411"
+    },
+    {
+      "path": "floati/seat_declaration.py",
+      "sha256": "ffc0a1d811e6917203056b51f93a37b2ee1496adfbcc832988ac7f7d6ce24b42"
+    },
+    {
+      "path": "floati/seat_fence.py",
+      "sha256": "45e1edb897267b52cb0ca7416fb19d75583ffe65d3caf550955214c52af0a584"
+    },
+    {
+      "path": "floati/selftest.py",
+      "sha256": "f773158da6edd1bec1610bdeddbf5eb4b706aac912b6d74577d56160ee6aeb0b"
+    },
+    {
+      "path": "floati/sent.py",
+      "sha256": "9c9a35624c2e6a5fbcb56a4a27aaf591e4171be534066f8007542b5d55518c7e"
+    },
+    {
+      "path": "floati/sequencer.py",
+      "sha256": "5634e0f7956c8995aa7ab31769e466fea2016e85c6b4922228387802cb41a88c"
+    },
+    {
+      "path": "floati/sequencer_epoch.py",
+      "sha256": "9a11b525ee8a48df173588f401245d5f8e2593829511d42078807e29e2084892"
+    },
+    {
+      "path": "floati/sequencer_scale.py",
+      "sha256": "ac59292d909b18ec6e63770e95441d3ec147543dd8f65ceadc40cf4f79c91235"
+    },
+    {
+      "path": "floati/signing.py",
+      "sha256": "4e45204f32066234d1f6977992c0d6c37dee14d784467291440854fc56b08e66"
+    },
+    {
+      "path": "floati/snapshot.py",
+      "sha256": "5283f16c6dc709b51fda258d864fa51f4602d9a61f425e69339feb383840f967"
+    },
+    {
+      "path": "floati/solo.py",
+      "sha256": "bd1df5cde226cfa4e055a50404feb9fade879fda9bac1618f1e4f488925c8ff2"
+    },
+    {
+      "path": "floati/spawn_groups.py",
+      "sha256": "2fa35baa8999624ea64e47e355e61b8d3dee5cdc1cffc9b6dc99ce37b911239d"
+    },
+    {
+      "path": "floati/state_receipts.py",
+      "sha256": "2ac970181955b8719bca565be2691338a945431227aacdde18fa72779634bc26"
+    },
+    {
+      "path": "floati/storage_identity.py",
+      "sha256": "91fd8536ed5a393b7da0453a624a6204c88c76989c3a3a36dfa53895e63bfe05"
+    },
+    {
+      "path": "floati/supervisor.py",
+      "sha256": "9fb097b687942b99ca9ea3c5336aca905a3638eb6bbb896c1c0caae8d9ce30be"
+    },
+    {
+      "path": "floati/support_bundle.py",
+      "sha256": "2d8d86833da8c9f2eb71566f9dcf1b6e9526cd113af824ad8fec21e8d5f30318"
+    },
+    {
+      "path": "floati/suspension.py",
+      "sha256": "56500aa35b166a254bc514460cf2858a50e5717ce54091ee799a2caf47761802"
+    },
+    {
+      "path": "floati/thread_observations.py",
+      "sha256": "44e3337248194cce43bfb59581c0c590a88b7a5a1352eebbef85ea8d53119d81"
+    },
+    {
+      "path": "floati/thread_source.py",
+      "sha256": "d1881b263dee4534e5340daa0db64a0a7f9c03545a3f9bfa2955045d81e236d5"
+    },
+    {
+      "path": "floati/tide.py",
+      "sha256": "fd09798c61bd0606b6fa733ccbc3cf1822b8e267fe1f47bba344e28167c4fc8b"
+    },
+    {
+      "path": "floati/tide_catalog.py",
+      "sha256": "f82305ee8035952c85dfaff425d2742481509572b356bde9fcd466aab5923621"
+    },
+    {
+      "path": "floati/tide_policy.py",
+      "sha256": "292bd619de87bd035705cd349cd7106fdbb0e7c069f34ea2c320e9e061afa786"
+    },
+    {
+      "path": "floati/tui.py",
+      "sha256": "4da346c1be90bba1e13f704d598b3b3c71ca27b08e010fac119e7a30d8330730"
+    },
+    {
+      "path": "floati/tui_activity.py",
+      "sha256": "5a6b7b6ade91de7d417b6e3b7d70adac84640d3db8d072637506f0129555d9ed"
+    },
+    {
+      "path": "floati/tui_approval.py",
+      "sha256": "b3870722a84754a04ddffe59dc21b18f971ed7dea7340c2582106dd720c7212a"
+    },
+    {
+      "path": "floati/tui_capabilities.py",
+      "sha256": "d5d4da455f584c5766711301733be9ed62a49ea0214744253001c6b449b29407"
+    },
+    {
+      "path": "floati/tui_chart.py",
+      "sha256": "8fa4ce96c07df3eb4bd844d9075ac05204396492698006e7422dca6e106c0cb7"
+    },
+    {
+      "path": "floati/tui_chart_render.py",
+      "sha256": "70d43345ce611c82333a9ed7db33b040e1c64feb45c2faa791cbfffd1a480fe7"
+    },
+    {
+      "path": "floati/tui_choice.py",
+      "sha256": "7ce7848f97d8104c5801ae4402c9e23968d268437572ad87b9e13609d1fbc8c6"
+    },
+    {
+      "path": "floati/tui_doctor.py",
+      "sha256": "782976b3d6a1f8e72442b607aecc625575b22334e8a406f3d67ffcf8875c19ae"
+    },
+    {
+      "path": "floati/tui_doors.py",
+      "sha256": "8fa53df7387ae5e03742c5cc7542791253365ab68f44f055b8c8f1cd8fbae966"
+    },
+    {
+      "path": "floati/tui_graphics.py",
+      "sha256": "7a5e8b94ebfce7c7ca2bb6c15851e6d7e1ef7874985b3c8bb5ae62730855e33c"
+    },
+    {
+      "path": "floati/tui_protocol.py",
+      "sha256": "b2bb0dbfd61fc962ba687a3beb25a106cc4859d30b3a05c86c92fc1f78175bbc"
+    },
+    {
+      "path": "floati/tui_render.py",
+      "sha256": "26387c06f6f1f1c1397c1f1eaa95a06e25ddcaf71c1c70e0146ae82032fb4f75"
+    },
+    {
+      "path": "floati/tui_replay.py",
+      "sha256": "e0e8e3a6afd99e8d420c3d2a7356d7141652f2d1b8892c84f6970a8c61051751"
+    },
+    {
+      "path": "floati/tui_replay_render.py",
+      "sha256": "41523e6b782f71939608ba0c3c65bc8ea2e5d40294b85c976a60c4fca393f9f4"
+    },
+    {
+      "path": "floati/uninstall.py",
+      "sha256": "2a5acd9ccd02d636ed5e1961bfb8a1166b010a2961ae91c7b146faa8550b5a00"
+    },
+    {
+      "path": "floati/update_apply.py",
+      "sha256": "3bb64e49becf9e229231c2bcd3929fdb89eeeb6cad60dc85c857d7f3d8164d91"
+    },
+    {
+      "path": "floati/update_check.py",
+      "sha256": "bc5e75ff3dbe187ad59e6825b46a8e73e88e6834a7a9a5ac547c40e211428fb6"
+    },
+    {
+      "path": "floati/update_consent.py",
+      "sha256": "887894ade53f3477b37255328b115ce1b72c24733a7b5cf66d50510da53ad703"
+    },
+    {
+      "path": "floati/update_ownership.py",
+      "sha256": "6c15df5f4a7566dee0a97f9a9de4041e275cd21d6f8f07a81ed04ecb382fde52"
+    },
+    {
+      "path": "floati/update_status.py",
+      "sha256": "524e0542b0f1f4aa0f780f2dc2c9fcbecb9a32ffb1265679da900801ba402217"
+    },
+    {
+      "path": "floati/update_transport.py",
+      "sha256": "a392fbe5c3a58e5803ba7472794c07244d3baf83aca6dd3597b2930fea0c8b5f"
+    },
+    {
+      "path": "floati/verification.py",
+      "sha256": "c6ed44ffbffca24c04babdb326d937072d05a2bf47f6dcd4d5afabea12540375"
+    },
+    {
+      "path": "floati/version_skew.py",
+      "sha256": "8fa21088b1cc52c743a85b2535b30efa108696ddd445404d83403f8603dcdd96"
+    },
+    {
+      "path": "floati/waiter_bundle.py",
+      "sha256": "31071dc3e03d20446337ace53ba27e6649a63fa10fe0bc6504ec0ecb672a2631"
+    },
+    {
+      "path": "floati/wake.py",
+      "sha256": "addf07931b31d59787ac22b7bb4c12407c2abb2e1bf18adf8ed8ed0cebacd729"
+    },
+    {
+      "path": "floati/wake_control.py",
+      "sha256": "83121b3c3b5e54a6f87b2c1e1cc5710e3294f9e41a33fa5d825d0ee1ca7942f9"
+    },
+    {
+      "path": "floati/wake_daemon.py",
+      "sha256": "3d3fc07612f742c8197f4209eab612d19554440796a1b22314ca35b1948c1426"
+    },
+    {
+      "path": "floati/wake_daemon_adapters.py",
+      "sha256": "e5b9e160d60334f6cc24ee54bab053030eca26d7f7514605807d54ed2c5d1fd1"
+    },
+    {
+      "path": "floati/wake_daemon_contract.py",
+      "sha256": "d410ea6cf154fa1e147b1d373ae233e64b65a72ccc42de2d3032cdf202ac93a8"
+    },
+    {
+      "path": "floati/wake_daemon_launchd.py",
+      "sha256": "5ea79afb1b448b28239750c14ab178a7c1afa9be95c422cad83a0d6768ae3210"
+    },
+    {
+      "path": "floati/wake_daemon_systemd.py",
+      "sha256": "83fa9748834ae3a4e42ceccb88484de7dbdf529d190a0afe8bd89e6751dc52de"
+    },
+    {
+      "path": "floati/wake_exit.py",
+      "sha256": "9514642b879149d03ff0d2e1a5b29e39628c7bcc59af8d41333c0d39b1dc98a0"
+    },
+    {
+      "path": "floati/wake_health.py",
+      "sha256": "272f5301d76ff59e9c2791205425696f55f3ba68bdb3e8a31a05c494d3ad64ba"
+    },
+    {
+      "path": "floati/wake_hold.py",
+      "sha256": "c26a476a54cff48485615b6eee1c709763431381ac1f4d75e489c8c098194ee5"
+    },
+    {
+      "path": "floati/wake_timeout_forensics.py",
+      "sha256": "52ddaba3e440179a877725b3e41a7602c69a7d68aeb8bdd00d8cf70044720105"
+    },
+    {
+      "path": "floati/wiring_journal.py",
+      "sha256": "222bb941fe50bccc9e4400cab211430fc5c22d8caa0f2bccf9b127dd320c6bb3"
+    },
+    {
+      "path": "floati/work.py",
+      "sha256": "fb1e8919e20df1ec360597eae4cb6f6e897e26ca8b89b731a352cb46a6041192"
+    },
+    {
+      "path": "floati/worker_adapter_runtime.py",
+      "sha256": "042d4bc534f7ce79acd6b4d95deb564c34afb90504218c7e755ffee17f765fcb"
+    },
+    {
+      "path": "floati/worker_bootstrap.py",
+      "sha256": "a822c57077376c1771104959eca19e340598d01d8c56ffb5dc4de0f9d578fe6d"
+    },
+    {
+      "path": "floati/worker_bootstrap_protocol.py",
+      "sha256": "6c23ad49e54f1528702be20ad85b2e27c37f0a2d1f5f7a8389ab8e477832862e"
+    },
+    {
+      "path": "floati/worker_errors.py",
+      "sha256": "83b8526139e55c3c56e3a8c55e587ffd323d0f4cedbffeb03f39351feec53fff"
+    },
+    {
+      "path": "floati/worker_exec.py",
+      "sha256": "4315c54345010ff15d5431bf4a75f617ca5aba089d1d7344eadd3192cf6c8afa"
+    },
+    {
+      "path": "floati/worker_isolation.py",
+      "sha256": "a83134236e8812d22ac92bd8b5cd47481dd26cd50e51c07319d14770ae84e720"
+    },
+    {
+      "path": "floati/workers.py",
+      "sha256": "285f64adb885f0acec3ef85805a4d354b043e1ea7b77ce0871c16c8e2aea5b7e"
+    },
+    {
+      "path": "floati/workflow_runner_fence.py",
+      "sha256": "2a9a50ddc6e912d495375c9b77158cb6115602bdd44e4640a65df596ff00f17f"
+    },
+    {
+      "path": "floati/workspace_layout.py",
+      "sha256": "718430b02c5d0b714032dbe471069a059781c84dc4cc68185eec5309066fe665"
+    },
+    {
+      "path": "floati/worktree_safety.py",
+      "sha256": "44a4105398131b36bb0a5cfab7d77e8d12cd328c99cd96ab094dd52f68e86015"
+    },
+    {
+      "path": "roles/shipped/architect.json",
+      "sha256": "62d9d97fe3da9cf0bf839322eb8aef66c7098f717c768949c098a325fa403762"
+    },
+    {
+      "path": "roles/shipped/builder.json",
+      "sha256": "269f325859ab2c0c761b95ebe4531c8aa2087987abc4a023fb3416889b82d6ab"
+    },
+    {
+      "path": "roles/shipped/github-manager.json",
+      "sha256": "2a4333753bfd54445f9538bae492438202f49966e81242fa71cbea104dbd809d"
+    },
+    {
+      "path": "roles/shipped/researcher.json",
+      "sha256": "f448797094e2043a1c065e0cb8f4979af09152e821945c638a4b7efd471be47a"
+    },
+    {
+      "path": "roles/shipped/reviewer.json",
+      "sha256": "250ca8a31796de1c2aa77e4626dd5758010bf7450465abb1c8a66bba0066b3b9"
+    },
+    {
+      "path": "roles/shipped/sre.json",
+      "sha256": "65c2a571f9095da8f47cc619cee7967078164c4f0ce65ed92f3d21a2cfe68716"
+    },
+    {
+      "path": "schemas/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "schemas/v0/acceptance-receipt-record.schema.json",
+      "sha256": "84e19159a16a573231a758abc4752f4fca0077f704c2026fa19be390068b11f6"
+    },
+    {
+      "path": "schemas/v0/ack-receipt.schema.json",
+      "sha256": "8188f43bb403d773e348a7c1775e8f37193c76ee83c1a77c217bd618e66b640f"
+    },
+    {
+      "path": "schemas/v0/approval-decision-record.schema.json",
+      "sha256": "14ac195588ec46d6870436b53a12e5e37abf3fbf4a5bcd7995efc1d55fd1826a"
+    },
+    {
+      "path": "schemas/v0/approval-request-record.schema.json",
+      "sha256": "28d6de7be1aadf82e36ccd6b62df0dcbf8680f30d213e076d03967f1f0c748d7"
+    },
+    {
+      "path": "schemas/v0/attempt-harness-session-bound-record.schema.json",
+      "sha256": "50c85aedd42ce2d0c863bd6634d169efa4e35373a1672fd410fcba927c5f89ae"
+    },
+    {
+      "path": "schemas/v0/attempt-opened-record.schema.json",
+      "sha256": "d1a6df2abe1267dbe8aa6f02f73eea14d878ce86edccfbe28813bada5feeaa84"
+    },
+    {
+      "path": "schemas/v0/attempt-started-record.schema.json",
+      "sha256": "0c9be201d63e4d2455355fdac6f65e637f647016929316da22d3f88d45fbcc3c"
+    },
+    {
+      "path": "schemas/v0/attempt-terminal-record.schema.json",
+      "sha256": "0632f4ed2eafb05a184a4b2fc34c12000438d959d7685236732011515599f6cd"
+    },
+    {
+      "path": "schemas/v0/authority-grant-record.schema.json",
+      "sha256": "7f89e8097216b48b9bc0c45e6f4529918e636e95f28ddf252742ad432f26d3e9"
+    },
+    {
+      "path": "schemas/v0/bridge-consent-receipt.schema.json",
+      "sha256": "24c240ec8a967addee86d02d06cb5cc2a0dbd33b4aae48cb8290607bbc900937"
+    },
+    {
+      "path": "schemas/v0/bridge-denial-receipt.schema.json",
+      "sha256": "9425ffc2cc185a10a954c978856fdfbbb1468c8e2d76d3f323ef4cf5431efa60"
+    },
+    {
+      "path": "schemas/v0/bridge-forward-receipt.schema.json",
+      "sha256": "7123faf467c297a92510f399df10e18f935bd23e949a0cb771289fb8562756a2"
+    },
+    {
+      "path": "schemas/v0/bridge-record.schema.json",
+      "sha256": "eb9952182813715b3c413ffbc7e9b3c107f9d95c7ee465335e15cdcf49c3ee73"
+    },
+    {
+      "path": "schemas/v0/cancel-observed-record.schema.json",
+      "sha256": "3c37ffe16d8829045515d9092f7d3a03fb8cbccd5229f2ba3fb9fd2ee6df033c"
+    },
+    {
+      "path": "schemas/v0/cancel-requested-record.schema.json",
+      "sha256": "49af3175351d2d8fa9b515f202122cb1828c8a5971dba59f9f5065c4fef300ed"
+    },
+    {
+      "path": "schemas/v0/cancel-scope-resolved-record.schema.json",
+      "sha256": "832354daeb1e524b7f22f4f6c81fa8ae0bfa376c632b828604142463aa127b1c"
+    },
+    {
+      "path": "schemas/v0/cancel-signal-sent-record.schema.json",
+      "sha256": "c31d31d31582e516fa84ca9019c3e13cc9ae703af64955d6b886b8870a92392e"
+    },
+    {
+      "path": "schemas/v0/cancel-terminal-record.schema.json",
+      "sha256": "dfece6f90d6db120a5c4c7c0034a58e99b6c389f64280c815a9cce0431f99bd1"
+    },
+    {
+      "path": "schemas/v0/cancel-unconfirmed-record.schema.json",
+      "sha256": "97b66324c33dec76794bf90d5efecb3ed0cb8bd92da57bcdd6b195f0d02a5816"
+    },
+    {
+      "path": "schemas/v0/capability-record.schema.json",
+      "sha256": "ce0b89c6802dfd67b0c9f4fe82bb655d0df7303f830b7861e7f07b8af31ea66a"
+    },
+    {
+      "path": "schemas/v0/codex-app-server-notification.schema.json",
+      "sha256": "24e53571e4d1fbe54d567411713ca056f1e33e4fa96faa038a70d7c1f687ec38"
+    },
+    {
+      "path": "schemas/v0/codex-app-server-request.schema.json",
+      "sha256": "f83863ed45caa1a849a73c37ffafec706963d084cf8aad2af7b41e90bd7c5b90"
+    },
+    {
+      "path": "schemas/v0/codex-app-server-response.schema.json",
+      "sha256": "2110b0211799f5ac076d77270632664016d1d2c76b4dca26155fb2d406279e90"
+    },
+    {
+      "path": "schemas/v0/codex-wait-workspace-map.schema.json",
+      "sha256": "5f82e840883804a23749f11fe1b030ce4cd3917a0897b51ab2081d05dfd1cd03"
+    },
+    {
+      "path": "schemas/v0/context-absence-dataset.schema.json",
+      "sha256": "6045a35111170eaf8a494b11972e19cc3327c167f981a1fe77902dfdb2e6f7f8"
+    },
+    {
+      "path": "schemas/v0/context-projection.schema.json",
+      "sha256": "b95ce330c13f7600b73f318537156979374282a4abea0fb76db6b34d6390d860"
+    },
+    {
+      "path": "schemas/v0/decision-record.schema.json",
+      "sha256": "5cfb95ffa7bbf0dec82d78ac43778d9f9cb15c3aa4d503bef3a50851472836a6"
+    },
+    {
+      "path": "schemas/v0/declared-roots.schema.json",
+      "sha256": "e7d340335a5a45d57f8a154d72458fa522b4315ab8007f827f28e2ba5140f07a"
+    },
+    {
+      "path": "schemas/v0/delivery-receipt.schema.json",
+      "sha256": "26273a519f9427758cb0df0580d64094894fb6ee8cf6902bec7e460ccd5c76c1"
+    },
+    {
+      "path": "schemas/v0/denial-receipt.schema.json",
+      "sha256": "d0f29161a9595056a90fe760ecd1fde04befe1401be7d0c1360c4a5f3d2ffcf3"
+    },
+    {
+      "path": "schemas/v0/doctor-artifact.schema.json",
+      "sha256": "1a6689025000ae0e7c06e9c202bc8526a2ef944fcf2849e7540ae49575965848"
+    },
+    {
+      "path": "schemas/v0/fleet-status-artifact.schema.json",
+      "sha256": "42e3e9d3cbe785f5231402ed7b9a745057d5e402355cf5fff6f0ea9ffa4ea5ed"
+    },
+    {
+      "path": "schemas/v0/fleet-update-binding.schema.json",
+      "sha256": "86f3b93303eacc19e7892036fa163a0238e3da2eada57ec18c9ed34ce7d91b68"
+    },
+    {
+      "path": "schemas/v0/gateway-approval-forward-record.schema.json",
+      "sha256": "f0b3b19b05f48bf61cc55746351a4234dd761cbbbd403b6023eb3044a60b8aa9"
+    },
+    {
+      "path": "schemas/v0/gateway-capability-declaration-record.schema.json",
+      "sha256": "35dc999173a9ada4e1a9f07b203587615ac35fa9737da6e5a33f8de910882fee"
+    },
+    {
+      "path": "schemas/v0/gateway-session-ingress-record.schema.json",
+      "sha256": "d50bf37b7d09b78fd6a6b16e53473ff4886a079b6835713350158092ab5d9f02"
+    },
+    {
+      "path": "schemas/v0/handoff-capsule.schema.json",
+      "sha256": "4c0cb8f9962a171f2e39c9bf607e7a923e3d28a95b8a400d2b60f19daa4e5be5"
+    },
+    {
+      "path": "schemas/v0/harbor-chart-topology.schema.json",
+      "sha256": "d40aea5eab73f2970c9bee6c688d702aa0ef7055f0439f0e20f689693313a648"
+    },
+    {
+      "path": "schemas/v0/harbor-chart-traffic.schema.json",
+      "sha256": "0057838657f513b060edd8320151f72888cd86ee06366915cc7cdf4041d03f8b"
+    },
+    {
+      "path": "schemas/v0/intake-snapshot-record.schema.json",
+      "sha256": "d46ec1bd9ed0e8440c52a5ae490a7d186f8c03763d38879ba0e64783fa77c6ff"
+    },
+    {
+      "path": "schemas/v0/liveness-presence-record.schema.json",
+      "sha256": "b4f332ebee08e62f40b82283b56c7a73a10ad48b4b0fa30bb57a5f652e4a8c99"
+    },
+    {
+      "path": "schemas/v0/local-gateway-config.schema.json",
+      "sha256": "b3b22e5a2d2f561fb38bb9825761c9b2b2668da4242d187713d98d47a0b0bbdd"
+    },
+    {
+      "path": "schemas/v0/message-envelope.schema.json",
+      "sha256": "073f238cef461b4a27f5796d518f112bb9b2d2fccb4857c4b9ad70f2c2344ec6"
+    },
+    {
+      "path": "schemas/v0/message-retracted-record.schema.json",
+      "sha256": "68a4add426b7695feb9bb79811059a0abb68a004a3b757c2a12199bdf482f1ce"
+    },
+    {
+      "path": "schemas/v0/mutual-exclusion-hold-record.schema.json",
+      "sha256": "260133d755bfa850560cf8c8a5e8154bc775bfae07aa480bdff1ffd4b5899e44"
+    },
+    {
+      "path": "schemas/v0/node-lease.schema.json",
+      "sha256": "cd887f8b73a23fc0b63accb02055d44728b442d89839cb50505a3f856dca1c01"
+    },
+    {
+      "path": "schemas/v0/node-lifecycle-projection.schema.json",
+      "sha256": "be49c7725e638d83b2cb1c25f49dcae2c73969d5b9dcc79edd6ad5f1a95a9b72"
+    },
+    {
+      "path": "schemas/v0/node-state-file-receipt.schema.json",
+      "sha256": "16de335aa1eb302787ab0400d03e88ad186d306b0ee994da36824952c0d2ab8c"
+    },
+    {
+      "path": "schemas/v0/plan-amendment-record.schema.json",
+      "sha256": "5da5ef85accefa85c311e6578f7cbef46d34a02807283a2968a3b8b3fd458cea"
+    },
+    {
+      "path": "schemas/v0/provider-switch-receipt.schema.json",
+      "sha256": "73bf2c963d3cf050b79fb9d02010d58eeccf09ef8fb9c8b80793d7132e874680"
+    },
+    {
+      "path": "schemas/v0/quota-receipt-record.schema.json",
+      "sha256": "37bc599dffd2f6d97cec5938c6f6880956532c3ebac88a3bf829f9aa0ae21305"
+    },
+    {
+      "path": "schemas/v0/receipts-read-bundle-v1.schema.json",
+      "sha256": "6a7b75863b8aa0ada07f271ba921c24440ef2c8089658a78d0c9a4626ef32cdf"
+    },
+    {
+      "path": "schemas/v0/receipts-read-bundle.schema.json",
+      "sha256": "1c2a66e5ee2b22df64955517b140e45b4cad7d1f52f793826004883f651f9a01"
+    },
+    {
+      "path": "schemas/v0/registry-entry.schema.json",
+      "sha256": "92dbbc728dcddd4d0ad974b64d51b85a5429492fd5b75bddbd2e4d2ef7452294"
+    },
+    {
+      "path": "schemas/v0/registry-role-record.schema.json",
+      "sha256": "59680578bfd6498e82b5b9adf0f9603d1c0247b172e5e56d7b9ed830e2555c95"
+    },
+    {
+      "path": "schemas/v0/retry-exhausted-record.schema.json",
+      "sha256": "037f844e8e0bd81f80e2e02278c42f7793a2007116c1d756019462e50a594305"
+    },
+    {
+      "path": "schemas/v0/retry-scheduled-record.schema.json",
+      "sha256": "9a013220c1c0854465e29556916da65a37b6ee6285fc2d1579d781abb101d61e"
+    },
+    {
+      "path": "schemas/v0/role-template.schema.json",
+      "sha256": "7553e206f0f599e6e685b6aa04709076e9d510fcf3286dc1e9c79e4490ab695a"
+    },
+    {
+      "path": "schemas/v0/run-created-record.schema.json",
+      "sha256": "b64536b38b3feec9e3720c37c64ffe3c74804c0ff24cbfdef9d1e5bb51c3f664"
+    },
+    {
+      "path": "schemas/v0/run-dispatch-decision-record.schema.json",
+      "sha256": "339ca1f9bdad96e4988a5cf38e8b9306f48d4fc160ccc92a2a830e64feb0c2d5"
+    },
+    {
+      "path": "schemas/v0/run-environment-observed-record.schema.json",
+      "sha256": "949e2e092c25ea1a5384ec53505f4c9b36fc7421c3ce982644e84f1800f523b9"
+    },
+    {
+      "path": "schemas/v0/run-policy-bound-record.schema.json",
+      "sha256": "26a4b07e6c6fa6e8fe6e891eb1184a5dc7923c0a9b2a76de1d5017e1941771a4"
+    },
+    {
+      "path": "schemas/v0/run-result-accepted-record.schema.json",
+      "sha256": "f5a775265af9a20c8e28fc78385fc0b0ef0da11324f4ec98fbc20df609a39bcb"
+    },
+    {
+      "path": "schemas/v0/run-result-produced-record.schema.json",
+      "sha256": "c974a5023a2c92936e8db43d46c12b5b375e280a32bf1a4c6958583726e05498"
+    },
+    {
+      "path": "schemas/v0/run-result-verified-record.schema.json",
+      "sha256": "027494b950f76f434aa53048e27c14a6815b930ec1b4e74971f45eb2a9e788c7"
+    },
+    {
+      "path": "schemas/v0/run-terminal-record.schema.json",
+      "sha256": "e82aefa713a2889bfdd00e35b9ea60e7d3011a63653a079d9da8f9f968bc35fc"
+    },
+    {
+      "path": "schemas/v0/run-worker-pool-bound-record.schema.json",
+      "sha256": "a42aad1149c82b04501d7071689fc7a4e171e5c108f3968b99dd3a233817b336"
+    },
+    {
+      "path": "schemas/v0/session-adoption-record.schema.json",
+      "sha256": "cc27a528c9884cf6855d5452e18f06ff8d8ff62df95cb01cf6c1ff1158f9d5d1"
+    },
+    {
+      "path": "schemas/v0/session-release-record.schema.json",
+      "sha256": "e2ebd0098c2357241837d3263dd0577fec719437e3516309b996ec6a2a599356"
+    },
+    {
+      "path": "schemas/v0/stale-attempt-evidence-record.schema.json",
+      "sha256": "d42955986e159be3a041af8f325042ea05f142ca980c58cbe73e7a839a7b71f5"
+    },
+    {
+      "path": "schemas/v0/stale-evidence-adopted-record.schema.json",
+      "sha256": "d72e575c411374433bf183baf2c61fcfcdf3578ffd986bb596761de39edbcf06"
+    },
+    {
+      "path": "schemas/v0/supervisor-orphaned-record.schema.json",
+      "sha256": "9be26f1de3e12784a670d5a7aaa4dc477b5338d85e093c93439f230d3072da6a"
+    },
+    {
+      "path": "schemas/v0/task-contract-record.schema.json",
+      "sha256": "1d0500e15ed0099bb05f04bd946f81be5512dd323e88754336cba22b3e8bd542"
+    },
+    {
+      "path": "schemas/v0/tide-policy-record.schema.json",
+      "sha256": "9df7aabec5578746185ea81f8f1f22ebfaa73252fcc70e318be01d5267b520ea"
+    },
+    {
+      "path": "schemas/v0/tide-receipt-record.schema.json",
+      "sha256": "641328a24b22a9a4248b1801726e3db1e2792e290c55eb34f162ddbe14b11afd"
+    },
+    {
+      "path": "schemas/v0/tide-testimony-record.schema.json",
+      "sha256": "43e9db48b8030f8f4036f63a4e419de5087c5a31cd101aacd8fb3c187947dc04"
+    },
+    {
+      "path": "schemas/v0/wake-cause-record.schema.json",
+      "sha256": "7e2c6eb3d8b29d6dc382833e769ac4af70c42058e72b4012468f35446e6e975a"
+    },
+    {
+      "path": "schemas/v0/wake-control-receipt.schema.json",
+      "sha256": "405f0395cdb8bdf1278f558da4997373d9f9371d49e9dda92679fe56a5e285dc"
+    },
+    {
+      "path": "schemas/v0/wake-daemon-adapter-record.schema.json",
+      "sha256": "8ba9102ac7542997a9b99220134c1bc20fbd73a33ef2aff8caaec9958e89103b"
+    },
+    {
+      "path": "schemas/v0/wake-daemon-consent-receipt.schema.json",
+      "sha256": "8235046a508448997d6019e20fe3cc73a84f66d4780399b3a960b4c1703a28c3"
+    },
+    {
+      "path": "schemas/v0/wake-daemon-lifecycle-receipt.schema.json",
+      "sha256": "eb20fad8ca8644864b32174f75db0c9d288e2befdd00319988cf4f48cd22066d"
+    },
+    {
+      "path": "schemas/v0/work-item-record.schema.json",
+      "sha256": "9fba00d4a18cf82adf956aa78757e3af26ca7af8aa595ece14c24a0ccba05822"
+    },
+    {
+      "path": "schemas/v0/work-transition-record.schema.json",
+      "sha256": "335d701cf216462a08a612955ce7478e176c7c7b1fbac2ceebca55eac6f92a21"
+    },
+    {
+      "path": "schemas/v0/worker-receipt-record.schema.json",
+      "sha256": "7f5f3231d21d4961d91cc08124fa0dc1b93386e5474b41874d4461014d160201"
+    },
+    {
+      "path": "schemas/v0/worker-refusal-record.schema.json",
+      "sha256": "45d3e6646200f09d201ed94c675cd63952bec0ea26f9466a4ebf31728e5b403f"
+    },
+    {
+      "path": "schemas/v1/ack-receipt.schema.json",
+      "sha256": "8b15d2ab9dc05e79a8b0b81bf844dfb45fe862cfc7b8798c2f1bde660d6bb4d2"
+    },
+    {
+      "path": "schemas/v1/approval-consumed-for-resume-record.schema.json",
+      "sha256": "fe99393499fce784ded819894ae1f77ddda157bb09f873b757bf0b2c59a6af94"
+    },
+    {
+      "path": "schemas/v1/approval-decision-record.schema.json",
+      "sha256": "23a115237aac52b48e9395fb5b05dc36d6fa8863354df0867dbbfdeb841972c2"
+    },
+    {
+      "path": "schemas/v1/approval-request-record.schema.json",
+      "sha256": "665c4719401d8bd0bbf95bf9370d7c857541e5780547de8a504d5d783586dd3d"
+    },
+    {
+      "path": "schemas/v1/attempt-cancelled-before-start-record.schema.json",
+      "sha256": "9ac7045be0718ba5f0b71b13ca4355b4e69756ff35884c0972f79927c27d5b61"
+    },
+    {
+      "path": "schemas/v1/attempt-harness-session-bound-record.schema.json",
+      "sha256": "65c6c335574b65897ad84852b53e472f5d4be78dd5a3d0abc00f65daca8fefbd"
+    },
+    {
+      "path": "schemas/v1/attempt-spawn-policy-bound-record.schema.json",
+      "sha256": "a02fe23d670584997eaf7b4a48ccbb2267b14804e0c852f08fcb1c52f2bb93b6"
+    },
+    {
+      "path": "schemas/v1/attempt-suspended-for-approval-record.schema.json",
+      "sha256": "81187a65d7bb73a4334494b54691ab4059de2c729bbeeb7f5302915ac749f4e8"
+    },
+    {
+      "path": "schemas/v1/bus-epoch-roll-receipt.schema.json",
+      "sha256": "2c091c8cb8d619de42b71ec30e3a150645bcba02f4d6d7c43ba7da5e34ce0fe5"
+    },
+    {
+      "path": "schemas/v1/capability-grant-record.schema.json",
+      "sha256": "49f8ce21f6c9be246d85de8a032a6f8ea5b9261a6ac8d6248422ca451b169ff5"
+    },
+    {
+      "path": "schemas/v1/capability-revoked-record.schema.json",
+      "sha256": "bdf51a1049f0dd46a5d14ccf92794dcc1a22e05b736ecdcd725a95852a44df06"
+    },
+    {
+      "path": "schemas/v1/capability-set-bound-record.schema.json",
+      "sha256": "915e72fb9f487e10512e655b32ca053ee85d89dd5e02043e7a90a81cb2305bbd"
+    },
+    {
+      "path": "schemas/v1/child-admitted-record.schema.json",
+      "sha256": "b7c48a0ea77105e7df7934bbacc6b30d988688d11dc5998b4e20ee7f1a89fdf7"
+    },
+    {
+      "path": "schemas/v1/child-rejected-record.schema.json",
+      "sha256": "ff05e6f17df2af318ec31ab9b505322c562664704153ea12daa081696faf8fb9"
+    },
+    {
+      "path": "schemas/v1/codex-wait-consent-receipt.schema.json",
+      "sha256": "63170d0d16ce636b6e8111f4be5c1be40e20b5ec834cc2feff67c09df8d6225c"
+    },
+    {
+      "path": "schemas/v1/codex-wait-exhaustion-receipt.schema.json",
+      "sha256": "35c4cd042a89f402114af456f6f534d5616aaa0e3406ced70dd6630e63ca4f8b"
+    },
+    {
+      "path": "schemas/v1/codex-wait-session-receipt.schema.json",
+      "sha256": "79cb1142f27bcf061c0c8d68cafc7a5897a9426ec3ec83365124f1f1d1ef1e3f"
+    },
+    {
+      "path": "schemas/v1/compensation-executed-record.schema.json",
+      "sha256": "2eb5674f67a6c6031cbf7bb436e2cbdde6d99d4efe71b354a2d48759d101dce5"
+    },
+    {
+      "path": "schemas/v1/compensation-proposed-record.schema.json",
+      "sha256": "50c5de4c430ca966227e9772813978d75c657177b7e7ce2dbba27a7428c9ea63"
+    },
+    {
+      "path": "schemas/v1/credential-lease-consumed-record.schema.json",
+      "sha256": "2b62394122c0df05b38b9c842354655ebbcf057d96e567dcfe04bb59a9e4bf46"
+    },
+    {
+      "path": "schemas/v1/credential-lease-granted-record.schema.json",
+      "sha256": "d62f48d6c1e32dabf085179ff46394a72d9d42698e93bd36dc836d249ccc9718"
+    },
+    {
+      "path": "schemas/v1/credential-lease-revoked-record.schema.json",
+      "sha256": "61f8b24c43f63bc65868ce86e9977e39b9c81eb309b9f8a224e475acffc5593d"
+    },
+    {
+      "path": "schemas/v1/descendant-observation-closed-record.schema.json",
+      "sha256": "c9716fac817038820055c9ae3044c165e30858c62c543f25acd4514acada3282"
+    },
+    {
+      "path": "schemas/v1/doctor-artifact.schema.json",
+      "sha256": "3aec24fd7ec170e04adca43b1f1c81e7190b392ee948eeec4ba3015080067f81"
+    },
+    {
+      "path": "schemas/v1/effect-acknowledged-record.schema.json",
+      "sha256": "2d301a8a2fe388e40e550dd5ddb35dc7edffdfdc295b44cba92c13b0cfb451c6"
+    },
+    {
+      "path": "schemas/v1/effect-confirmed-record.schema.json",
+      "sha256": "438f14430db560f22096af4027bb9a44811cf3f4fd1741202be67473a4469700"
+    },
+    {
+      "path": "schemas/v1/effect-dispatched-record.schema.json",
+      "sha256": "88b1b6931ea3e1851da46247e3c467ade424ad5103c00079367ba914a2b6b0f4"
+    },
+    {
+      "path": "schemas/v1/effect-failed-record.schema.json",
+      "sha256": "ceec4a9643e9a0e8bc14d1421484e3f8d69d63e4320ca161906600637c0cb7df"
+    },
+    {
+      "path": "schemas/v1/effect-intent-record.schema.json",
+      "sha256": "d08402ca748f91ed54e55eb784a6ce421254920b61970469291802c6641a125a"
+    },
+    {
+      "path": "schemas/v1/effect-reconciled-record.schema.json",
+      "sha256": "bc57d5b972dcce1bb8638a131c629914ce375011e89d426e5e750393014abb1d"
+    },
+    {
+      "path": "schemas/v1/effect-record-common.schema.json",
+      "sha256": "3fda8dbc9f7da599dacb6c59f2c73e2f80e75bab75f8b385d6cec66acca9500c"
+    },
+    {
+      "path": "schemas/v1/effect-status-artifact.schema.json",
+      "sha256": "f904161c875ca0bd6fd518356776c138f4a5c769e1c8181b637e9186ff6fb9e4"
+    },
+    {
+      "path": "schemas/v1/effect-unknown-record.schema.json",
+      "sha256": "42feef268efec8c30a4a484cb6e25a5f3e2cc24f3e373bf20b298881afd50c07"
+    },
+    {
+      "path": "schemas/v1/exact-items-cancel-requested-record.schema.json",
+      "sha256": "7eda5982af90994fc85c009d7c9370f102e044bb17057fbc4f6f137516f5616e"
+    },
+    {
+      "path": "schemas/v1/exact-items-cancel-scope-resolved-record.schema.json",
+      "sha256": "cededad3ababf2e6ad96e45c4287ca95974c06323c7159cda66e5b06a6afba1e"
+    },
+    {
+      "path": "schemas/v1/fleet-status-artifact.schema.json",
+      "sha256": "b50f6141a18a86bed48bc7994807a035bd46056e702c620f2152c89928851c80"
+    },
+    {
+      "path": "schemas/v1/fleet-update-receipt.schema.json",
+      "sha256": "6d7064a1b440dd509c50f93b3da360af4d2ff9a2929649494f00a372ba5c1c50"
+    },
+    {
+      "path": "schemas/v1/ledger-repair-receipt.schema.json",
+      "sha256": "cfe1735ca1a1371ff656481d4f59f85be0b690bc229f13622422e569f09ad591"
+    },
+    {
+      "path": "schemas/v1/mcp-integration-pin.schema.json",
+      "sha256": "998572325759edec81211cf3bf5d57d85ac06f99163330dafa4eec46e0f454e5"
+    },
+    {
+      "path": "schemas/v1/overlap-report-fact.schema.json",
+      "sha256": "1aed84ded8a2954b0b5c94939814d1b73f18422ea34ef2f83f19d23d1aa9ef64"
+    },
+    {
+      "path": "schemas/v1/run-admission-bound-record.schema.json",
+      "sha256": "249bcce953d5aee57c4e8cf07640b95394605b9c363408e727eb36356036c519"
+    },
+    {
+      "path": "schemas/v1/run-dispatch-decision-record.schema.json",
+      "sha256": "ee21b6baed46a4f08b45aff08689e9bc1d8130495f2b0f145a485b91c6163815"
+    },
+    {
+      "path": "schemas/v1/run-manifest-fact.schema.json",
+      "sha256": "2200874b542cc1aa811570232d6d951f85880222f369ecf11c0a3e880a159af2"
+    },
+    {
+      "path": "schemas/v1/run-result-accepted-record.schema.json",
+      "sha256": "d14bbad8ad4420ef56f9202f4cc91cd225d190f136dea12e3aeea5844807e534"
+    },
+    {
+      "path": "schemas/v1/run-segment-opened-record.schema.json",
+      "sha256": "91389185a801ced9ac655bd0ebfe847f8241f4e31f10d0f137b08057a4a5d625"
+    },
+    {
+      "path": "schemas/v1/run-segment-sealed-record.schema.json",
+      "sha256": "aebf652010995f6f875467e34cf1e2d7cf8819d51d17aac08dc80338e47be313"
+    },
+    {
+      "path": "schemas/v1/run-spawn-admission-enabled-record.schema.json",
+      "sha256": "4e596fb9ab4fc6c27cd562cc0d6153236ea3ab1dfae6c539f7d83a09b54f3895"
+    },
+    {
+      "path": "schemas/v1/sequencer-epoch-record.schema.json",
+      "sha256": "3dfd0c83b770aae54655da834425ead7560d627be0bfe3bcae371b13422409b1"
+    },
+    {
+      "path": "schemas/v1/spawn-child-cancelled-without-attempt-record.schema.json",
+      "sha256": "ed724a89248f7dc9451b85188a24a8cabdabb9c513b2b327828a872ee5c1c87c"
+    },
+    {
+      "path": "schemas/v1/spawn-group-aborted-record.schema.json",
+      "sha256": "da0dcd969d6ada93a457b1c74d79b0607c4117f69e0c76f534465fcf9f93e648"
+    },
+    {
+      "path": "schemas/v1/spawn-group-closed-record.schema.json",
+      "sha256": "c9880ac28e9f28b7ecca59dff4debe1bb41eac83ec50f7c6c8cea27ea86b297a"
+    },
+    {
+      "path": "schemas/v1/spawn-group-created-record.schema.json",
+      "sha256": "9c75463715ff618cbb19bb8920e35fd24f876af3af0df0200084518bb2473eca"
+    },
+    {
+      "path": "schemas/v1/spawn-late-result-disposition-record.schema.json",
+      "sha256": "66b91ec530ca68597eeeb969d786b47935c8e59287ba846df88ee3af10f1ce74"
+    },
+    {
+      "path": "schemas/v1/spawn-plan-amendment-record.schema.json",
+      "sha256": "33ec2bfb94a6e0b01f7dcff55015bd0fba8fe958bd59cd37a19e9e5e9413ec4d"
+    },
+    {
+      "path": "schemas/v1/thread-attachment-detached-record.schema.json",
+      "sha256": "7c4a40b619da36f158f0245a4e197478110cf56fe11ff883928cd97c04864ba7"
+    },
+    {
+      "path": "schemas/v1/thread-attachment-registered-record.schema.json",
+      "sha256": "060f3fd9f73d82bce62c171c1850875ee9cf248633c184fe367bfa87750e6532"
+    },
+    {
+      "path": "schemas/v1/thread-observation-recorded-record.schema.json",
+      "sha256": "cda4c739b64152269e2d0ef4b9ac43979ca513c2be48dc9fbe90398de2e1ada3"
+    },
+    {
+      "path": "schemas/v1/thread-observation-status-artifact.schema.json",
+      "sha256": "2b94ff49e63b12b820154a3b21e1b557653da05ed6a33b36cc7cb36cefb7c9fe"
+    },
+    {
+      "path": "schemas/v1/tide-policy-record.schema.json",
+      "sha256": "ed757dde0d1ebfb32fee51129aa5244f37188f93725567d7941097b0ae5dd041"
+    },
+    {
+      "path": "schemas/v1/tide-receipt-record.schema.json",
+      "sha256": "70fa604c0cbebcf2ddcd77391fbe316b3204e98d38c09f73f6e7ae2d47359bb0"
+    },
+    {
+      "path": "schemas/v1/untracked-descendant-record.schema.json",
+      "sha256": "ba11bb315bb4956a96bbbefbf74f8ea9909a7b470f7458e765eb21bc1bbff8ee"
+    },
+    {
+      "path": "schemas/v1/wake-attempt-record.schema.json",
+      "sha256": "76aef8e5e3ca6b89bc3e0f85f03975362e336624d2699a1f8ded0f3611a29e88"
+    },
+    {
+      "path": "schemas/v1/wake-daemon-adapter-record.schema.json",
+      "sha256": "32f2a552851d8212ca253ac52f0c704b5d9b04a1ce29d2ca66bf19d2ce70736c"
+    },
+    {
+      "path": "schemas/v1/wake-daemon-consent-receipt.schema.json",
+      "sha256": "0cf2c06e41dfc0e1d2befbfd07e5a2fac3428d5abcc651e2d62547f5d8b4154a"
+    },
+    {
+      "path": "schemas/v1/wake-daemon-lifecycle-receipt.schema.json",
+      "sha256": "5fd57eea18b7d056311e22770ad60442f6234c8d881224e33404ab35d95188cf"
+    },
+    {
+      "path": "schemas/v1/wake-decision-artifact.schema.json",
+      "sha256": "a605e23fcf2a58deabddae864e62e3df6f55230a7f3393c06af1ab6537177897"
+    },
+    {
+      "path": "schemas/v1/wake-health-fact.schema.json",
+      "sha256": "cb963f0764ebb64fa6ab5c0929df93da97ada2ca306ef8ff64b879439f9b478e"
+    },
+    {
+      "path": "schemas/v1/wake-hold-receipt-record.schema.json",
+      "sha256": "3730ebe158d139c8a33cd9f1a432ddc859c692ce9abd8cd8f69fef149c272526"
+    },
+    {
+      "path": "schemas/v1/wake-path-status-artifact.schema.json",
+      "sha256": "4b2832d3fa883b7d59fa2039f53aaa00f830ea0c75d8137ae15bed11863420b0"
+    },
+    {
+      "path": "schemas/v1/wake-waiter-exit-receipt.schema.json",
+      "sha256": "f1f336dc88c163a6821762decf76b49ae4319aa9e71349e43fec708af662844d"
+    },
+    {
+      "path": "schemas/v1/watch-artifact.schema.json",
+      "sha256": "b8ed9122d3d17ecb366d7c8fd3ba3d0d0a2eb028b5a0daa6e518f8c8753f3717"
+    },
+    {
+      "path": "schemas/v1/workspace-seat-declaration.schema.json",
+      "sha256": "f6160d762abc85df0afabf6287122c2e108f4050a581d51cc378055f351088c5"
+    },
+    {
+      "path": "scripts/floati",
+      "sha256": "13da57c446d9c7151e2779e3e94e7ef79fa8c3ec18c95e377e34788a2bf64ab2"
+    },
+    {
+      "path": "scripts/floati-codex-wait",
+      "sha256": "1d0d116f18880df885b99d7aeae5f82a25abd600d06e577c2ec30b656067d06b"
+    },
+    {
+      "path": "scripts/floati-quota-statusline",
+      "sha256": "c5b347c5446f9aa4dd8a01592228d367d022335cb85f252a5d25a1e97e29cc07"
+    }
+  ],
+  "ownership": {
+    "destination": "\u002fprivate/tmp/floati-m4-codex-20260905/installed",
+    "entrypoint": "scripts/floati",
+    "entrypoint_sha256": "13da57c446d9c7151e2779e3e94e7ef79fa8c3ec18c95e377e34788a2bf64ab2",
+    "kind": "floati_standalone",
+    "manager": null,
+    "remedy": null
+  },
+  "schema_version": 1,
+  "source_ref": "origin/main",
+  "source_sha": "1a17f706f5ece1cc3a3d0e5efa4a05b85bb5aade"
+}

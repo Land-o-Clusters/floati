@@ -1,0 +1,85 @@
+{
+  "name": "release gate",
+  "on": {
+    "pull_request": {},
+    "workflow_call": {},
+    "workflow_dispatch": {}
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "full-selftest": {
+      "if": "github.repository == 'Land-o-Clusters/floati'",
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "os": ["ubuntu-24.04"]
+        }
+      },
+      "runs-on": "${{ matrix.os }}",
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "fetch-depth": 0
+          }
+        },
+        {
+          "name": "Require full history for the deployment writer",
+          "shell": "bash",
+          "run": "set -euo pipefail\ntest \"$(git rev-parse --is-shallow-repository)\" = false || { echo \"Full Git history required. Use fetch-depth 0.\" >&2; exit 1; }"
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.9"
+          }
+        },
+        {
+          "name": "Install the real tools the selftest asserts against",
+          "shell": "bash",
+          "run": "set -euo pipefail\npython3 -m pip install --disable-pip-version-check --quiet pillow jsonschema\nif [ \"${RUNNER_OS}\" = \"Linux\" ]; then\n  sudo apt-get update -qq\n  sudo apt-get install -y -qq minisign\nelse\n  brew install minisign\nfi\nminisign -v"
+        },
+        {
+          "name": "Run complete artifact selftest",
+          "run": "python3 -m floati.selftest"
+        }
+      ]
+    },
+    "public-fences": {
+      "if": "github.repository == 'Land-o-Clusters/floati'",
+      "needs": "full-selftest",
+      "runs-on": "ubuntu-24.04",
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v4"
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.9"
+          }
+        },
+        {
+          "name": "Run source scrub",
+          "run": "python3 -c 'from pathlib import Path; from floati.scrub import scan_generated_tree; hits=scan_generated_tree(Path.cwd()); print(hits); raise SystemExit(bool(hits))'"
+        },
+        {
+          "name": "Run byte-level public name fence",
+          "run": "python3 scripts/public_name_fence.py ."
+        },
+        {
+          "name": "Refuse a version spelled two different ways",
+          "run": "python3 -m floati.release --repository-root ."
+        }
+      ]
+    }
+  }
+}

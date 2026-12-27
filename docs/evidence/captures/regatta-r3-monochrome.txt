@@ -1,0 +1,18 @@
+⊙ FLOATI // LIVE HARBOR MAP
+~ ≈ ~ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ESTATE // 2 PIERS // 4 VESSELS
+
+╭─ ▶ ● PIER demo-fleet  LAST 12s ──────────
+│    ● ▤ VESSEL demo-architect ⚑  Architect  ⣀⣠⣤⣶⣿
+│    ◐ ▤ VESSEL builder-core  Codex  ⣿⣶⣤⣠⣀
+╰──────────────────────────────────────────
+
+╭─   ○ PIER regatta  LAST 305s ──────────
+│    ○ ▤ VESSEL harbor-master ⚑  Architect  ⣀⣀⣀⣀⣀
+│    ● ▤ VESSEL builder-six  Codex  ⣀⣤⣠⣶⣿
+╰──────────────────────────────────────────
+
+CHANNELS ────────────────────
+  demo-fleet ─────────▶ regatta
+
+↑/k ↓/j select  enter detail  q quit

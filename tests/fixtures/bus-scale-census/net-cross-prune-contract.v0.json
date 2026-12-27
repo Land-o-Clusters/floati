@@ -1,0 +1,79 @@
+{
+  "commands": [
+    {
+      "arguments": [
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": "ROOT",
+          "mutually_exclusive_group": null,
+          "name": "root",
+          "nargs": null,
+          "option_strings": [
+            "--root"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": "PAIR_ID",
+          "mutually_exclusive_group": null,
+          "name": "pair_id",
+          "nargs": null,
+          "option_strings": [
+            "--pair-id"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        },
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": "FILE",
+          "mutually_exclusive_group": null,
+          "name": "archive",
+          "nargs": null,
+          "option_strings": [
+            "--archive"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "artifact_schema_version": null,
+      "example_argv": [
+        "cross",
+        "prune",
+        "--root",
+        "\u002fprivate/tmp/floati-contract",
+        "--pair-id",
+        "value",
+        "--archive",
+        "value"
+      ],
+      "executable": true,
+      "mcp_exposure": "never",
+      "mcp_omit": [],
+      "mcp_required": [],
+      "mutually_exclusive_groups": [],
+      "path": [
+        "cross",
+        "prune"
+      ],
+      "program": "floati cross prune",
+      "public": true
+    }
+  ],
+  "schema_version": 0
+}

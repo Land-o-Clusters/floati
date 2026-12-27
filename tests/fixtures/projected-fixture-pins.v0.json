@@ -1,0 +1,144 @@
+{
+  "fixtures": {
+    "tests/fixtures/bus-scale-census/attended-pairing-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "77be295ab0b71688682e9ba7915d78068240b633e90112113cd576ec8f0662a1",
+      "source_sha256": "f0754d52e0786d434c16c61edac9fcb04ca5be8b9956bf45604c6fa750afe60a"
+    },
+    "tests/fixtures/bus-scale-census/cross-python-contract.v0.json": {
+      "adapters": [],
+      "projected_sha256": "1e5d965abd9a346b5f3e226669fa2b057e8906e4c095ee38e3cf0e6c108fb69a",
+      "source_sha256": "1e5d965abd9a346b5f3e226669fa2b057e8906e4c095ee38e3cf0e6c108fb69a"
+    },
+    "tests/fixtures/bus-scale-census/installed-listener-contract.v0.json": {
+      "adapters": [],
+      "projected_sha256": "fad6b41c2e9dbfee6615583732d6d738e99bcc417a5942538d3305570852208f",
+      "source_sha256": "fad6b41c2e9dbfee6615583732d6d738e99bcc417a5942538d3305570852208f"
+    },
+    "tests/fixtures/bus-scale-census/installed-pairing-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "e282cb1fdf34712510077fcc7ada39e824151b44354228408ec3bb7a7848264d",
+      "source_sha256": "430229a0b1c6b01c895a576e85273134f15a5b35d667557f680d8c4bc1ec5660"
+    },
+    "tests/fixtures/bus-scale-census/native-command-amendment-0aeb5d0a.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "d8daf742cdd7ef76f5e916d9efbbb809cec4f07b7a62e3a256c2c6a4cbb909b6",
+      "source_sha256": "1d564e1d88343cd278a709e56a90063b59615ec9bedae81c29b645872bb21140"
+    },
+    "tests/fixtures/bus-scale-census/native-command-amendment-422e614b.json": {
+      "adapters": [],
+      "projected_sha256": "0e99b3cc1e47c53f2e9f220cea39f8ba5c8e8e440a0b03436c1c0bcf3c8a4c06",
+      "source_sha256": "0e99b3cc1e47c53f2e9f220cea39f8ba5c8e8e440a0b03436c1c0bcf3c8a4c06"
+    },
+    "tests/fixtures/bus-scale-census/native-command-amendment-4aa55427.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "45dbea3df203ed50865be6902f8a6fb79c32411f9649d154f4a056a5606bb390",
+      "source_sha256": "c19992536c3309ca5dfa69ab1bf0ad89220bc6ace61b95d54c301c3ed0c85c3a"
+    },
+    "tests/fixtures/bus-scale-census/native-command-amendment-7d0c404e.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "504592b97655a9b8ed2e4e3d61f389338800491ced8ffaef242ecb0ebdafb4b3",
+      "source_sha256": "0aae1d48ec08b1ffb4bf8997e96bdc37e890bdc152819cf7af297bd7026c45b8"
+    },
+    "tests/fixtures/bus-scale-census/native-command-amendment-7faae5cd.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "9d12e4614b30cec7d54da5a1e0f844a3f03413578892402f106875957d77b576",
+      "source_sha256": "f97fca08deced2ecd016a7b849e4367e5118fdd5a3be6268ad99b36f68fcfc7a"
+    },
+    "tests/fixtures/bus-scale-census/native-command-amendment-993dc54d.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "46bd3ebceaccd067b5e1725043fda8fbe857a10c8bb6b1d050ebc8d1aedc0ebc",
+      "source_sha256": "4bfd72ffd72ecb16a6592e760926d10de3ff5f6846f4a519bcbe3d09f31b3324"
+    },
+    "tests/fixtures/bus-scale-census/native-command-amendment-d6263c86.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "b48610a9e09ea09559903ad86c8f5428f72ce3fa4af03997f16be606f0bf976d",
+      "source_sha256": "49ebe13c9764e4f7653466a05364301615d15e13f23675f4517df80e4abf3f49"
+    },
+    "tests/fixtures/bus-scale-census/native-command-contract-1f2f40f6.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "87e260846a0d7f96d50e6679b41b493df1850f8c292340bd56845a2444f0f9c4",
+      "source_sha256": "a1fb6f496762b9c56164ecef3eb6d6c189f3698cd9c0c38b27206fd2328560f8"
+    },
+    "tests/fixtures/bus-scale-census/native-command-contract-dca44932.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "713a72b274d32ed54a367465d3345f2851781f71076afe3684b6b3a9a20838be",
+      "source_sha256": "cf70f08cec6725a53cb58066833495fa68a4b68e16c81bf5b0507b9b2f31889b"
+    },
+    "tests/fixtures/bus-scale-census/native-command-contract-f971841e.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "22f77cfdbc3e4914b98367f680a12b6a9f3d77163753cf0b0aea92d407491c47",
+      "source_sha256": "81ebacc8fa0a9661d3e4e8fb268eac3fd88ee4a4b3f544bb0964556572502faf"
+    },
+    "tests/fixtures/bus-scale-census/net-cross-prune-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "8a98776e74002579d02255c585efd8b069be35aa3d06b218f171f3714a8fb74b",
+      "source_sha256": "cdc305437091d070a678d401dd154857a32be7a0c4375c368a25ac517ae25857"
+    },
+    "tests/fixtures/bus-scale-census/node-questions-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "f3c8ea3f7a57d2ba97a5c4a2592d45d385dddbdd7e4bff14027da37131b7f77b",
+      "source_sha256": "4f2e2389867b82bd28ebba58c0c5415fa92f19c12e0ec67caf3593bea2de0afe"
+    },
+    "tests/fixtures/bus-scale-census/ssh-qualification-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "627e1968c8296a046db75784d0dc8f26f13852bf2c7b81918c8d10e7bb466ddd",
+      "source_sha256": "68816bc3233590cdcfc0ee1185e5427798c412f2a0a7c285df7b96bb7932528b"
+    },
+    "tests/fixtures/bus-scale-census/status-live-read-amendment.v0.json": {
+      "adapters": [],
+      "projected_sha256": "cfa0b8ed80761496ec0b6a22c648523cee76c8644508e704fcc8d1dc3b34871a",
+      "source_sha256": "cfa0b8ed80761496ec0b6a22c648523cee76c8644508e704fcc8d1dc3b34871a"
+    },
+    "tests/fixtures/g1-witness-artifact/native-completed.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "841fa767b17bcc65d71776a58b2d82dba47e98cf744ef25aabcec94836de4d08",
+      "source_sha256": "9542c2030e6a4a08412e46ebac89205144768333e2bb0f64ceea3f9025cac30d"
+    },
+    "tests/fixtures/node-spinup-command-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "11facaa9fc2d6d99f204e4ebde92695c59e4da753f651a789c5b9358ec97fd71",
+      "source_sha256": "57c5fd86638fff7456513814f152d5abfe2102253e55fc60aeaa6093087d1e80"
+    },
+    "tests/fixtures/update-prepare-command-contract.v0.json": {
+      "adapters": [
+        "machine_literal_escape"
+      ],
+      "projected_sha256": "4247a354cb4f0d8bd9ddf20a282fdddd5a4ebf025df624915bee3aac6b495775",
+      "source_sha256": "0b7be914b7be262b9337d65e27e09483d701095f4a1e4b6e33b53a62f91d76e1"
+    }
+  },
+  "schema_version": 0
+}

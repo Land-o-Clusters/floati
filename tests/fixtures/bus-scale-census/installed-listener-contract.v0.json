@@ -1,0 +1,24 @@
+{
+  "commands": [
+    {
+      "arguments": [],
+      "artifact_schema_version": null,
+      "example_argv": [
+        "cross",
+        "listen"
+      ],
+      "executable": true,
+      "mcp_exposure": "never",
+      "mcp_omit": [],
+      "mcp_required": [],
+      "mutually_exclusive_groups": [],
+      "path": [
+        "cross",
+        "listen"
+      ],
+      "program": "floati cross listen",
+      "public": true
+    }
+  ],
+  "schema_version": 0
+}

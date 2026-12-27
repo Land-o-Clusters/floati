@@ -1,0 +1,43 @@
+{
+  "commands": [
+    {
+      "arguments": [
+        {
+          "choices": [],
+          "default": null,
+          "item_type": "string",
+          "metavar": "ROOT",
+          "mutually_exclusive_group": null,
+          "name": "root",
+          "nargs": null,
+          "option_strings": [
+            "--root"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "artifact_schema_version": null,
+      "example_argv": [
+        "cross",
+        "qualify-ssh",
+        "--root",
+        "\u002fprivate/tmp/floati-contract"
+      ],
+      "executable": true,
+      "mcp_exposure": "never",
+      "mcp_omit": [],
+      "mcp_required": [],
+      "mutually_exclusive_groups": [],
+      "path": [
+        "cross",
+        "qualify-ssh"
+      ],
+      "program": "floati cross qualify-ssh",
+      "public": true
+    }
+  ],
+  "schema_version": 0
+}

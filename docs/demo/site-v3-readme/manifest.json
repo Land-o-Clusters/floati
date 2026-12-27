@@ -1,0 +1,82 @@
+{
+  "artifacts": [
+    {
+      "bytes": 156542,
+      "columns": 119,
+      "kind": "png",
+      "moment": "help",
+      "path": "floati-help-dark-source.png",
+      "rows": 30,
+      "sha256": "6d2edbd50b9812713e2a4ce213a6a244671bf557732e6022ab501c98e827ed0f",
+      "theme": "dark"
+    },
+    {
+      "bytes": 1039,
+      "columns": 119,
+      "kind": "transcript",
+      "moment": "help",
+      "path": "floati-help-dark-source.txt",
+      "rows": 30,
+      "sha256": "4eb72333227ef1328bdb0eef7048eacc794dfb6ade8c531da06f9376c50fcfb4",
+      "theme": "dark"
+    },
+    {
+      "bytes": 156924,
+      "columns": 119,
+      "kind": "png",
+      "moment": "help",
+      "path": "floati-help-light-source.png",
+      "rows": 30,
+      "sha256": "b35ec615d145cca2b4f9a2a811c16736d41f4cb4ea9624432807e673d84550ee",
+      "theme": "light"
+    },
+    {
+      "bytes": 1039,
+      "columns": 119,
+      "kind": "transcript",
+      "moment": "help",
+      "path": "floati-help-light-source.txt",
+      "rows": 30,
+      "sha256": "4eb72333227ef1328bdb0eef7048eacc794dfb6ade8c531da06f9376c50fcfb4",
+      "theme": "light"
+    }
+  ],
+  "captured_at": "2026-09-05T02:00:00.000Z",
+  "font": {
+    "cell_height": 25,
+    "cell_width": 11,
+    "face": ".SF NS Mono Light",
+    "path": "/System/Library/Fonts/SFNSMono.ttf",
+    "sha256": "55caaed55254a28ac793847e8976be16c5ba7cbad1ec2ee2d5d86d4e6b3fa0c1"
+  },
+  "generator": "scripts/capture-shot1-locf1.py",
+  "moments": [
+    {
+      "columns": 119,
+      "data_class": "real",
+      "name": "help",
+      "rows": 30,
+      "source": "live argparse command surface",
+      "surface": "floati --help"
+    }
+  ],
+  "schema_version": 0,
+  "source_sha": "7f5ce09cb17c879cd55357defd8a4697c4dbaf58",
+  "terminal": {
+    "column_margin": 4,
+    "columns": "content+margin",
+    "row_margin": 2,
+    "rows": "content+margin",
+    "source_scale": 2
+  },
+  "themes": {
+    "dark": {
+      "background": "#12161c",
+      "foreground": "#d8dee9"
+    },
+    "light": {
+      "background": "#f7f3eb",
+      "foreground": "#20252c"
+    }
+  }
+}

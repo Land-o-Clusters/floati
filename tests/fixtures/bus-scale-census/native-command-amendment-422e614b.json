@@ -1,0 +1,65 @@
+{
+  "commands": [
+    {
+      "arguments": [
+        {
+          "choices": [],
+          "default": false,
+          "item_type": "string",
+          "metavar": null,
+          "mutually_exclusive_group": null,
+          "name": "stdio",
+          "nargs": 0,
+          "option_strings": [
+            "--stdio"
+          ],
+          "positional": false,
+          "repeat": false,
+          "required": true,
+          "type": "boolean"
+        }
+      ],
+      "artifact_schema_version": null,
+      "example_argv": [
+        "cross",
+        "endpoint",
+        "--stdio"
+      ],
+      "executable": true,
+      "mcp_exposure": "never",
+      "mcp_omit": [],
+      "mcp_required": [],
+      "mutually_exclusive_groups": [],
+      "path": [
+        "cross",
+        "endpoint"
+      ],
+      "program": "floati cross endpoint",
+      "public": true
+    },
+    {
+      "arguments": [],
+      "artifact_schema_version": null,
+      "example_argv": [
+        "cross",
+        "pair",
+        "relay"
+      ],
+      "executable": true,
+      "mcp_exposure": "never",
+      "mcp_omit": [],
+      "mcp_required": [],
+      "mutually_exclusive_groups": [],
+      "path": [
+        "cross",
+        "pair",
+        "relay"
+      ],
+      "program": "floati cross pair relay",
+      "public": true
+    }
+  ],
+  "predecessors": {},
+  "schema_version": 0,
+  "source_commit": "422e614b93659fbccf1f1c57767b592c52636ee0"
+}

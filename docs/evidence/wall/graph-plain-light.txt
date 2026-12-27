@@ -1,0 +1,16 @@
+FLOATI // HARBOR CHART
+tenant: demo-fleet
+
+┌────────────────────┐
+│ builder-floati     │
+│ ACTIVE · 1 DRIVING │
+└────────────────────┘
+
+┌────────────────────┐
+│ demo-architect     │
+│ ACTIVE · 0 WORKERS │
+└────────────────────┘
+
+TRAFFIC
+builder-floati ── 4 envelopes · ! 1 denial ──▶ demo-architect
+demo-architect ── 3 envelopes · 0 denials ──▶ builder-floati

@@ -1,0 +1,68 @@
+{
+  "direct_files": [
+    {
+      "bytes": 445838,
+      "path": "board-glow.gif",
+      "sha256": "3e562a48987930d09c597e6a9624791a485eb46157eb625ccb16779e877d846c"
+    },
+    {
+      "bytes": 3614,
+      "path": "corpus.v0.jsonl",
+      "sha256": "86f9d8a289c1e3a21b46af1c0f645819d61f2127a338a4ad35a33409b88c3ee1"
+    },
+    {
+      "bytes": 80686,
+      "path": "harbor-chart-map.gif",
+      "sha256": "e155311b2ef1a5221e7d88e1587479d82a3844863b0ed3a8beb2fd07a22c7b46"
+    },
+    {
+      "bytes": 1533205,
+      "path": "hero-three-fault-replay.gif",
+      "sha256": "94af4a20c8f95e2b8250eaba9f92185e4bcd3cfc5acfa492e29916dc5ddc9e89"
+    },
+    {
+      "bytes": 625093,
+      "path": "install-moment.gif",
+      "sha256": "9d822a5d1b6765521e742804fe32b72e027e1aebfcd25df59dedf0e04711579a"
+    }
+  ],
+  "excluded_generated_files": [
+    "CAPTURE-INVENTORY.md",
+    "manifest.json"
+  ],
+  "generator": "scripts/capture-shot1-locf1.py",
+  "nested_manifests": [
+    {
+      "bytes": 1337,
+      "path": "mk-d1/manifest.json",
+      "sha256": "6c2d82269c2fe6b3254918c604b163449210dae7c3181b28db6318248f7eee93"
+    },
+    {
+      "bytes": 1203,
+      "path": "mk-d2/manifest.json",
+      "sha256": "360fe3f8a792f50c8c5a10710cac824c919a641d62530205e8a76f66faf73a43"
+    },
+    {
+      "bytes": 1268,
+      "path": "mk-d3/manifest.json",
+      "sha256": "854393f233301b633a9238a5f3931d84bac6de0b1ca41415d50a046e51834ff2"
+    },
+    {
+      "bytes": 10127,
+      "path": "site-v3/manifest.json",
+      "sha256": "14c3d973ef3e7c13e50adebce3b3a4d739d9a1471eb4aba1cfe45a9f4b4060c6"
+    },
+    {
+      "bytes": 2067,
+      "path": "site-v3-readme/manifest.json",
+      "sha256": "88bd4b3f1302f352a0398d08ca3cd85612334ceaeebf65ce9a6a0e79458ca223"
+    },
+    {
+      "bytes": 5684,
+      "path": "tui/manifest.json",
+      "sha256": "091e0d269f92ddb0aa62243f66c136299802286f79aac959d8a4a117e876da84"
+    }
+  ],
+  "root": "docs/demo",
+  "schema_version": 0
+}

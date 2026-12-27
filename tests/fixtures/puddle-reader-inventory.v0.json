@@ -1,0 +1,172 @@
+{
+  "schema_version": 0,
+  "puddle_sha": "31afae5e779621abee692a181f55f23fccf2ef26",
+  "harbor_base": "6c9fc5c24be542eb06e3e70ba45ea7c28fbe8490",
+  "shipped_reader_count": 12,
+  "readers": [
+    {
+      "artifact": "doctor.json",
+      "reader": "Sources/PuddleFleetObservation/FleetDoctorReader.swift:64",
+      "wire": "doctor stdout artifact v0. evidence v1, diagnostic 0. presence receipt v1",
+      "producer": "floati/cli.py:1228, floati/doctor.py:3093, floati/doctor_package.py:170",
+      "mode": "closed",
+      "base_pin": "tests/test_doctor.py::test_doctor_evidence_keys_match_puddle_fleet_doctor_reader (evidence keys only). Envelope, versions and closed nested fields: NONE.",
+      "pins": [
+        "tests/test_doctor.py::DoctorContractTests.test_doctor_evidence_keys_match_puddle_fleet_doctor_reader"
+      ]
+    },
+    {
+      "artifact": "receipts/t3-dispatches.jsonl",
+      "reader": "Sources/PuddleCore/FloatiDispatchReader.swift:155",
+      "wire": "t3_dispatch_receipt and t3_dispatch_child_link v1. grant rows skipped",
+      "producer": "floati/t3_dispatch.py:26,110,194",
+      "mode": "closed",
+      "base_pin": "tests/test_t3_dispatch_gate.py::test_written_dispatch_keys_match_puddle_floati_dispatch_reader (legacy/current and link keys). Held receipt and versions: NONE.",
+      "pins": [
+        "tests/test_t3_dispatch_gate.py::T3DispatchGateTests.test_written_dispatch_keys_match_puddle_floati_dispatch_reader",
+        "tests/test_t3_dispatch_gate.py::T3DispatchGateTests.test_project_hold_covers_only_load_for_the_declared_node_without_spending_a_grant",
+        "tests/test_t3_dispatch_gate.py::T3DispatchGateTests.test_quiet_window_defers_load_even_when_no_existing_seat_needs_pausing"
+      ]
+    },
+    {
+      "artifact": "receipts/t3-dispatch-extended-child-links.jsonl",
+      "reader": "Sources/PuddleCore/FloatiDispatchReader.swift:156",
+      "wire": "t3_dispatch_extended_child_link v1",
+      "producer": "floati/t3_dispatch.py:127",
+      "mode": "closed",
+      "base_pin": "tests/test_t3_dispatch_gate.py::test_written_dispatch_keys_match_puddle_floati_dispatch_reader (extended link keys). Explicit version: NONE.",
+      "pins": [
+        "tests/test_t3_dispatch_gate.py::T3DispatchGateTests.test_written_dispatch_keys_match_puddle_floati_dispatch_reader"
+      ]
+    },
+    {
+      "artifact": "events.jsonl",
+      "reader": "Sources/PuddleCore/FloatiDispatchReader.swift:61",
+      "wire": "message_envelope v0. other kinds skipped",
+      "producer": "floati/events.py:583",
+      "mode": "tolerant",
+      "base_pin": "NONE. Decodable reads only the peer envelope coordinates and ignores extra keys.",
+      "pins": [
+        "tests/test_confluence_roster.py::ConfluenceRosterTests.test_written_receipt_records_match_puddle_reader"
+      ]
+    },
+    {
+      "artifact": "receipts-read.json",
+      "reader": "Sources/PuddleFleetObservation/FleetReceiptsReader.swift:45",
+      "wire": "receipts_read_bundle v0–v3 accepted, v1–v3 emitted. Closed header and entry wrappers, with closed consumed records and identity-only skipped records. load_hold v1",
+      "producer": "floati/confluence.py:307, floati/events.py:1229, floati/addressing.py:81, floati/roster.py:246, floati/confluence_fleet_state.py:117",
+      "mode": "closed",
+      "reader_coordinates": {
+        "header": 45,
+        "entry": 106,
+        "identity_and_skip": 117,
+        "roster": 183,
+        "load_hold": 271,
+        "message_envelope": 317,
+        "message_retracted": 365,
+        "address_preview": 382,
+        "kind_buckets": 426,
+        "delivery_receipt": 467,
+        "claude_inbox": 503,
+        "ack_receipt": 527
+      },
+      "record_policy": {
+        "identity": "schema_version kind id tenant_id timestamp",
+        "message_envelope v0 (bundle v2/v3)": "Required sender recipient repo sha doc note idempotency_key. Optional reply_to worker_session_id attempt_binding message_class address_preview.",
+        "message_class": "normal or fyi",
+        "address_preview v1": "preview_version tenant_id sender address recipients digest. person_source_digest required for person addresses and forbidden otherwise.",
+        "message_retracted v0 (bundle v2/v3)": "retracted_message_id worker_session_id reason author",
+        "delivery_receipt v0/v1": "recipient item_ids presentation_count. v1 additionally requires claude_inbox. Both allow bridge_publication.",
+        "claude_inbox": "acting_session_id policy_source fallbacks. Each fallback has item_id code.",
+        "bridge_publication": "invocation_id acting_session_id workspace output_digest",
+        "ack_receipt v0/v1": "recipient item_ids. v1 additionally requires acting_session_id and admits the complete lease triple node_lease_id node_lease_state_at_ack node_lease_expires_at, required in bundle v0/v1.",
+        "known_skipped": "delivered_unpresented work_item work_transition denial_receipt worker_receipt worker_refusal. Kind-specific UUIDv7 ID prefix, matching tenant, timestamp and nonnegative integer version. Open payload keys.",
+        "unknown_skipped": "One aggregate bucket with a valid bounded, prefixed UUIDv7 identity. Open payload keys. Harbor's current exporter has no unknown-kind output."
+      },
+      "base_pin": "Top-level, entry, pre-skew record, roster and load-hold shape pins in tests/test_confluence.py and tests/test_confluence_roster.py. Post-skew delivery, preview and skipped identity policies were unpinned.",
+      "pins": [
+        "tests/test_confluence.py::ConfluenceSeamTests.test_puddle_primary_keys_match_fleet_receipts_reader",
+        "tests/test_confluence_roster.py::ConfluenceRosterTests.test_written_receipt_records_match_puddle_reader",
+        "tests/test_confluence_roster.py::ConfluenceRosterTests.test_written_roster_and_load_hold_shapes_match_puddle_reader"
+      ]
+    },
+    {
+      "artifact": "codex-launches.json",
+      "reader": "Sources/PuddleCore/HeadlessAttributionMatcher.swift:211",
+      "wire": "codex_headless_launch_projection v0, codex_headless_launch v0",
+      "producer": "floati/confluence_codex_launches.py:22,27,54, floati/confluence.py:255",
+      "mode": "closed",
+      "base_pin": "NONE as a named Puddle pin. tests/test_native_thread_protocol.py::test_confluence_attributes_only_authenticated_native_launches already checks complete emitted objects.",
+      "pins": [
+        "tests/test_native_thread_protocol.py::SynchronousNativeThreadProtocolTests.test_confluence_attributes_only_authenticated_native_launches"
+      ]
+    },
+    {
+      "artifact": "ask-cost-manifest-v1.json",
+      "reader": "Sources/PuddleCore/FloatiCostProjection.swift:16",
+      "wire": "schema_version 1. manifest identified by files",
+      "producer": "floati/ask_execution.py:203",
+      "mode": "closed",
+      "base_pin": "NONE.",
+      "pins": [
+        "tests/test_net_ask_1.py::NetAsk1Tests.test_execution_projection_recovers_committed_scopes_without_reexecuting"
+      ]
+    },
+    {
+      "artifact": "ask-cost-execution-v1.json",
+      "reader": "Sources/PuddleCore/FloatiCostProjection.swift:23",
+      "wire": "schema_version 1. scopes, completeness and attempts",
+      "producer": "floati/ask_execution.py:203,288,346",
+      "mode": "closed",
+      "base_pin": "NONE.",
+      "pins": [
+        "tests/test_net_ask_1.py::NetAsk1Tests.test_execution_projection_recovers_committed_scopes_without_reexecuting"
+      ]
+    },
+    {
+      "artifact": "ask-cost-receipts-v1.json",
+      "reader": "Sources/PuddleCore/FloatiCostProjection.swift:25",
+      "wire": "schema_version 1. question, presentation and answer receipt pairs",
+      "producer": "floati/ask_execution.py:118,165,203",
+      "mode": "closed",
+      "base_pin": "NONE.",
+      "pins": [
+        "tests/test_net_ask_1.py::NetAsk1Tests.test_execution_projection_recovers_committed_scopes_without_reexecuting"
+      ]
+    },
+    {
+      "artifact": "confluence status stdout",
+      "reader": "App/FleetDesignView.swift:411",
+      "wire": "confluence artifact_version 0. grant projections",
+      "producer": "floati/cli.py:184,3327",
+      "mode": "tolerant",
+      "base_pin": "NONE. Decodable reads only the grant selection fields and ignores extra keys.",
+      "pins": [
+        "tests/test_confluence.py::ConfluenceCliRoundTrip.test_grant_bundle_revoke_round_trip"
+      ]
+    },
+    {
+      "artifact": "net route list stdout",
+      "reader": "App/FleetDesignView.swift:454",
+      "wire": "net artifact_version 0, declared_route_receipt v1",
+      "producer": "floati/fleet_design.py:72,102, floati/cli.py:3327",
+      "mode": "tolerant",
+      "base_pin": "NONE. Decodable reads a subset of route fields and ignores extra keys.",
+      "pins": [
+        "tests/test_confluence_roster.py::ConfluenceRosterTests.test_declared_routes_add_remove_and_replay_as_local_receipts"
+      ]
+    },
+    {
+      "artifact": "codex-activity.json",
+      "reader": "Sources/PuddleCore/FloatiCodexActivityReader.swift:80",
+      "wire": "codex_headless_activity_projection v0. Closed header, child records, event variants and token-usage counters.",
+      "producer": "floati/confluence_codex_activity.py:246,277, floati/confluence.py:255",
+      "mode": "closed",
+      "base_pin": "Producer privacy and schema tests existed in tests/test_native_thread_protocol.py. No named Puddle reader pin.",
+      "pins": [
+        "tests/test_native_thread_protocol.py::SynchronousNativeThreadProtocolTests.test_confluence_activity_matches_puddle_codex_activity_reader",
+        "tests/test_native_thread_protocol.py::SynchronousNativeThreadProtocolTests.test_confluence_activity_pin_detects_projection_drift"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://landoclusters.com/floati/schemas/v1/t3-dispatch-work-link-record.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "tenant_id",
+    "timestamp",
+    "dispatch_key",
+    "child_link_id",
+    "child_thread_id",
+    "work_item_id",
+    "claim_receipt_id",
+    "completion_receipt_id",
+    "gate"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "kind": {
+      "const": "t3_dispatch_work_link"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^t3-work-link-[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+    },
+    "tenant_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "dispatch_key": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "child_link_id": {
+      "type": "string",
+      "pattern": "^t3-child-link-[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+    },
+    "child_thread_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/%-]{0,511}$"
+    },
+    "work_item_id": {
+      "type": "string",
+      "pattern": "^work-[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+    },
+    "claim_receipt_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^transition-[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "completion_receipt_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^transition-[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "gate": {}
+  },
+  "if": {
+    "properties": {
+      "gate": {
+        "type": "null"
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "claim_receipt_id": {
+        "type": "null"
+      },
+      "completion_receipt_id": {
+        "type": "null"
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "claim_receipt_id": {
+        "type": "string",
+        "pattern": "^transition-[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+      },
+      "completion_receipt_id": {
+        "type": "string",
+        "pattern": "^transition-[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+      },
+      "gate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "verdict",
+          "repository",
+          "commit"
+        ],
+        "properties": {
+          "verdict": {
+            "enum": [
+              "pass",
+              "fail"
+            ]
+          },
+          "repository": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$"
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+          }
+        }
+      }
+    }
+  }
+}
