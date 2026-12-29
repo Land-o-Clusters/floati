@@ -4,6 +4,20 @@ All notable changes to Floati are recorded here, by hand. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the rules in
 [RELEASING.md](RELEASING.md). Every release below names its receipt.
 
+## [0.3.1] — 2026-12-29
+
+Ledger contract: `c7.57`.
+
+- **A wake job kept restarting when its agent program or project folder was gone.** It started about every ten seconds until the program or folder came back. Now it keeps running, says once what is missing and recovers by itself if the same program or folder comes back. Also in 0.2.4 and 0.3.0. [Recovery tests](tests/test_wake_job_recovery.py)
+- **Reading a full inbox is faster.** On a shared Linux server, `floati inbox` takes about 1.5 seconds instead of 15 with 500 unread messages. With 10,000 messages already read, one new one takes about 2 seconds instead of 23. We did not time a Mac. A second `floati inbox` now waits its turn. [Measurement](docs/evidence/conformance/inbox-unread-cost-2026-12-27.md) · [Inbox tests](tests/test_cursor_prefix.py)
+- `floati wake daemon status`, `stop` and `floati uninstall` work while the agent program is missing. `start` also starts a job that had ended by itself. [Wake command tests](tests/test_wake_job_recovery.py) · [Uninstall tests](tests/test_uninstall.py) · [LaunchAgent tests](tests/test_wake_daemon_launchd.py)
+- Doctor warns about a broken or stopped wake job. It called these healthy before. [Doctor tests](tests/test_wake_job_recovery.py)
+- Doctor finds a Codex hook that still runs an older copy of Floati and prints the command that renews it. For a demo it says to unwire the demo first. [Doctor tests](tests/test_doctor_scope.py)
+- Command-line JSON shows terminal control characters as `\u` codes. [Output tests](tests/test_cli_terminal_json.py)
+- **Early, two machines:** silent connections from one address can now take only four of the sixteen places for incoming connections. [Listener tests](tests/test_cross_listen.py)
+- **Early, two machines:** a stray connection no longer uses up a pairing. Floati keeps waiting inside the same two minutes. An open pairing no longer tells the first caller where Floati is installed, unless you pair over SSH. [Pairing tests](tests/test_cross_pair_services.py)
+- **Early, two machines:** when the other machine can't be reached, Floati says how to check the pair before you end it. [Address tests](tests/test_cross_address.py)
+
 ## [0.3.0] — 2026-12-27
 
 Ledger contract: `c7.56`.

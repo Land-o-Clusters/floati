@@ -3476,10 +3476,11 @@ def _emit(
         from .brand import render_buoy_mark
 
         print(render_buoy_mark(color=True), file=stream)
-    print(
-        json.dumps(artifact, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-        file=stream,
-    )
+    encoded = json.dumps(artifact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    # JSON already quotes C0. Also quote DEL, C1, line separators and
+    # bidi controls while preserving the decoded value and readable text.
+    print(re.sub(r"[\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]",
+                 lambda match: "\\u%04x" % ord(match[0]), encoded), file=stream)
 
 
 def _protocol_refusal_evidence(exc: ProtocolRefusal) -> Dict[str, object]:

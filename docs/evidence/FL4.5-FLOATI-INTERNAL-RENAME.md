@@ -74,7 +74,7 @@ is:
 
 - New operational names are .floati, .floati-install, .floati-snapshots,
   .floati-effect-worker-, and floati-effect-worker-.
-- A reused workspace containing any retired .slipway* artifact is refused by
+- A reused workspace containing any retired .<retired>* artifact is refused by
   the typed legacy_workspace_artifacts result before an adapter, deployment
   writer, evidence directory, transcript, Git action, provider, staging area,
   or install metadata is read or created.
@@ -82,10 +82,10 @@ is:
   Class 2 bank. The guard reads direct child names only; it neither follows
   nor opens the old artifact or a legacy symlink, and it does not migrate or
   delete either one.
-- Singular receipt: "workspace refused: legacy artifact '.slipway' predates
+- Singular receipt: "workspace refused: legacy artifact '.<retired>' predates
   the Floati rename; nothing was read, migrated, or deleted; start a fresh
   root, or archive the legacy artifacts yourself and run again".
-- Plural receipt: "workspace refused: legacy artifact '.slipway' and 1 more
+- Plural receipt: "workspace refused: legacy artifact '.<retired>' and 1 more
   predate the Floati rename; nothing was read, migrated, or deleted; start a
   fresh root, or archive the legacy artifacts yourself and run again".
 - Codex, Claude, Pi, deployment, snapshot, CLI, and worker entrypoints are
@@ -95,7 +95,7 @@ is:
 
 - Present schema identifiers use the owned
   https://landoclusters.com/floati/schemas/ origin. Floati titles replace
-  retired product titles; x-floati-* replaces x-slipway-*; and positive
+  retired product titles; x-floati-* replaces x-<retired>-*; and positive
   work-root references use <temp>/floati-work.
 - Wake schema/runtime labels use the exact
   com.landoclusters.floati.oneshot.* identity, including the JSON-escaped
@@ -116,8 +116,8 @@ is:
   schema_version 0, protocol_version "0", and canonical_ref
   refs/heads/lane/hm0 are preserved.
 - Current living documentation was reconciled only in docs/DESIGN.md and
-  docs/COPY-LEDGER.md. Those changes replace current .slipway-install,
-  .slipway, and <temp>/work instructions/transcript coordinates
+  docs/COPY-LEDGER.md. Those changes replace current .<retired>-install,
+  .<retired>, and <temp>/work instructions/transcript coordinates
   with their ruled Floati equivalents; no historical material was rewritten.
 
 ### Class 4 — owner-only external coordinates: pending
@@ -154,8 +154,8 @@ was clean after each restoration.
 | Control | Temporary mutation and focused gate | Required failure receipt | Pre/post SHA-256 |
 | --- | --- | --- | --- |
 | Retired import coordinate | In floati/worker_bootstrap.py, from floati.worker_errors import WorkerAdapterFailure was changed to from <retired>.worker_errors import WorkerAdapterFailure. Gate: python3 -m unittest -v tests.test_internal_rename.InternalRenameCodeIdentityTests.test_dynamic_runtime_modules_resolve_under_floati | Exit 1; Ran 1 test; failures=1; legacy module namespace remains in floati/worker_bootstrap.py. | f087dd27885eb53cf1a52e21fc63ca713ce8f5754de91ae29d357db9f3339ab4 |
-| Retired workspace evidence directory | In floati/storage_identity.py, EVIDENCE_DIRECTORY = ".floati" was changed to EVIDENCE_DIRECTORY = ".slipway". Gate: python3 -m unittest -v tests.test_codex_live_adapter.CodexAppServerSessionTests.test_session_drives_exact_stdio_sequence_and_correlates_responses | Exit 1; Ran 1 test; failures=1; self.workspace / ".floati" / "transcript.jsonl" is not a file. | d17a9ea7520cd674c74b831fe9872493540d4427855b7aa268224626556697a1 |
-| Unowned schema origin | In schemas/v0/work-item-record.schema.json, the $id origin was changed from https://landoclusters.com/floati/schemas/ to https://slipway.dev/schemas/. Gate: python3 -m unittest -v tests.test_internal_rename.InternalRenameCodeIdentityTests.test_schema_ids_use_owned_floati_origin_without_assigning_missing_ids | Exit 1; Ran 1 test; failures=1; reported https://slipway.dev/schemas/v0/work-item-record.schema.json. | be26a743b9706811e9859247a45157f7159fb5d32d6221f1a9be32b70f8ef96d |
+| Retired workspace evidence directory | In floati/storage_identity.py, EVIDENCE_DIRECTORY = ".floati" was changed to EVIDENCE_DIRECTORY = ".<retired>". Gate: python3 -m unittest -v tests.test_codex_live_adapter.CodexAppServerSessionTests.test_session_drives_exact_stdio_sequence_and_correlates_responses | Exit 1; Ran 1 test; failures=1; self.workspace / ".floati" / "transcript.jsonl" is not a file. | d17a9ea7520cd674c74b831fe9872493540d4427855b7aa268224626556697a1 |
+| Unowned schema origin | In schemas/v0/work-item-record.schema.json, the $id origin was changed from https://landoclusters.com/floati/schemas/ to https://<retired>.dev/schemas/. Gate: python3 -m unittest -v tests.test_internal_rename.InternalRenameCodeIdentityTests.test_schema_ids_use_owned_floati_origin_without_assigning_missing_ids | Exit 1; Ran 1 test; failures=1; reported https://<retired>.dev/schemas/v0/work-item-record.schema.json. | be26a743b9706811e9859247a45157f7159fb5d32d6221f1a9be32b70f8ef96d |
 | Stale manifest digest | In bundle-manifest.v0.json, the floati/conformance.py SHA-256 row was changed to 64 zeroes. Gate: python3 -c 'from pathlib import Path; from floati.manifest import verify_manifest; errors = verify_manifest(Path.cwd()); print(errors); raise SystemExit(1 if errors else 0)' | Exit 1; exact output ['digest_mismatch:floati/conformance.py']. | d41e82214ea919f69f10dd343ea1a3745eecb33bc04b43e1d81b560e45ec898d |
 
 After the fourth restoration, direct manifest verification printed exactly [];
@@ -167,8 +167,8 @@ was performed during the mutation-only step itself.
 
 - Historical documents, prior evidence, rulings, HM material, and captures
   were classified and retained; they were not rewritten by this rename.
-- The live ~/.slipway-bus state and the governed
-  ~/.slipway-bus/the fleet bus root were not migrated.
+- The live ~/.<retired>-bus state and the governed
+  ~/.<retired>-bus/the fleet bus root were not migrated.
 - No install, restart, activation, release, push, or publication has occurred
   as part of this evidence packet.
 - Class 4 remains owner-pending, as above.

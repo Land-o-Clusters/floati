@@ -22,6 +22,49 @@ from tests.bus_scale_test_profile import stable_fixture_sources
 from tests.bus_scale_prefix_fixture import shared_prefix_baseline
 
 
+class InboxBatchTests(unittest.TestCase):
+    def test_drain_cursor_reads_grow_at_most_linearly_with_unread_mail(self):
+        from floati.framing import encode_frame
+        from tests.bus_scale_io import IOProbe
+
+        class CursorReads(IOProbe):
+            reads = 0
+
+            def _count(self, entry, length):
+                super()._count(entry, length)
+                if entry and length and (entry["path"] or "").startswith(
+                        (".cursor-prefix-", "receipts/acks/", "receipts/deliveries/")):
+                    self.reads += 1
+
+        for size in (32, 128):
+            with self.subTest(size=size), tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as directory:
+                root = FloatiRoot.open_direct_home(Path(directory) / "fleet", create=True)
+                for node in ("sender", "recipient"):
+                    Registry(root).register(node, "codex")
+                log = EventLog(root)
+                log.send("sender", "recipient", "floati", "a" * 40, "note.md", "batch",
+                         idempotency_key="first")
+                envelope, readiness = log.strict_event_records()
+                ids = [envelope["id"]]
+                with log.path.open("ab") as stream:
+                    for index in range(1, size):
+                        key = "batch-" + str(index)
+                        ids.append("msg-" + uuid7_hex())
+                        stream.write(encode_frame(dict(envelope, id=ids[-1], idempotency_key=key)))
+                        stream.write(encode_frame(dict(readiness, id="send-readiness-" + uuid7_hex(),
+                                                      envelope_id=ids[-1], idempotency_key=key)))
+
+                with CursorReads(root.tenant_home) as probe:
+                    shown, delivery, ack = log.drain("recipient", acting_session_id="one")
+                probe.assert_complete()
+                self.assertEqual(ids, [row["id"] for row in shown])
+                self.assertEqual(ids, delivery["item_ids"])
+                self.assertEqual(ids, ack["item_ids"])
+                self.assertEqual([], log.unacked_ids("recipient"))
+                # Allow fixed ledger/checkpoint reads plus one read per item per receipt.
+                self.assertLessEqual(probe.reads, 40 + 2 * size)
+
+
 class CursorPrefixTests(StableSourceFixture, unittest.TestCase):
     @stable_fixture_sources()
     @shared_prefix_baseline()

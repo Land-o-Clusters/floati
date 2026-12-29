@@ -1715,10 +1715,33 @@ class DuplexSessionTests(TestCase):
         patcher = mock.patch.object(cross_session._Exchange, "_checked", late)
         patcher.start()
         self.addCleanup(patcher.stop)
-        handed = run.pool.submit(self.hand, run, record)
-        sleep(0.2)
-        asking = run.pool.submit(self.ask, run, monotonic() + 2)
-        status = handed.result(timeout=20)
+        # The queue only exists after the asker connects. First let the reply
+        # wait for a stream, then let it queue before the owner's first look.
+        waiting, queued = threading.Event(), threading.Event()
+        wait = run.owners._lock.wait
+        poke, take = cross_session._Slot.poke, cross_session._Slot.take
+
+        def wait_for_stream(timeout):
+            waiting.set()
+            return wait(timeout)
+
+        def wake(slot):
+            if slot.queue and slot.queue[0].args[1] == record:
+                queued.set()
+            poke(slot)
+
+        def first_look(slot):
+            queued.wait(5)
+            return take(slot)
+
+        with mock.patch.object(run.owners._lock, "wait", wait_for_stream),\
+                mock.patch.object(cross_session._Slot, "poke", wake),\
+                mock.patch.object(cross_session._Slot, "take", first_look):
+            handed = run.pool.submit(self.hand, run, record)
+            self.assertTrue(waiting.wait(5), "the reply never waited for the asker's connection")
+            asking = run.pool.submit(self.ask, run, monotonic() + 2)
+            self.assertTrue(queued.wait(5), "the reply never entered the stream owner's queue")
+            status = handed.result(timeout=20)
         self.assertEqual([record], done)
         return run, record, asking, status
 

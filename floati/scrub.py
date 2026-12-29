@@ -34,89 +34,6 @@ FORBIDDEN_CODES = tuple(code for code, _token in FORBIDDEN_NAMES)
 _EXCLUDED_NAMES = frozenset((".git", "__pycache__", "HM0_BRIEF.md"))
 _MAX_HISTORY_BYTES = 16 * 1024 * 1024
 
-# The three coordinate FORMS the product itself still emits, hex-built from the
-# token beside them. They are not the word: they are an on-disk directory
-# prefix the pre-rename product wrote (floati/storage_identity.py refuses a
-# workspace on exactly this prefix, and floati/adapters/codex_live.py reads
-# it), a retired schema-extension prefix, and a retired schema origin. Evidence
-# that documents a migration honestly has to quote them.
-_LEGACY_DIRECTORY_PREFIX = b"." + _RETIRED_PRODUCT_NAME
-_LEGACY_EXTENSION_PREFIX = b"x-" + _RETIRED_PRODUCT_NAME + b"-"
-_LEGACY_SCHEMA_ORIGIN = b"https://" + _RETIRED_PRODUCT_NAME + b".dev/schemas/"
-
-# A SITE allowlist, shaped like scripts/public_name_fence.py's seat-name one:
-# exact code, exact path, exact literal form, and a PINNED COUNT.
-#
-# The pin is what makes this an allowance rather than a hole. A file listed
-# here is cleared only when every occurrence of the token in it is one of the
-# enumerated forms AND each form occurs exactly the pinned number of times, so
-# the fence still refuses the bare word in these very files, refuses a
-# thirteenth coordinate appearing, and refuses the twelfth disappearing. The
-# counts were derived from the fence's own RED output at this tree, never
-# typed from a summary.
-RETIRED_NAME_SITE_ALLOWLIST = (
-    (
-        "retired_product_name",
-        "docs/evidence/HM05-DOGFOOD.md",
-        _LEGACY_DIRECTORY_PREFIX,
-        12,
-        "bus-root directory the pre-rename product created, quoted by a dogfood transcript",
-    ),
-    (
-        "retired_product_name",
-        "docs/evidence/FL4.5-FLOATI-INTERNAL-RENAME.md",
-        _LEGACY_DIRECTORY_PREFIX,
-        8,
-        "the legacy artifact names the rename record exists to say are refused",
-    ),
-    (
-        "retired_product_name",
-        "docs/evidence/FL4.5-FLOATI-INTERNAL-RENAME.md",
-        _LEGACY_EXTENSION_PREFIX,
-        1,
-        "the retired schema-extension prefix, recorded as the thing replaced",
-    ),
-    (
-        "retired_product_name",
-        "docs/evidence/FL4.5-FLOATI-INTERNAL-RENAME.md",
-        _LEGACY_SCHEMA_ORIGIN,
-        2,
-        "the retired schema origin, recorded as a measured gate failure",
-    ),
-    (
-        "retired_product_name",
-        "docs/evidence/HM1B-LIVE-WORKERS.md",
-        _LEGACY_DIRECTORY_PREFIX,
-        2,
-        "the worker transcript directory the pre-rename adapter wrote",
-    ),
-)
-
-
-def _site_allowance_clears(code: str, relative: str, token: bytes, lowered: bytes) -> bool:
-    """Return True when every hit in one file is an enumerated, pinned coordinate.
-
-    False is the safe answer: an unlisted file, a pinned count that moved, or a
-    single occurrence the enumerated forms do not account for all leave the file
-    a finding. An allowance may narrow WHICH hits are tolerated; it may never
-    turn a file into one the scanner stops reading.
-    """
-
-    rows = [
-        row
-        for row in RETIRED_NAME_SITE_ALLOWLIST
-        if row[0] == code and row[1] == relative
-    ]
-    if not rows:
-        return False
-    covered = 0
-    for _code, _path, form, expected, _reason in rows:
-        seen = lowered.count(form.lower())
-        if seen != expected:
-            return False
-        covered += seen
-    return lowered.count(token) == covered
-
 
 def _selected(codes: Iterable[str] | None) -> tuple[tuple[str, bytes], ...]:
     """Return the requested vocabulary, refusing a code that does not exist."""
@@ -164,9 +81,7 @@ def scan_generated_tree_by_code(
         lowered = data.lower()
         relative = path.relative_to(base).as_posix()
         for code, token in selected:
-            if token in lowered and not _site_allowance_clears(
-                code, relative, token, lowered
-            ):
+            if token in lowered:
                 hits[code].append(relative)
     return {code: sorted(found) for code, found in hits.items()}
 

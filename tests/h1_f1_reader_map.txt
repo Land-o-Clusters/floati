@@ -1,5 +1,5 @@
 export-baseline	.github/labeler.yml:30
-manifest	bundle-manifest.v0.json:3983
+manifest	bundle-manifest.v0.json:3991
 docs	docs/AGENT-OPERATIONS.md:199
 docs	docs/COPY-LEDGER.md:611
 docs	docs/demo/tui/install-moment-standard.txt:13

@@ -405,9 +405,9 @@ Clone it and let it install itself into a directory you choose:
 
 ```bash
 git clone https://github.com/Land-o-Clusters/floati.git /absolute/floati
-git -C /absolute/floati checkout v0.3.0
+git -C /absolute/floati checkout v0.3.1
 cd /absolute/floati
-python3 -B -m floati install --source /absolute/floati --destination /absolute/install --ref v0.3.0
+python3 -B -m floati install --source /absolute/floati --destination /absolute/install --ref v0.3.1
 ```
 
 `/absolute/install/scripts/floati` is the installed launcher. To use
@@ -487,8 +487,8 @@ With a source checkout, use your own paths:
 
 ```bash
 git -C /absolute/floati fetch --tags origin
-git -C /absolute/floati checkout v0.3.0
-floati update --source /absolute/floati --destination /absolute/install --ref v0.3.0
+git -C /absolute/floati checkout v0.3.1
+floati update --source /absolute/floati --destination /absolute/install --ref v0.3.1
 ```
 
 ### Cursor Remote Control beside a Floati seat
@@ -544,9 +544,6 @@ what still needs testing.
 - The Cursor hook is scoped to the workspace it was installed in. A chat
   re-rooted to another directory leaves the hook behind; work other
   directories by absolute path.
-- `floati inbox` is slow when a lot of mail is waiting. On one busy Linux machine,
-  [50 unread messages took about 2 seconds and 500 took about 18](docs/evidence/conformance/inbox-unread-cost-2026-12-22.md).
-  During a long read, another command can be refused with `ledger_lock_timeout`. Run it again. <!-- DRAFT-OPUS 2026-12-22 -->
 - `ask` works between seats on one machine. Cross-machine use is off until you turn it on. [Cross-machine opt-in tests](tests/test_cross_optin.py)
 - OpenCode has a headless adapter. Direct CLI resume retained its conversation
   after a Floati node lease expired. With an explicit free model, a governed

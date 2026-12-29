@@ -317,168 +317,46 @@ class RetiredNameScrubVocabularyTests(unittest.TestCase):
             )
 
 
-class RetiredNameSiteAllowlistTests(unittest.TestCase):
-    """The SITE allowance: enumerated coordinate forms, at named files, by count.
+class RetiredNameEvidenceTests(unittest.TestCase):
+    """The notes that record the rename get no exception from the name check.
 
-    The product still emits three shapes that carry the retired name and cannot
-    be renamed -- a dot-prefixed workspace directory the migration refusal reads,
-    a retired schema-extension prefix, and a retired schema origin -- and the
-    evidence that records the migration has to quote them. The allowance names
-    the file AND the exact form AND how many times, so the fence still refuses
-    the bare word in those same files.
-
-    Every case below runs the real scanner over real bytes: the fixture is the
-    repository's own evidence file with its UNENUMERATED hits redacted by a
-    derivation, not a hand-written imitation of one.
+    Until 0.3.0 the check let the old directory prefix, schema extension and schema
+    origin through at three files, by exact count. Each case below rebuilds what
+    those files held then, so the old check would clear it.
     """
 
     TOKEN = RETIRED.encode("ascii")
+    RECORDS = {
+        "docs/evidence/HM05-DOGFOOD.md": (b"~/.%b-bus/registry\n" * 12, 12),
+        "docs/evidence/HM1B-LIVE-WORKERS.md": (b"`.%b/transcript.jsonl`\n" * 2, 2),
+        "docs/evidence/FL4.5-FLOATI-INTERNAL-RENAME.md": (
+            b".%b-install\n" * 8 + b"x-%b-*\n" + b"https://%b.dev/schemas/\n" * 2, 11),
+    }
 
-    def _rows(self, relative: str) -> tuple[tuple[object, ...], ...]:
-        from floati.scrub import RETIRED_NAME_SITE_ALLOWLIST
+    def published(self, relative: str) -> bytes:
+        data = (REPOSITORY_ROOT / relative).read_bytes()
+        adapt = _exposure_adapter()
+        return data if adapt is None else adapt(relative, data)[0]
 
-        return tuple(
-            row for row in RETIRED_NAME_SITE_ALLOWLIST if row[1] == relative
-        )
+    def test_the_records_are_published_without_the_name(self) -> None:
+        for relative in self.RECORDS:
+            with self.subTest(relative=relative):
+                self.assertNotIn(self.TOKEN, self.published(relative).lower())
 
-    def _redact_unenumerated(self, raw: bytes, relative: str) -> bytes:
-        """Return the file with every hit the allowance does NOT enumerate removed.
-
-        This is what the file looks like once NAME-2d has scrubbed its prose. The
-        enumerated coordinates are located by finding each form and keeping the
-        token occurrence inside it; every other occurrence becomes the current
-        name, exactly as a prose scrub would leave it.
-        """
-
-        lowered = raw.lower()
-        keep: set[int] = set()
-        for _code, _path, form, _count, _reason in self._rows(relative):
-            start = 0
-            while True:
-                found = lowered.find(form.lower(), start)
-                if found < 0:
-                    break
-                keep.add(lowered.find(self.TOKEN, found))
-                start = found + len(form)
-        out = bytearray()
-        index = 0
-        while True:
-            found = lowered.find(self.TOKEN, index)
-            if found < 0:
-                out += raw[index:]
-                break
-            out += raw[index:found]
-            out += self.TOKEN if found in keep else b"floati"
-            index = found + len(self.TOKEN)
-        return bytes(out)
-
-    def _tree(self, stack, relative: str, raw: bytes) -> Path:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        target = root / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(raw)
-        return root
-
-    def test_every_allowlisted_site_carries_exactly_its_pinned_count(self) -> None:
-        """The pin, measured against the repository rather than against itself."""
-
-        from floati.scrub import RETIRED_NAME_SITE_ALLOWLIST
-
-        self.assertEqual(5, len(RETIRED_NAME_SITE_ALLOWLIST))
-        self.assertEqual(25, sum(row[3] for row in RETIRED_NAME_SITE_ALLOWLIST))
-        for code, relative, form, expected, reason in RETIRED_NAME_SITE_ALLOWLIST:
-            with self.subTest(relative=relative, form=form):
-                self.assertEqual("retired_product_name", code)
-                self.assertTrue(reason)
-                self.assertIn(self.TOKEN, form)
-                self.assertNotEqual(self.TOKEN, form)
-                path = REPOSITORY_ROOT / relative
-                self.assertTrue(path.is_file())
-                self.assertEqual(
-                    expected, path.read_bytes().lower().count(form.lower())
-                )
-
-    def test_a_file_of_enumerated_coordinates_is_cleared_and_would_not_be_without_it(
-        self,
-    ) -> None:
-        """RED first, then GREEN: the same bytes, with and without the allowance."""
-
-        from contextlib import ExitStack
-        from unittest import mock
-
+    def test_every_old_form_in_a_record_is_a_finding(self) -> None:
         from floati.scrub import scan_generated_tree
 
-        relative = "docs/evidence/FL4.5-FLOATI-INTERNAL-RENAME.md"
-        raw = self._redact_unenumerated(
-            (REPOSITORY_ROOT / relative).read_bytes(), relative
-        )
-        self.assertEqual(11, raw.lower().count(self.TOKEN))
-
-        with ExitStack() as stack:
-            root = self._tree(stack, relative, raw)
-            with mock.patch("floati.scrub.RETIRED_NAME_SITE_ALLOWLIST", ()):
-                self.assertEqual([relative], scan_generated_tree(root))
-            self.assertEqual([], scan_generated_tree(root))
-
-    def test_a_bare_word_planted_in_an_allowlisted_file_still_fires(self) -> None:
-        """The allowance narrows WHICH hits are tolerated; it does not stop reading."""
-
-        from contextlib import ExitStack
-
-        from floati.scrub import scan_generated_tree
-
-        relative = "docs/evidence/HM1B-LIVE-WORKERS.md"
-        clean = self._redact_unenumerated(
-            (REPOSITORY_ROOT / relative).read_bytes(), relative
-        )
-        with ExitStack() as stack:
-            root = self._tree(stack, relative, clean)
-            self.assertEqual([], scan_generated_tree(root))
-
-            planted = root / relative
-            planted.write_bytes(clean + b"\nthe " + self.TOKEN + b" rename\n")
-            self.assertEqual([relative], scan_generated_tree(root))
-
-            planted.write_bytes(clean)
-            self.assertEqual([], scan_generated_tree(root))
-
-    def test_a_coordinate_count_that_moves_is_a_finding_in_both_directions(self) -> None:
-        """The count is the pin: a thirteenth coordinate and a missing twelfth both RED."""
-
-        from contextlib import ExitStack
-
-        from floati.scrub import scan_generated_tree
-
-        relative = "docs/evidence/HM05-DOGFOOD.md"
-        clean = self._redact_unenumerated(
-            (REPOSITORY_ROOT / relative).read_bytes(), relative
-        )
-        coordinate = b"." + self.TOKEN
-        self.assertEqual(12, clean.lower().count(coordinate))
-
-        with ExitStack() as stack:
-            root = self._tree(stack, relative, clean)
-            target = root / relative
-            self.assertEqual([], scan_generated_tree(root))
-
-            target.write_bytes(clean + b"\n" + coordinate + b"-extra\n")
-            self.assertEqual([relative], scan_generated_tree(root))
-
-            target.write_bytes(clean.replace(coordinate, b".floati", 1))
-            self.assertEqual([relative], scan_generated_tree(root))
-
-    def test_the_allowance_is_a_site_not_a_form(self) -> None:
-        """Control: the same coordinate at an unlisted path is still a finding."""
-
-        from contextlib import ExitStack
-
-        from floati.scrub import scan_generated_tree
-
-        with ExitStack() as stack:
-            root = self._tree(
-                stack, "docs/evidence/UNLISTED.md", b"." + self.TOKEN + b"-bus\n"
-            )
-            self.assertEqual(["docs/evidence/UNLISTED.md"], scan_generated_tree(root))
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as directory:
+            root = Path(directory)
+            for relative, (forms, count) in self.RECORDS.items():
+                with self.subTest(relative=relative):
+                    target = root / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(b"clean\n")
+                    self.assertEqual([], scan_generated_tree(root))
+                    target.write_bytes(forms % ((self.TOKEN,) * count))
+                    self.assertEqual([relative], scan_generated_tree(root))
+                    target.write_bytes(b"clean\n")
 
 
 class NameSweepLivingDocumentationTests(unittest.TestCase):

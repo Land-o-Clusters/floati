@@ -59,6 +59,57 @@ class PackageDoctorTests(unittest.TestCase):
         self.assertIn("--deep", deep["evidence"]["detail"])
         self.assertIn("--source", deep["evidence"]["remedy"])
 
+    def test_old_waiter_names_an_exact_runnable_renewal(self):
+        import shlex
+        import tempfile
+        from pathlib import Path
+        from floati.codex_hook_install import CodexHookInstaller, WAITER_LAUNCHER_NAME
+        from floati.root import FloatiRoot
+        from tests.temp_roots import REAL_TEMP_ROOT
+
+        with tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT) as folder, patch.dict(
+                os.environ, {"HOME": folder, "CODEX_HOME": folder}):
+            base = Path(folder)
+            root = FloatiRoot.open_direct_home(base / "fleet", create=True)
+            hooks = base / "hooks.json"
+            store = base / "waiter copies"
+            source = base / "old"
+            for name in ("LICENSE", "scripts/" + WAITER_LAUNCHER_NAME, "floati/codex_wait.py",
+                         "floati/codex_wait_contract.py"):
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("old")
+            installer = CodexHookInstaller(source_root=source, bus_home=root.path,
+                                           hooks_path=hooks, destination=store)
+            installer._install_bundle()
+            hooks.write_bytes(installer.plan_stop_definition(hook_timeout_seconds=1800)["after"])
+            before = hooks.read_bytes()
+            old = os.readlink(store / "current")
+            code, report = package_doctor()
+            rows = [r for r in report["evidence"]["findings"] if r["code"] == "codex_wait_hook_runtime"]
+            self.assertEqual(1, len(rows), code)
+            self.assertEqual((35, "warning"), (code, rows[0]["severity"]))
+            self.assertEqual(old, os.readlink(store / "current"))
+            from floati.network_setup import _WAITER_OWNER
+            owner = store / _WAITER_OWNER
+            owner.write_text(json.dumps({"root": str(root.path), "seed": "fixture"}))
+            _, demo = package_doctor()
+            warning, = [r for r in demo["evidence"]["findings"] if r["code"] == "codex_wait_hook_runtime"]
+            self.assertEqual(["floati", "setup", "--root", str(root.path), "--unwire"],
+                             shlex.split(warning["remediation"]))
+            owner.unlink()
+            argv = shlex.split(rows[0]["remediation"])
+            self.assertEqual(["floati", "hook", "install"], argv[:3])
+            self.assertRegex(argv[argv.index("--acknowledge-stop-hook-change") + 1],
+                             r"^[0-9a-f]{64}:[0-9a-f]{64}$")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(0, cli.main(argv[1:]), output.getvalue())
+            self.assertNotEqual(old, os.readlink(store / "current"))
+            self.assertEqual(before, hooks.read_bytes())
+            _, report = package_doctor()
+            self.assertNotIn("codex_wait_hook_runtime", [r["code"] for r in report["evidence"]["findings"]])
+
     def test_probe_keeps_its_source_remedy(self):
         code, report = package_doctor("--probe")
         self.assertEqual((20, "refused"), (code, report["status"]))

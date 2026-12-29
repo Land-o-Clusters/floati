@@ -366,7 +366,7 @@ class PairServicesTests(unittest.TestCase):
         self.assertEqual(["Floati cannot tell whether this machine saved the pairing.",
                           "Floati was busy with other work in this folder.", "Check what was saved here:"], said[:3])
 
-    def ceremony(self, roots=None, label="peer", busy=None):
+    def ceremony(self, roots=None, label="peer", busy=None, early_close=False):
         """One real pairing over loopback TLS, on new folders or on these. Returns (roots, services, pair ID), or None without TLS 1.3.
 
         `busy` is (side, moment, seconds): another process holds that side's journal from that moment. The ceremony then
@@ -444,6 +444,11 @@ class PairServicesTests(unittest.TestCase):
             if busy is not None and address.empty():  # The showing side gave up before it had a connection to wait for.
                 return {"S": showing.result()}, {"S": surfaces["S"].captured[-1]}
             host, port = address.get(timeout=15)
+            if early_close:
+                # Use only the local fixture socket. Wait for the second loan.
+                with socket.create_connection((host, port), timeout=3):
+                    pass
+                host, port = address.get(timeout=3)
             joined = operate("T", {"name": "direct", "address": f"{host}:{port:05d}"})
             shown = showing.result(timeout=15 if busy is None else 90)
         if busy is not None:
@@ -453,6 +458,7 @@ class PairServicesTests(unittest.TestCase):
         for role in ("S", "T"):
             journal = services[role].journal
             record = journal.lookup_pair(shown.pair_id)["activation"]
+            self.assertEqual("", record["peer_descriptor"]["ssh_launcher"])
             self.assertEqual("published", journal.lookup_pair(shown.pair_id)["state"])
             self.assertIs(True, services[role].material.prove(record, phase="traffic"))
             pairs = roots[role].tenant_home / "cross" / "pairs" / shown.pair_id
@@ -554,6 +560,27 @@ class PairServicesTests(unittest.TestCase):
         with self.assertRaises(JoinTimeout):
             waiting._accept_window(object(), monotonic() + 0.2)
         self.assertFalse(path.exists())
+
+    def test_direct_show_limits_first_contribution_to_five_seconds(self):
+        from floati.cross_pair import _Exchange
+        seen = []
+        receive = _Exchange.receive
+
+        def observe(exchange, kind, *keys, **options):
+            if kind == "contribute":
+                seen.append(exchange.deadline(options.get("seconds", 30)) - exchange.clock())
+            return receive(exchange, kind, *keys, **options)
+
+        with patch.object(_Exchange, "receive", observe):
+            made = self.ceremony()
+        if made is None:  # Without TLS 1.3 there is no pairing to limit.
+            self.assertEqual([], seen)
+            return
+        self.assertEqual(1, len(seen))
+        self.assertLessEqual(seen[0], 5)
+
+    def test_a_direct_show_waits_again_after_an_empty_connection(self):
+        self.ceremony(early_close=True)
 
     def test_a_direct_ceremony_through_the_installed_services_publishes_on_both_roots(self):
         self.ceremony()

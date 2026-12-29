@@ -239,8 +239,8 @@ COPY = {key: register(key, value, surface) for key, value, surface in (
     ("cross.peer.dial", "Floati could not reach {label}: {phrase}.", _RESULT + " dial failure"),
     ("cross.peer.dial.remedy", "Run the same command again once it can be reached.", _RESULT + " dial failure"),
     ("cross.peer.dial.remedy.ended",
-     "If it keeps failing, the pair may have been ended there. Then end it here with {command} and pair again.",
-     _RESULT + " dial failure; OPUS-RULED 2026-12-23"),
+     "If it keeps failing, run floati cross status --root ROOT on the other machine. If it still lists this pair as published, keep it and check the network. If not, end it here with floati cross unpair --root {root} --pair-id {pair} and pair again.",
+     _RESULT + " dial failure; OPUS-RULED 2026-12-26"),
     ("cross.peer.dial.cross_transport_unreachable", "nothing answered at its address", _RESULT + " dial phrase"),
     ("cross.peer.dial.cross_transport_ssh_failed", "the SSH connection failed", _RESULT + " dial phrase"),
     # DRAFT-OPUS 2026-12-22: what the other machine says at `cross.endpoint.unproven`, for the person who dialled it.
@@ -469,9 +469,7 @@ def render(status, *, label, node, pair, root, verb, detail=None, no_route=False
         elif code == "cross_lan_address_invalid":
             remedy = COPY["cross.peer.dial.cross_lan_address_invalid.remedy"].format(**values)
         else:
-            # The other machine may have ended the pair: running it again then never works.
-            unpair = f"floati cross unpair --root {values['root']} --pair-id {pair}"
-            remedy = COPY["cross.peer.dial.remedy"] + retry + " " + COPY["cross.peer.dial.remedy.ended"].format(command=unpair)
+            remedy = COPY["cross.peer.dial.remedy"] + retry + " " + COPY["cross.peer.dial.remedy.ended"].format(**values)
         return "degraded", header + " " + cause, remedy
     if code == "cross_gate_ownership_unproved":
         return ("degraded", header + " " + COPY["cross.peer.dial." + code],

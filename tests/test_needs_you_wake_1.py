@@ -359,9 +359,15 @@ class NoSourceTests(unittest.TestCase):
     def test_without_a_source_file_the_condition_does_not_exist_and_the_waiter_is_byte_identical(self) -> None:
         from floati import needs_observed
         outcomes = {}
-        for label in ("today", "no_source_file"):
+        for label in ("today", "no_source_file", "one_index_file"):
             temporary = tempfile.TemporaryDirectory(dir=REAL_TEMP_ROOT)
             self.addCleanup(temporary.cleanup)
+            if label == "one_index_file":
+                # Which of its 1,024 files an index uses is random. Two entries can share one.
+                for module in ("key_prefix", "cursor_prefix"):
+                    shared = mock.patch(f"floati.{module}.bucket_index", return_value=7)
+                    shared.start()
+                    self.addCleanup(shared.stop)
             fleet = Fleet(Path(temporary.name).resolve(), (SEAT,))
             fleet.orchestrator.threads([thread("t-1", "completed", "run-1")])
             before = {path.relative_to(fleet.bus_home).as_posix() for path in fleet.bus_home.rglob("*")}
@@ -374,11 +380,12 @@ class NoSourceTests(unittest.TestCase):
             after = {path.relative_to(fleet.bus_home).as_posix() for path in fleet.bus_home.rglob("*")}
             written = sorted(after - before)
             self.assertFalse([path for path in written if "needs" in path], written)
-            # Two fleets differ only in identifier-derived names (shards, digests).
+            # Two fleets differ in identifier-derived names and in how many index files they fill.
             outcomes[label] = (status, stdout, stderr, result.get("kind"),
-                               sorted(re.sub(r"[0-9a-f]{4,}", "#", path) for path in written))
+                               sorted({re.sub(r"[0-9a-f]{4,}", "#", path) for path in after}))
             self.assertEqual([], fleet.orchestrator.calls())
         self.assertEqual(outcomes["today"], outcomes["no_source_file"])
+        self.assertEqual(outcomes["today"], outcomes["one_index_file"])
         self.assertEqual((0, json.dumps({"decision": "block", "reason": EXHAUSTED}) + "\n"), outcomes["today"][:2])
 
 

@@ -1498,6 +1498,55 @@ def _wake_daemon_undelivered_count(root: FloatiRoot, node_id: str) -> int:
     return count
 
 
+def waiter_runtime_finding(hooks, trust, finding=_finding):
+    """Compare the declared generation with the running installer, without executing the hook."""
+    import shlex
+    from .codex_hook_install import CodexHookInstaller, parse_waiter_stop_argv
+    from .lifecycle_prompts import REPOSITORY_ROOT
+    from .reader_currency import _json, _review_current_alias
+    from .waiter_bundle import waiter_runtime_digest
+
+    try:
+        group = _json(hooks)["hooks"]["Stop"][trust["hook_group_index"]]
+        handler = group["hooks"][0]
+        parsed = parse_waiter_stop_argv(shlex.split(handler["command"]))
+        if parsed is None:
+            return None
+        launcher, bus = parsed
+        current = launcher.parent.parent
+        if current.name != "current" or current.parent.resolve(strict=True) != current.parent:
+            return None
+        generation, state = _review_current_alias(current)
+        if state != "ok":
+            return None
+        expected = waiter_runtime_digest(REPOSITORY_ROOT)
+        if generation.name == expected and waiter_runtime_digest(generation) == expected:
+            return None
+        # OPUS-RULED 2026-12-26
+        detail = "The Codex hook uses a different copy of Floati. Review the command before running it, then relaunch Codex."
+        timeout = handler["timeout"]
+        if type(timeout) is not int or not 1 <= timeout <= 86400:
+            raise ValueError("timeout")
+        from .network_setup import _WAITER_OWNER
+        owner = current.parent / _WAITER_OWNER
+        if os.path.lexists(owner):
+            if _json(owner).get("root") != str(bus):
+                raise ValueError("setup owner")
+            # Repointing a demo's receipt-owned link would block setup --unwire.
+            detail = "The demo hook uses a different copy of Floati. Unwire the demo before setting it up again."
+            command = shlex.join(["floati", "setup", "--root", str(bus), "--unwire"])
+        else:
+            installer = CodexHookInstaller(source_root=REPOSITORY_ROOT, bus_home=bus,
+                                           hooks_path=hooks, destination=current.parent)
+            command = installer.preparation_command(hook_timeout_seconds=timeout)
+        return finding("codex_wait_hook_runtime", "warning", str(current), detail, command)
+    except (OSError, KeyError, IndexError, TypeError, ValueError, RuntimeError, ProtocolRefusal):
+        # OPUS-RULED 2026-12-26
+        return finding("codex_wait_hook_runtime", "warning", str(hooks),
+                       "Floati could not check the Codex hook’s copy.",
+                       "Check the hook and its installation folder, then run floati doctor again.")
+
+
 def project_wake_daemon_health(
     root: FloatiRoot, *, currency_current: bool
 ) -> list[Dict[str, object]]:
@@ -1522,6 +1571,35 @@ def project_wake_daemon_health(
                 if binding_path.is_symlink() or not binding_path.is_file():
                     continue
                 bindings.append((node_dir.name, binding_path.stem, binding_path))
+    from .wake_daemon_contract import DaemonConsentLedger, DaemonCoordinate, binding_problem
+    from .wake_daemon_launchd import daemon_command
+
+    # A missing binding can itself have stopped a consented job.
+    runtime_dir = root.resolve_relative("state/wake-daemon/runtime")
+    known = {(node, harness) for node, harness, _ in bindings}
+    if runtime_dir.is_dir() and not runtime_dir.is_symlink():
+        for path in sorted(runtime_dir.glob("*.json")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                row = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(row, dict) or row.get("last_state") != "stopped":
+                    continue
+                node, harness = str(row.get("node_id")), str(row.get("harness"))
+                if (node, harness) in known:
+                    continue
+                candidate = DaemonCoordinate(root, node, harness)
+                if candidate.digest != path.stem:
+                    continue
+                DaemonConsentLedger(root).require_active(candidate)
+            except (ValueError, OSError, ProtocolRefusal, IntegrityFailure):
+                continue
+            # Do not follow a replaced binding or parent from a runtime hint.
+            if adapters_root.is_symlink() or (adapters_root / node).is_symlink():
+                continue
+            missing = adapters_root / node / f"{harness}.json"
+            if not missing.exists() and not missing.is_symlink():
+                bindings.append((node, harness, missing))
     if not bindings:
         return [_finding(
             "wake_daemon_health",
@@ -1530,7 +1608,6 @@ def project_wake_daemon_health(
             "no wake daemon is bound for any node/harness (typed absence, not a silent pass)",
         )]
 
-    runtime_dir = root.resolve_relative("state/wake-daemon/runtime")
     findings: list[Dict[str, object]] = []
     for node_name, harness, binding_path in bindings:
         subject = f"{node_name}/{harness}"
@@ -1538,12 +1615,12 @@ def project_wake_daemon_health(
             binding_record = json.loads(binding_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, ValueError):
             binding_record = {}
+        if not isinstance(binding_record, dict):
+            binding_record = {}
         resume_state = binding_record.get("resume_state")
         bound_session = binding_record.get("session_id")
         coordinate: Optional[object] = None
         try:
-            from .wake_daemon_contract import DaemonCoordinate
-
             coordinate = DaemonCoordinate(root, node_name, harness)
         except ProtocolRefusal as exc:
             findings.append(_exception_finding(
@@ -1553,6 +1630,40 @@ def project_wake_daemon_health(
                 WAKE_BREAKER_REMEDY if currency_current else None,
                 code="wake_daemon_health",
                 detail="binding present but its coordinate no longer resolves (retired node or unsupported harness)",
+            ))
+            continue
+        start = daemon_command("start", coordinate)
+
+        problem = binding_problem(coordinate)
+        if problem is not None:
+            # The Codex Stop hook records seats even when no job was requested.
+            try:
+                consent = DaemonConsentLedger(root).last(coordinate)
+            except (ProtocolRefusal, IntegrityFailure, OSError) as exc:
+                findings.append(_finding("wake_daemon_health", "warning", subject, str(exc)))
+                continue
+            if not consent or consent["state"] != "active":
+                job = (Path.home() / ".config/systemd/user" / f"floati-wake-{coordinate.digest}.service"
+                       if sys.platform.startswith("linux") else
+                       Path.home() / "Library/LaunchAgents" / f"com.landoclusters.floati.wake.{coordinate.digest}.plist")
+                # OPUS-RULED 2026-12-26
+                if job.is_file() and not job.is_symlink():
+                    findings.append(_finding("wake_daemon_health", "warning", subject,
+                                             f"{problem.code}: {problem.detail}",
+                                             daemon_command("status", coordinate) if currency_current else None))
+                else:
+                    findings.append(_finding("wake_daemon_health", "ok", subject,
+                                             "No wake job is active for this seat."))
+                continue
+            remedy = getattr(problem, "remedy", None)
+            # OPUS-RULED 2026-12-26
+            if not isinstance(remedy, str):
+                remedy = "Restore the workspace and adapter binding."
+            remedy = f"{remedy}\n{start}"
+            findings.append(_finding(
+                "wake_daemon_health", "warning", subject,
+                f"{problem.code}: {problem.detail}",
+                remedy if currency_current and isinstance(remedy, str) else None,
             ))
             continue
         runtime_path = runtime_dir / f"{coordinate.digest}.json"  # type: ignore[union-attr]
@@ -1658,6 +1769,16 @@ def project_wake_daemon_health(
                 )
         if extra_lines:
             detail = detail + "".join("\n" + line for line in extra_lines)
+        if last_state == "stopped":
+            try:
+                consent = DaemonConsentLedger(root).last(coordinate)
+            except (ProtocolRefusal, IntegrityFailure, OSError) as exc:
+                findings.append(_finding("wake_daemon_health", "warning", subject, str(exc)))
+                continue
+            if consent and consent["state"] == "active":
+                findings.append(_finding("wake_daemon_health", "warning", subject, detail,
+                                         start if currency_current else None))
+                continue
         if resume_state == "resume_suspect" or circuit_state == "open" or refusals >= _BREAKER_THRESHOLD:
             # F2-TAKEOVER-DAEMON-1: the same act the daemon's own notice names
             # - a Codex seat cannot perform `wake daemon bind`.
@@ -3137,6 +3258,11 @@ class Doctor:
                     )
                     finding.update(trust)
                     findings.append(finding)
+                    runtime = waiter_runtime_finding(self.codex_hooks_arg, trust, hook_finding)
+                    if runtime is not None:
+                        findings.append(runtime)
+                        if not self.codex_hooks_defaulted and rc == 0:
+                            rc = 35
                     if not self.codex_hooks_defaulted and not trust["hook_armed"] and rc == 0:
                         rc = 35
         if root is not None:

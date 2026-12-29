@@ -262,40 +262,40 @@ lane ran only the authorized explicit-root onboarding commands.
 Initialization command:
 
 ```sh
-scripts/slip init ~/.slipway-bus/the fleet/
+scripts/slip init ~/.<retired>-bus/the fleet/
 ```
 
 Observed: exit 0; status `ok`; root
-`~/.slipway-bus/the fleet`; tenant ID `the fleet`.
+`~/.<retired>-bus/the fleet`; tenant ID `the fleet`.
 
 Self-registration command:
 
 ```sh
-scripts/slip register --root ~/.slipway-bus/the fleet/ build lane --harness Codex
+scripts/slip register --root ~/.<retired>-bus/the fleet/ build lane --harness Codex
 ```
 
 Observed: exit 0; status `ok`; registry ID
 `registry-019fb8d8659370c6ac10fcfb1769c1a8`. The durable registry ledger is
-`~/.slipway-bus/the fleet/registry/entries.jsonl`; its
+`~/.<retired>-bus/the fleet/registry/entries.jsonl`; its
 only row is active node `build lane` with role `Codex`. This lane did not
 register `the architect` or `build lane`.
 
 First notification attempt:
 
 ```sh
-scripts/slip send --root ~/.slipway-bus/the fleet/ --from build lane --to the architect --repo <retired> --sha 20816bd4f4be80086f768576f8bff0db6f0fbcd4 --doc docs/evidence/HM05-DOGFOOD.md --note 'HM-0.5 delivered'
+scripts/slip send --root ~/.<retired>-bus/the fleet/ --from build lane --to the architect --repo <retired> --sha 20816bd4f4be80086f768576f8bff0db6f0fbcd4 --doc docs/evidence/HM05-DOGFOOD.md --note 'HM-0.5 delivered'
 ```
 
 Observed: exit 20; status `refused`; code `unknown_recipient`; detail
 `message refused: unknown_recipient`. The durable denial receipt is
 `denial-019fb8d8d29b7685b746f29c4e0ccd23`, attempt
 `attempt-019fb8d8d29b79508a59f365d5a02159`, at
-`~/.slipway-bus/the fleet/receipts/denials.jsonl`.
+`~/.<retired>-bus/the fleet/receipts/denials.jsonl`.
 
 Replay command:
 
 ```sh
-scripts/slip log --root ~/.slipway-bus/the fleet/
+scripts/slip log --root ~/.<retired>-bus/the fleet/
 ```
 
 Observed after the denial: exit 32; status `no_result`; `messages` was empty.
@@ -321,33 +321,33 @@ between that capture and the acceptance send.
 Acceptance send command:
 
 ```sh
-scripts/slip send --root ~/.slipway-bus/the fleet/ --from build lane --to the architect --repo <retired> --sha 8ac460715c3cb60c79a5d6da9cddcf4e218ee4af --doc docs/evidence/HM05-DOGFOOD.md --note 'HM-0.5 delivered'
+scripts/slip send --root ~/.<retired>-bus/the fleet/ --from build lane --to the architect --repo <retired> --sha 8ac460715c3cb60c79a5d6da9cddcf4e218ee4af --doc docs/evidence/HM05-DOGFOOD.md --note 'HM-0.5 delivered'
 ```
 
 Observed: exit 0; status `ok`; message ID
 `msg-019fb99aeadb7b4fa20a2b4fc38f273e`. The durable message envelope is in
-`~/.slipway-bus/the fleet/events.jsonl` and binds sender
+`~/.<retired>-bus/the fleet/events.jsonl` and binds sender
 `build lane`, recipient `the architect`, repository `<retired>`, the exact captured
 SHA, this repository-relative evidence document, and note
 `HM-0.5 delivered`.
 
 the architect subsequently presented its own inbox. The durable delivery receipt is
 `delivery-019fb9a59b457236aae9fb2df4245bb4` at
-`~/.slipway-bus/the fleet/receipts/deliveries/the architect.jsonl`.
+`~/.<retired>-bus/the fleet/receipts/deliveries/the architect.jsonl`.
 It records recipient `the architect`, `presentation_count` 1, and the sole `item_ids`
 entry `msg-019fb99aeadb7b4fa20a2b4fc38f273e`. This is the acceptance delivery
 evidence; it is distinct from message creation.
 
 the architect then acknowledged that exact delivered item. The fleet's first durable
 acknowledgment is `ack-019fb9a59b79788d817c17fb2a83532c` at
-`~/.slipway-bus/the fleet/receipts/acks/the architect.jsonl`; its
+`~/.<retired>-bus/the fleet/receipts/acks/the architect.jsonl`; its
 sole `item_ids` entry is the same message ID. Per the fleet contract,
 acknowledgment records the exact presented message and does not independently
 claim that the Git evidence was applied, tested, or deployed.
 
 The founding pre-registration denial
 `denial-019fb8d8d29b7685b746f29c4e0ccd23` remains at
-`~/.slipway-bus/the fleet/receipts/denials.jsonl`. It
+`~/.<retired>-bus/the fleet/receipts/denials.jsonl`. It
 records the earlier `unknown_recipient` refusal against superseded pre-fix
 checkpoint `20816bd` and remains historical fail-closed evidence, not
 acceptance evidence.

@@ -99,7 +99,7 @@ class WakeDaemonCliTests(unittest.TestCase):
             "stopped_returncode": 113,
             # WD-2 (d): stop PROVES - the stub answers absent to every print, so no bootout. One question each for
             # status, stop, remove and the status after the revoke.
-            "sequence": ["bootstrap", "kickstart", "print", "print", "print", "print"],
+            "sequence": ["print", "bootstrap", "kickstart", "print", "print", "print", "print"],
         },
         "SystemdUserUnitManager": {
             "verb_index": 2,
@@ -287,7 +287,7 @@ class WakeDaemonCliTests(unittest.TestCase):
                 captured["coordinate"] = coordinate
                 captured["adapter"] = adapter
 
-            def serve(self, stopped: object) -> None:
+            def serve(self, stopped: object, *, sleep: object) -> None:
                 captured["stopped"] = stopped
 
         with mock.patch(

@@ -350,6 +350,8 @@ def _read(root, select, *, read_only=False):
                 break
             try:
                 rows = select(prefix)
+                if rows is None:  # Dense recipient: prefer the sealed native read below.
+                    break
                 prefix.check_sources()
                 prefix._assert_current()
                 return rows
@@ -457,9 +459,22 @@ def selected_frames(root, message_ids):
 
 def recipient_frames(root, recipient, *, read_only=False):
     """Enumerate only this recipient's native envelope order and retractions."""
+    # Before building a cold bank, see if this recipient would use it.
+    # Sparse recipients still get the index for subsequent reads.
+    if not read_only and not (root.tenant_home / CACHE_NAME).exists():
+        from .events import EventLog
+        frames = EventLog(root).event_records(sealed=True)
+        count = sum(row["kind"] == "message_envelope" and row["recipient"] == recipient
+                    for row in frames)
+        if send_prefix.dense_selection(count, len(frames)):
+            return frames
+
     def select(prefix):
+        count = prefix.recipient_count(recipient)
+        if send_prefix.dense_selection(count, prefix.payload["count"]):
+            return None
         messages = []
-        for ordinal in range(prefix.recipient_count(recipient)):
+        for ordinal in range(count):
             row = prefix.get("recipient", recipient_key(recipient, ordinal))
             if row is None or row.get("kind") != "message_envelope" or row.get("recipient") != recipient:
                 raise send_prefix.CacheMiss()

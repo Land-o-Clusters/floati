@@ -36,6 +36,7 @@ from .wake_daemon_contract import (
     DaemonCoordinate,
     DaemonLifecycleLedger,
     lifecycle_conflict_remedy,
+    observed_binding,
 )
 from .wake_daemon_roll import consent_relative, lifecycle_relative
 from .wake_hold import WakeAttemptLedger, WakeHoldController
@@ -391,9 +392,26 @@ _TERMINAL_SERVE_REFUSALS = frozenset(
         "wake_daemon_activation_epoch_mismatch",
         "unknown_node",
         "wake_daemon_binding_absent",
+        "direct_home_missing",
         "wake_daemon_idle_retired",
     }
 )
+
+
+def terminal_serve_refusal(exc: BaseException) -> bool:
+    """Retire only known permanent faults. I/O failures can be wrapped."""
+    if not isinstance(exc, ProtocolRefusal) or exc.code not in _TERMINAL_SERVE_REFUSALS:
+        return False
+    cause = exc.__cause__
+    while cause is not None:
+        if isinstance(cause, OSError) and not isinstance(
+            cause, (FileNotFoundError, NotADirectoryError, PermissionError)
+        ):
+            return False
+        cause = cause.__cause__
+    return True
+
+
 # Receipt events stay inside the lifecycle vocabulary records.py already
 # ships (floati/records.py:2158-2160: event/state are closed enums, ruled
 # REUSED, never widened - bus msg-01a08d33c626728e988647ea4a2ee6c5).
@@ -402,6 +420,17 @@ _TERMINAL_SERVE_REFUSALS = frozenset(
 # names below are valid without touching records.py.
 _SERVE_TERMINAL_EVENT_CONSENT = ("revoked", "revoked")
 _SERVE_TERMINAL_EVENT_DEFAULT = ("stopped", "stopped")
+
+
+# Only a failed binding check is proved healthy by a successful read.
+# A failed wake still needs the existing half-open mail probe.
+_BINDING_FAULTS = frozenset({
+    "wake_daemon_binding_invalid", "wake_daemon_executable_invalid",
+    "wake_daemon_executable_digest_mismatch", "wake_daemon_adapter_digest_mismatch",
+    "wake_daemon_workspace_invalid", "wake_daemon_codex_binding_source_invalid",
+    "wake_daemon_codex_identity_invalid", "wake_daemon_codex_identity_changed",
+    "codex_wait_consent_missing",
+})
 
 
 class _ServeTerminal(Exception):
@@ -456,6 +485,10 @@ class WakeDaemon:
         # this process composed is ever composed again.
         self._spent_cycle_index = 0
         self._logged_cycle_refusals: set[str] = set()
+        self._checking_binding = False
+        # On startup only the saved reason is available. After that, a
+        # successful binding check cannot clear a later wake refusal.
+        self._binding_outage = True
 
     def wake_health(self, now: datetime) -> Dict[str, object]:
         """Project the same node-bound wake fact exposed by status and Doctor."""
@@ -467,6 +500,7 @@ class WakeDaemon:
         current_time = self._time(now)
         consent = self.consent.require_active(self.coordinate)
         Registry(self.root).resolve_node_id(self.coordinate.node_id, field="node")
+        self._checking_binding = True
         binding = self._exact_binding()
         if (
             consent.get("adapter_version") != binding.adapter_version
@@ -476,6 +510,7 @@ class WakeDaemon:
                 "wake_daemon_adapter_digest_mismatch",
                 "active consent and exact adapter binding disagree",
             )
+        self._checking_binding = False
         runtime = self._read_or_initialize(consent, binding)
         self._breaker_close_reason = None
         if current_time < float(runtime["next_poll_at"]):
@@ -483,6 +518,11 @@ class WakeDaemon:
             artifact["state"] = "backpressure"
             artifact["reason_code"] = "wake_daemon_poll_not_due"
             return artifact
+
+        if (self._binding_outage and runtime["last_state"] == "adapter_unknown"
+                and runtime["last_reason_code"] in _BINDING_FAULTS):
+            self._schedule_success(runtime, consent, current_time, close_reason="binding")
+        self._binding_outage = False
 
         self._cycle_now = current_time
         self._cycle_cpu_origin = _cpu_seconds()
@@ -887,6 +927,7 @@ class WakeDaemon:
             while not stop_requested():
                 try:
                     try:
+                        self._checking_binding = False
                         result = self.run_cycle(clock())
                         observed_epoch = result.get("activation_epoch")
                         if (
@@ -915,6 +956,9 @@ class WakeDaemon:
                                 "consented idle window",
                             )
                     except Exception as exc:
+                        if (self._checking_binding and idle_retire_days and not terminal_serve_refusal(exc)
+                                and self._idle_past_window(clock(), idle_retire_days)):
+                            exc = ProtocolRefusal("wake_daemon_idle_retired", "consented idle window elapsed")
                         self._log_cycle_refusal(exc)
                         result = self._recover_cycle_exception(
                             exc, clock, serve_activation_epoch
@@ -931,7 +975,8 @@ class WakeDaemon:
                 except (OSError, ProtocolRefusal) as exc:
                     self._hold_serve_refusal(exc)
                 else:
-                    self._rearm_serve_refusals()
+                    if not self._checking_binding:
+                        self._rearm_serve_refusals()
                 if stop_requested():
                     break
                 delay = max(0.0, float(result["next_poll_at"]) - clock())
@@ -982,7 +1027,7 @@ class WakeDaemon:
         KeepAlive never turns a permanent refusal into a crash loop.
         """
 
-        if isinstance(exc, ProtocolRefusal) and exc.code in _TERMINAL_SERVE_REFUSALS:
+        if terminal_serve_refusal(exc):
             # FQ-9 Am.1: the split layout keeps the consent chain in its
             # own plane, so on a root that has rolled, the lifecycle path
             # alone is silent about consent - read both planes, the
@@ -1104,6 +1149,7 @@ class WakeDaemon:
                     if runtime is not None and runtime.get("daemon_instance_id")
                     else self.daemon_instance_id
                 )
+                cycle = int(runtime["cycle_index"]) if runtime is not None else 0
                 try:
                     receipt = self.lifecycle.record(
                         self.coordinate,
@@ -1118,7 +1164,7 @@ class WakeDaemon:
                             None if runtime is None else runtime.get("session_digest")
                         ),
                         predecessor_receipt_id=predecessor,
-                        idempotency_key=f"{instance}-serve-terminal-{reason_code}"[
+                        idempotency_key=f"{instance}-{cycle}-serve-terminal-{reason_code}"[
                             :128
                         ],
                         conflict_remedy=lifecycle_conflict_remedy(self.runtime_path),
@@ -1142,14 +1188,46 @@ class WakeDaemon:
 
         current_time = self._time(clock())
         consent = self.consent.require_active(self.coordinate)
-        binding = self._exact_binding()
+        self._binding_outage = self._checking_binding
+        remedy = None
+        if self._checking_binding:
+            # Never repeat a failing provider check in its own error handler.
+            # This observation supplies names for receipts only. Every later
+            # cycle must pass exact_binding before a wake can be requested.
+            if serve_activation_epoch is not None and consent["activation_epoch"] != serve_activation_epoch:
+                return self._recover_cycle_exception(
+                    ProtocolRefusal("wake_daemon_activation_epoch_mismatch", "activation epoch moved"),
+                    clock, serve_activation_epoch,
+                )
+            record = observed_binding(self.coordinate)
+            if record is None:
+                self._hold_serve_refusal(exc)
+                return {"next_poll_at": current_time + int(consent["max_backoff_seconds"])}
+            binding = AdapterBinding.from_record(record)
+            remedy = getattr(exc, "remedy", None)
+            if not isinstance(remedy, str) or not remedy:
+                # OPUS-RULED 2026-12-26
+                remedy = f"Check the adapter and workspace for {binding.node_id} with floati doctor."
+                if getattr(exc, "code", None) == "wake_daemon_workspace_invalid":
+                    from .wake_daemon_launchd import daemon_command
+                    remedy = (f"Restore the workspace at {binding.workspace}. "
+                              f"If you no longer need the job, run {daemon_command('revoke', self.coordinate)}")
+                elif getattr(exc, "code", None) == "wake_daemon_executable_invalid":
+                    remedy = f"Restore the agent program for {binding.node_id}, then check floati doctor."
+                elif isinstance(exc, (ProtocolRefusal, IntegrityFailure)):
+                    remedy = exc.detail
+        else:
+            binding = self._exact_binding()
         runtime = self._read_or_initialize(consent, binding)
         self._schedule_failure(runtime, consent, current_time)
+        if self._checking_binding:
+            runtime["current_backoff"] = int(consent["max_backoff_seconds"])
+            runtime["next_poll_at"] = current_time + runtime["current_backoff"]
         if isinstance(exc, (IntegrityFailure, ProtocolRefusal)):
             reason_code = exc.code
             detail: object = exc.detail
         else:
-            reason_code = "wake_daemon_cycle_exception"
+            reason_code = "wake_daemon_binding_invalid" if self._checking_binding else "wake_daemon_cycle_exception"
             # SKEW-2-F1 Am.1: str(exc) runs user-controlled __str__ and can
             # itself raise; a fault inside the handler would kill serve(),
             # the silence this recovery exists to prevent. None falls back
@@ -1175,6 +1253,7 @@ class WakeDaemon:
                 reason_code=reason_code,
                 exception_type=exception_type,
                 exception_message=_bounded_exception_message(detail, exception_type),
+                binding_remedy=remedy,
             )
         except Exception as receipt_failure:
             # The recovery path may never raise. When the full receipt
@@ -1507,6 +1586,7 @@ class WakeDaemon:
         replaying_wake: bool = False,
         exception_type: Optional[str] = None,
         exception_message: Optional[str] = None,
+        binding_remedy: Optional[str] = None,
     ) -> Dict[str, object]:
         attempt_reason = reason_code
         reason_code = self._apply_cycle_cpu(runtime, consent, reason_code)
@@ -1538,7 +1618,7 @@ class WakeDaemon:
         )
         runtime["last_lifecycle_receipt_id"] = lifecycle["id"]
         self._write_runtime(runtime)
-        self._maintain_breaker_notice(runtime, binding)
+        self._maintain_breaker_notice(runtime, binding, binding_remedy)
         return self._artifact(runtime)
 
     def _apply_cycle_cpu(
@@ -1605,7 +1685,7 @@ class WakeDaemon:
             return
 
     def _maintain_breaker_notice(
-        self, runtime: Mapping[str, object], binding: AdapterBinding
+        self, runtime: Mapping[str, object], binding: AdapterBinding, binding_remedy: Optional[str] = None
     ) -> None:
         """WD-R7: the breaker says so ONCE, locally. One notice file per
         coordinate, present for exactly as long as the circuit stays open:
@@ -1617,7 +1697,7 @@ class WakeDaemon:
         notice_relative = Path("state/wake-daemon/notices") / f"{self.coordinate.digest}.json"
         notice_path = self.root.resolve_relative(notice_relative)
         if runtime["circuit_state"] == "closed":
-            if self._breaker_close_reason in {"probe", "operator_pause"}:
+            if self._breaker_close_reason in {"probe", "operator_pause", "binding"}:
                 self._announce_breaker_closed(
                     runtime,
                     notice_relative.as_posix(),
@@ -1640,12 +1720,12 @@ class WakeDaemon:
             "last_reason_code": runtime["last_reason_code"],
             "cycle_index": int(runtime["cycle_index"]),
             "half_open_awaiting_work": bool(runtime.get("awaiting_work")),
-            "remedy": wake_breaker_remedy(
+            "remedy": binding_remedy or wake_breaker_remedy(
                 self.coordinate.harness, runtime["last_reason_code"], self.runtime_path
             ),
         }
         notice["announcement"] = self._announce_breaker(
-            runtime, notice_relative.as_posix()
+            runtime, notice_relative.as_posix(), binding, notice["remedy"]
         )
         encoded = (
             json.dumps(notice, sort_keys=True, separators=(",", ":")) + "\n"
@@ -1667,7 +1747,7 @@ class WakeDaemon:
         os.replace(temporary, notice_path)
 
     def _announce_breaker(
-        self, runtime: Mapping[str, object], notice_relative: str
+        self, runtime: Mapping[str, object], notice_relative: str, binding: AdapterBinding, remedy: str
     ) -> Dict[str, object]:
         """WAKE-NOTICE-1: the crossing into an open circuit also reaches the bus.
 
@@ -1705,7 +1785,6 @@ class WakeDaemon:
             architect = str(
                 RegistryAdminBackend(self.root).current_architect()["node_id"]
             )
-            binding = self._exact_binding()
             note = (
                 f"WAKE BREAKER OPEN - {self.coordinate.node_id}/"
                 f"{self.coordinate.harness} has stopped waking its seat: "
@@ -1713,11 +1792,7 @@ class WakeDaemon:
                 f"{int(runtime['consecutive_refusals'])} consecutive refusals, "
                 f"backoff {int(runtime['current_backoff'])}s. "
                 f"Notice: {notice_relative}. Remedy: "
-                + wake_breaker_remedy(
-                    self.coordinate.harness,
-                    runtime["last_reason_code"],
-                    self.runtime_path,
-                )
+                + str(remedy)
             )
             receipt = EventLog(self.root).send(
                 self.coordinate.node_id,
@@ -1766,6 +1841,8 @@ class WakeDaemon:
             binding = self._exact_binding()
             if close_reason == "operator_pause":
                 how = "cleared_by_operator_pause"
+            elif close_reason == "binding":
+                how = "binding restored"  # OPUS-RULED 2026-12-26
             else:
                 how = "probe succeeded"
             note = (
@@ -2103,6 +2180,7 @@ def maintain_supervisor_logs(
     *,
     max_bytes: int = _LOG_ROTATION_MAX_BYTES,
     retain: int = _LOG_ROTATION_RETAIN,
+    startup: bool = False,
     id_factory: Callable[[], str] = uuid7_hex,
     stamp: Optional[str] = None,
 ) -> list[Dict[str, object]]:
@@ -2211,8 +2289,15 @@ def maintain_supervisor_logs(
             json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         receipts.append(receipt)
+        # A single inherited log can exceed the entire archive budget.
+        # Retain zero generations on this rotation only. The existing prune
+        # path receipts every deletion, including the oversized generation.
+        budget = max(_LOG_ROTATION_MAX_BYTES, max_bytes) * max(1, retain)
+        # A concurrent writer can still hold the renamed inode. Preserve
+        # ordinary retention when the file grew while we were measuring it.
+        inherited = startup and identity.st_size > budget and rotated.stat().st_size == identity.st_size
         _prune_rotations(
-            root, coordinate_digest, stream, retain,
+            root, coordinate_digest, stream, 0 if inherited else retain,
             id_factory=id_factory, stamp=millisecond_stamp,
         )
     return receipts

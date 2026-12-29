@@ -572,9 +572,23 @@ class AdapterBindingStore:
         This never authorizes execution. Refresh callers must independently
         prove the existing seat and current waiter claim before writing.
         """
+        record = self._stored_identity(coordinate)
+        workspace = self._ordinary_directory(Path(str(record["workspace"])), "workspace")
+        if str(workspace) != record["workspace"]:
+            raise IntegrityFailure("wake_daemon_binding_invalid", "adapter binding paths are not canonical")
+        return record
+
+    def _stored_identity(self, coordinate: DaemonCoordinate) -> Dict[str, Any]:
+        """Reporting only. Do not require a mounted project or installed program."""
         self._require_coordinate(coordinate)
         path = self.path(coordinate)
-        if path.is_symlink() or not path.is_file():
+        try:
+            ordinary = stat.S_ISREG(path.lstat().st_mode)
+        except FileNotFoundError:
+            ordinary = False
+        except OSError as exc:
+            raise IntegrityFailure("wake_daemon_binding_invalid", "adapter binding is unreadable") from exc
+        if not ordinary:
             raise ProtocolRefusal("wake_daemon_binding_absent", "exact daemon adapter binding is absent")
         try:
             descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -605,11 +619,10 @@ class AdapterBindingStore:
             or record.get("session_digest") != hashlib.sha256(session.encode("utf-8")).hexdigest()
         ):
             raise IntegrityFailure("wake_daemon_binding_invalid", "adapter binding identity is invalid")
-        workspace = self._ordinary_directory(Path(str(record["workspace"])), "workspace")
+        if not isinstance(record["workspace"], str) or not Path(record["workspace"]).is_absolute():
+            raise IntegrityFailure("wake_daemon_binding_invalid", "adapter workspace path must be absolute")
         if not isinstance(record["executable"], str) or not Path(record["executable"]).is_absolute():
             raise IntegrityFailure("wake_daemon_binding_invalid", "adapter executable path must be absolute")
-        if str(workspace) != record["workspace"]:
-            raise IntegrityFailure("wake_daemon_binding_invalid", "adapter binding paths are not canonical")
         return dict(record)
 
     @staticmethod
@@ -681,6 +694,28 @@ def lifecycle_conflict_remedy(runtime_path: Path) -> str:
     return shlex.join(["rm", "--", str(runtime_path)])
 
 
+def observed_binding(coordinate: DaemonCoordinate):
+    """Preserve session testimony when available. Never grant execution."""
+    store = AdapterBindingStore(coordinate.root)
+    try:
+        record = store._stored_identity(coordinate)
+        store._validate_metadata_contract(record)
+    except (ProtocolRefusal, IntegrityFailure, OSError, ValueError):
+        return None
+    return record
+
+
+def binding_problem(coordinate: DaemonCoordinate):
+    """Report adapter failures without executing or repairing anything."""
+    try:
+        AdapterBindingStore(coordinate.root).read(coordinate)
+    except (ProtocolRefusal, IntegrityFailure) as exc:
+        return exc
+    except OSError as exc:
+        return IntegrityFailure("wake_daemon_binding_invalid", str(exc))
+    return None
+
+
 def executable_drift_remedy(
     coordinate: DaemonCoordinate,
     record: Dict[str, Any],
@@ -726,4 +761,11 @@ def executable_drift_remedy(
         if matching:
             argv[argv.index("--session") + 1] = str(matching[-1]["acting_session_id"])
         argv[argv.index("--executable") + 1] = str(CODEX_EXECUTABLE)
+    elif current_digest is None:
+        # OPUS-RULED 2026-12-26
+        argv[argv.index("--executable") + 1] = "NEW_PATH"
+        return detail, (
+            "Restore access to the program. If it moved, replace NEW_PATH with the program's new path. "
+            + shlex.join(argv)
+        )
     return detail, shlex.join(argv)

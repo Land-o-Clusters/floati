@@ -432,11 +432,24 @@ class WakeDaemonLaunchAgentTests(unittest.TestCase):
         self.assertEqual("running", started["state"])
         self.assertEqual(
             [
+                ("/bin/launchctl", "print", f"gui/501/{label}"),
                 ("/bin/launchctl", "bootstrap", "gui/501", str(manager.plist_path)),
                 ("/bin/launchctl", "kickstart", f"gui/501/{label}"),
             ],
             self.runner.calls,
         )
+
+    def test_start_kicks_an_already_loaded_job_without_bootstrap(self):
+        manager = self.manager()
+        manager.install()
+        self.runner.print_returncode = 0
+        self.assertEqual(manager.start()["state"], "running")
+        self.assertEqual([call[1] for call in self.runner.calls], ["print", "kickstart"])
+        self.runner.calls.clear()
+        self.runner.print_returncode = 1
+        with self.assertRaises(ProtocolRefusal):
+            manager.start()
+        self.assertEqual([call[1] for call in self.runner.calls], ["print"])
 
     def test_stop_proves_absence_or_names_what_it_saw(self) -> None:
         """WD-2 (d), ruling msg-01a08d3b03cc7509853f5e07a3219b28.

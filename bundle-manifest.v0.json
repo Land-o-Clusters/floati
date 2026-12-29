@@ -1342,6 +1342,14 @@
       "sha256": "e458f71a0a73481c064c7903ffb5ea86813b3f1d22050d59b14f3233ca42df02"
     },
     {
+      "path": "bundle/c7.57/ledger-contract.json",
+      "sha256": "04bf8828e941231b517ff1c008778fc47cffa7021f2ceb423e1c6860171e3ff0"
+    },
+    {
+      "path": "bundle/c7.57/ledger-contract.sha256",
+      "sha256": "0ff322c03eeab1044a615a9c28f511a1031ec4cc07f9935d150077d5be6e6859"
+    },
+    {
       "path": "bundle/c7.6/ledger-contract.json",
       "sha256": "f2e0ef075c5599e6661f0f56f620680cd1bc0df3238f06440cf94bffd8b88c33"
     },
@@ -1391,7 +1399,7 @@
     },
     {
       "path": "floati/__init__.py",
-      "sha256": "0777972c572aa58e9e8d3f5873751966bfd4c84249178809a1b018a427eff860"
+      "sha256": "ff45d9b8f6f7dc4df6506b8ed116cb032c304c7e467e327b5d24eac17c72a2c8"
     },
     {
       "path": "floati/__main__.py",
@@ -1535,7 +1543,7 @@
     },
     {
       "path": "floati/admin_cli.py",
-      "sha256": "49eaf9d421cebc0fe687644685396ee1ce0494303f38ff05eb0bbd7aa1ce3031"
+      "sha256": "ae5ecdfefc36a88ed9fa765ed285c475d91f0034b3ca39d33bec52840ab0115d"
     },
     {
       "path": "floati/admin_registry.py",
@@ -1743,7 +1751,7 @@
     },
     {
       "path": "floati/cli.py",
-      "sha256": "d588866140f3589cb466d2fc97f37752b7cd1c9574fe57474eeb724bafbd556a"
+      "sha256": "417da500f24c3cfebd0971080cc7e09e5343fda68eb9c5f3252adfdb7191a5ca"
     },
     {
       "path": "floati/codex_binding_repair.py",
@@ -1843,7 +1851,7 @@
     },
     {
       "path": "floati/cross_address.py",
-      "sha256": "88417f1e7d395660755f00c00cdc36a5085f58649d15ea9ff0f0b17538ca2422"
+      "sha256": "61d3fd088efb9189b137a778a694e90c570e4ad5191e99bc97c4432c268ab0ad"
     },
     {
       "path": "floati/cross_anchor.py",
@@ -1907,7 +1915,7 @@
     },
     {
       "path": "floati/cross_lan.py",
-      "sha256": "6332d83a180cbd8d65c88fcebeede822e66771d2c17864d74bed7502e17bb9c4"
+      "sha256": "fc4a2b5cb8c96cd73bfa93f00fd96e4877dc22d3fa1d641e32b4192a38ffe919"
     },
     {
       "path": "floati/cross_lan_tls.py",
@@ -1923,11 +1931,11 @@
     },
     {
       "path": "floati/cross_pair.py",
-      "sha256": "b10e7cd0814bac20f5b8773a8c896995bf08deac231016cf6b3f972faa7bd85d"
+      "sha256": "20a740f30d0173ed484dddb8a78b5c123f85851b20c3930ced1af46f5ed70ddf"
     },
     {
       "path": "floati/cross_pair_adapter.py",
-      "sha256": "4d45a52e23fd235f72f86aa7c6f6cf3608e15229d5f58f00af61dfb9401ab22b"
+      "sha256": "52330c9e2ac5d5b876e58250e0028a9499e965c552cb92642004d021442467f4"
     },
     {
       "path": "floati/cross_pair_codes.py",
@@ -2011,7 +2019,7 @@
     },
     {
       "path": "floati/cursor_prefix.py",
-      "sha256": "f1d2572bf5e93c91cc26b8b61841837417cb8d476e1d243d9cb5093132b0c69e"
+      "sha256": "12dfa2bc40e1da6052064d17a8f60a1ddc987ea64852409372144ca5c6904ab2"
     },
     {
       "path": "floati/cursor_presentations.py",
@@ -2071,7 +2079,7 @@
     },
     {
       "path": "floati/doctor.py",
-      "sha256": "e77d75ff850e4b083e8421524539acb9ef2e057bd8cfa905da2326bb859ae908"
+      "sha256": "f6b846330564a3be3bd440236f111c361e98b1ba1c7dbc74ca2c2763314a81bc"
     },
     {
       "path": "floati/doctor_disk_watch.py",
@@ -2083,7 +2091,7 @@
     },
     {
       "path": "floati/doctor_package.py",
-      "sha256": "39906fb12ce247b0def2e244c15f9129cb2306996fbb2ed02e9118f1dc01e902"
+      "sha256": "5dd393faabac489bf82543da16dc0af3eaba059b5cc3bb8a1b01f7cb29b54840"
     },
     {
       "path": "floati/doctor_probe.py",
@@ -2275,7 +2283,7 @@
     },
     {
       "path": "floati/inbox_prefix.py",
-      "sha256": "877a01f31b876125da060b9f06b7d9d699761b3a44e92aede8278060049ede34"
+      "sha256": "d4ee5bdd3f3a717b0940cda69c6726f6eedaeb8339a48e56f5d4e51c7d474210"
     },
     {
       "path": "floati/install_limits.py",
@@ -2283,7 +2291,7 @@
     },
     {
       "path": "floati/installed_reader.py",
-      "sha256": "1f1250de173227a15d6b95660198353375aaafb8293f961af5ad69a6de9da310"
+      "sha256": "69fd51088d896cb9c84a35c57a359cd51575b8e60a7c9f5f443894988839d675"
     },
     {
       "path": "floati/installer_shadow.py",
@@ -2611,7 +2619,7 @@
     },
     {
       "path": "floati/scrub.py",
-      "sha256": "b82cd9e6365c5a97c15d1d488333c751abc396b08fbe88324fbe8cdb01d75ff5"
+      "sha256": "f8ffb168d6a4efffb670a37a2a06e4ab66bd8dd5f33e773a5c05022dbe0c8d65"
     },
     {
       "path": "floati/seat_board.py",
@@ -2683,7 +2691,7 @@
     },
     {
       "path": "floati/send_prefix.py",
-      "sha256": "74697dfd92c990099dfcacc4b65ca70675de20bc6e71edfe0b860db66ee88d6c"
+      "sha256": "b136bca321e87dcd64e5ffb49d6930171aa92cdacb986f11106bd8a5fd1b92ad"
     },
     {
       "path": "floati/send_prepare.py",
@@ -2967,7 +2975,7 @@
     },
     {
       "path": "floati/wake_daemon.py",
-      "sha256": "4560030e4493639f1c8e59c565e2c3003eb76c54ae965880f288fa281ba3295b"
+      "sha256": "1242ebfa6be875065ea34dc5653e5c79875de181131958b616e1c78d710ef47f"
     },
     {
       "path": "floati/wake_daemon_adapters.py",
@@ -2975,11 +2983,11 @@
     },
     {
       "path": "floati/wake_daemon_contract.py",
-      "sha256": "b4a81695751a433773d21cdbfa0d0deb9f60475c4ce98f2c5147046a0af3038f"
+      "sha256": "ddd8ca8ebea87970d87075ad91113feb20e654b08a184c0a64e329c28f1ee3cc"
     },
     {
       "path": "floati/wake_daemon_launchd.py",
-      "sha256": "77a77d6add490e304d11524097a88eca1e521513757b7b829af1675011298f4c"
+      "sha256": "f2ad0a496ee62c90fbfdfcc05dfc45678273874c1be084b0c5ef8e5f6928f74f"
     },
     {
       "path": "floati/wake_daemon_roll.py",
@@ -2987,7 +2995,7 @@
     },
     {
       "path": "floati/wake_daemon_systemd.py",
-      "sha256": "785cf515aaf77d14183d025069676726b5f2258065294046bf3bbacf520b7523"
+      "sha256": "d0c9c14211d5561e247deccebb503b125ca10ab18c2dcd8bd69f2c46b4db4c2b"
     },
     {
       "path": "floati/wake_exit.py",

@@ -240,6 +240,15 @@ class PairConnection:
         except BaseException:
             channel.close()
             raise
+        if isinstance(selected, DirectBind):
+            # Only this exact, still unanswered direct connection can give
+            # its place back. The next connect rechecks the opening and loan.
+            def discard_unanswered():
+                if self.backend.stream is not channel or self.backend.opening is not opening:
+                    raise missing_grant()
+                self.backend.stream = None
+                self.used = False
+            channel.discard_unanswered = discard_unanswered
         self.backend.stream = channel
         return channel
 

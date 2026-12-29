@@ -373,8 +373,7 @@ class OpenMessageTests(ConnectionCase):
                 "cross_disabled": (
             "Floati cannot tell whether desk received this message. Floati could not reach desk: the SSH connection failed.",
             "Run the same command again once it can be reached. It uses the same retry key, so the message is never sent twice. "
-            "If it keeps failing, the pair may have been ended there. Then end it here with floati cross unpair --root /fleet "
-            f"--pair-id {pair} and pair again.")}
+            f"If it keeps failing, run floati cross status --root ROOT on the other machine. If it still lists this pair as published, keep it and check the network. If not, end it here with floati cross unpair --root /fleet --pair-id {pair} and pair again.")}
         for number, (code, words) in enumerate(said.items(), 2):
             with self.subTest(code=code):
                 program.write_text(f"#!{sys.executable}\nimport os\nos.write(2, b'a notice\\n{code}\\n')\nraise SystemExit(2)\n")
