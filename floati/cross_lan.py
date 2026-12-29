@@ -276,6 +276,8 @@ class LanTransport:
         self._ssh_runtime = ssh_runtime
         self._pair_material = pair_material
         self._dummy = tuple(token_bytes(32) for _ in range(64))
+        self._pending_by_address = {}
+        self._pending_lock = Lock()
         self._unauthenticated = BoundedSemaphore(16)
         self._authenticated = BoundedSemaphore(8)
         self._live: dict[TlsStream, _Live] = {}
@@ -632,17 +634,31 @@ class LanListener:
 
     def authenticate(self, raw, accepted_at: float, deadline: float) -> LanSession | None:
         """Gate and authenticate one taken connection. At most 16 are unauthenticated at once."""
-        if not self._transport._unauthenticated.acquire(blocking=False):
+        try:
+            address = ipaddress.ip_address(raw.getpeername()[0])
+        except (OSError, ValueError):
             raw.close()
             return None
+        address = getattr(address, "ipv4_mapped", None) or address
+        pending = self._transport._pending_by_address
+        with self._transport._pending_lock:
+            count = pending.get(address, 0)
+            if count >= 4 or not self._transport._unauthenticated.acquire(blocking=False):
+                raw.close()
+                return None
+            pending[address] = count + 1
         session = None
         try:
             session = self._transport._accept(self, raw, token_hex(16), accepted_at, deadline)
             return session
         finally:
+            with self._transport._pending_lock:
+                pending[address] -= 1
+                if not pending[address]:
+                    del pending[address]
+                self._transport._unauthenticated.release()
             if session is None:
                 raw.close()
-            self._transport._unauthenticated.release()
 
     def close(self) -> None:
         self._stream.close()

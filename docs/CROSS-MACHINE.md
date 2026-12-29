@@ -452,7 +452,7 @@ machine only, unpair it there and pair again.
 It goes on:
 
 ```text
-Run the same command again once it can be reached. It uses the same retry key, so the message is never sent twice. If it keeps failing, the pair may have been ended there. Then end it here with floati cross unpair --root ROOT --pair-id PAIR_ID and pair again.
+Run the same command again once it can be reached. It uses the same retry key, so the message is never sent twice. If it keeps failing, run floati cross status --root ROOT on the other machine. If it still lists this pair as published, keep it and check the network. If not, end it here with floati cross unpair --root ROOT --pair-id PAIR_ID and pair again.
 ```
 
 On your screen the command carries your folder and the pair's ID.
@@ -501,10 +501,10 @@ be sent over that pair. <!-- OPUS-RULED 2026-12-27 -->
 ## Limits
 
 - **macOS and Linux only.** Windows is not supported.
-- **What has been tried.** This release has made the whole trip, from pairing to
+- **What has been tried.** Floati 0.3.0 has made the whole trip, from pairing to
   uninstall, between one Mac on macOS 27.3 and one Linux machine over a VPN. The
   Mac used its login Keychain. It asked and got its answers, also while its screen
-  was locked. The Linux machine listened. The release has also made the trip
+  was locked. The Linux machine listened. It has also made the trip
   between two Linux installs.
 - **A Mac that listens** has been reached only from the same Mac so far, on macOS
   26.6. On macOS 27.3 it listened, but the VPN in our trial let no other
@@ -519,10 +519,11 @@ be sent over that pair. <!-- OPUS-RULED 2026-12-27 -->
 - **A pair fills up.** Each pair can keep 3.7 MB and 5,625 records of history here.
   `cross status` shows how full it is. `floati cross prune` moves finished history
   to a file you name.
-- **Anyone who can reach the listening port** can keep your other machine from
-  connecting, or make a pairing fail. They cannot read, change or send messages.
-  On a network you share with strangers, listen on the address of a VPN.
-  <!-- OPUS-RULED 2026-12-26 -->
+- **Anyone who can reach the listening port** can make a pairing fail. From several
+  addresses at once they can also keep your other machine from connecting; one
+  address alone no longer can. They cannot read, change or send messages. On a
+  network you share with strangers, listen on the address of a VPN.
+  <!-- OPUS-RULED 2026-12-27 -->
 - **Your own programs are trusted.** While your key store is unlocked, any program
   you run can read Floati's keys.
 - **A name inside a message is a claim.** Floati verifies which machine a message came

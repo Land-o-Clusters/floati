@@ -361,11 +361,14 @@ def _waiting(phase, deadline, expires, clock):
 class _Exchange:
     def __init__(self, channel: PairChannel, expires: float, clock):
         self.channel = channel
+        self.join_deadline = None
         self.expires = expires
         self.clock = clock
 
     def deadline(self, seconds=30) -> float:
         deadline = min(self.expires, self.clock() + seconds)
+        if self.join_deadline is not None:
+            deadline = min(deadline, self.join_deadline)
         self.check(deadline)
         return deadline
 
@@ -712,7 +715,8 @@ class Pairing:
                 try:
                     leaf = self.backend.stage(opening)
                     descriptor = _descriptor(dict(v=5, enable_id=opening.enable_id, salt=token_bytes(16).hex(),
-                                                  label_hint=label_hint, lan=list(lan), ssh_launcher=ssh_launcher))
+                                                  label_hint=label_hint, lan=list(lan),
+                                                  ssh_launcher=ssh_launcher if transport["name"] == "ssh" else ""))
                     window = min(expires, self.clock() + 120)
                     with _waiting("route", window, expires, self.clock):
                         if surface.confirm_transport(role, json.loads(choice), window) is not True:
@@ -721,13 +725,28 @@ class Pairing:
                     if self.clock() >= window:
                         raise _Expired("ceremony" if window == expires else "route", operation="route")
                     phase = "join" if role == "S" else "connect"
-                    with _waiting(phase, window, expires, self.clock):
-                        channel = connect(selected, window)
-                    exchange = _Exchange(channel, expires, self.clock)
-                    exchange.check(window, "connect")
-                    self._compare_and_commit(exchange, role, opening, leaf, descriptor,
-                                             attempt, surface, label, address, tuple(allowlist), tuple(wake_list),
-                                             testimony, choice)
+                    while True:
+                        with _waiting(phase, window, expires, self.clock):
+                            channel = connect(selected, window)
+                        discard = getattr(channel, "discard_unanswered", None)
+                        exchange = _Exchange(channel, expires, self.clock)
+                        exchange.check(window, "connect")
+                        if role == "S" and transport["name"] == "direct" and callable(discard):
+                            # The first contribution is automatic. Keep the original
+                            # pairing window for the next connection if this one stalls.
+                            exchange.join_deadline = min(window, self.clock() + 5)
+                        try:
+                            self._compare_and_commit(exchange, role, opening, leaf, descriptor,
+                                                     attempt, surface, label, address, tuple(allowlist), tuple(wake_list),
+                                                     testimony, choice)
+                            break
+                        except (EOFError, ConnectionError, _Expired, ProtocolRefusal) as exc:
+                            if (exchange.join_deadline is None or self.clock() >= window
+                                    or isinstance(exc, ProtocolRefusal) and exc.code != "cross_pairing_protocol"):
+                                raise
+                            channel.close()
+                            channel = None
+                            discard()
                 except _Expired as exc:
                     testimony.cause = "cross_pairing_timeout"
                     testimony.phase = exc.phase
@@ -804,6 +823,9 @@ class Pairing:
             if type(row["policy"]) is not int or row["policy"] != _POLICY:
                 raise _protocol()
             peer = _contribution(row)
+            # A valid contribution spends the one attempt, even if the
+            # connection ends during any of the remaining steps.
+            exchange.join_deadline = None
             exchange.send("open", **_opened(own))
         else:
             row = exchange.receive("commit", "ceremony_id", "policy", "commitment")

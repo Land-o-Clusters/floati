@@ -175,9 +175,7 @@ class RenderTests(TestCase):
 
     def test_dial_failures_name_what_failed(self):
         header = "Floati cannot tell whether desk received this message. Floati could not reach desk: "
-        reached = ("Run the same command again once it can be reached." + RETRY + " If it keeps failing, the pair may "
-                   f"have been ended there. Then end it here with floati cross unpair --root {QUOTED} --pair-id {PAIR} "
-                   "and pair again.")
+        reached = ("Run the same command again once it can be reached." + RETRY + f" If it keeps failing, run floati cross status --root ROOT on the other machine. If it still lists this pair as published, keep it and check the network. If not, end it here with floati cross unpair --root {QUOTED} --pair-id {PAIR} and pair again.")
         phrases = {
             "cross_transport_unreachable": "nothing answered at its address",
             "cross_transport_ssh_failed": "the SSH connection failed",

@@ -106,11 +106,9 @@ def waiter_repair_remedy(source: Path | str | None = None) -> str:
     """Rebuild and bind a new waiter generation; never update a digest directory."""
     codex_home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
     if not (codex_home / 'bin' / 'codex-fleet-bus').is_file():
-        # DRAFT-OPUS 2026-12-23: an install without the gateway renews its waiter natively.
-        return ('renew the Codex waiter with your current Floati: floati hook install --harness codex --prepare-only'
-                f' --root <fleet> --hooks {shlex.quote(str(codex_home / "hooks.json"))}'
-                ' --destination <waiter folder> --hook-timeout-seconds 1800'
-                ' --acknowledge-stop-hook-change <pair that a refusal names>; then relaunch the Codex session')
+        # OPUS-RULED 2026-12-26
+        return ("Run " + shlex.join(["floati", "doctor", "--codex-hooks", str(codex_home / "hooks.json")])
+                + " with your current Floati. Review the hook renewal command it prints, then relaunch Codex.")
     checkout = '<checkout>' if source is None else shlex.quote(str(source))
     return (f'floati update --source {checkout} --destination <governed-install-root>'
             ' --profile-registry <registry> --fleet-profile <profile>; then run'

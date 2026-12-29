@@ -138,6 +138,20 @@ def prove_launchd_stop(ask, bootout, pid_alive) -> StopProof:
     return StopProof(last == 113 and not alive, first, last, last_pid, tuple(seen), alive, first == 113)
 
 
+def start_preview(manager):
+    """Only an explicit start of an owned job can attempt Codex repair."""
+    try:
+        return manager.preview()
+    except ProtocolRefusal as exc:
+        if manager.coordinate.harness != "codex" or exc.code != "wake_daemon_executable_invalid":
+            raise
+    from .codex_binding_repair import repair_codex_binding
+
+    manager._validate_installed(manager._job_preview())
+    repair_codex_binding(manager.coordinate)
+    return manager.preview()
+
+
 def revocable_consent(ledger, coordinate, job_file: Path) -> Dict[str, object]:
     """The consent a revoke works on: the active one, or the withdrawn one whose job file is still here.
 
@@ -264,6 +278,16 @@ class LaunchAgentManager:
                 "wake_daemon_adapter_digest_mismatch",
                 "LaunchAgent consent and adapter binding disagree",
             )
+        return self._job_preview(consent, binding)
+
+    def _job_preview(self, consent=None, binding=None) -> Dict[str, object]:
+        # The exact installed bytes and consent identify the job. Shutdown
+        # never grants execution and does not depend on a live adapter.
+        if consent is None:
+            consent = self.consent.require_active(self.coordinate)
+        if binding is None:
+            from .wake_daemon_contract import observed_binding
+            binding = observed_binding(self.coordinate)
         logs = self.root.resolve_relative(
             Path("state/wake-daemon/logs") / self.coordinate.digest
         )
@@ -350,15 +374,23 @@ class LaunchAgentManager:
         return self._artifact(preview, "installed", None, receipt)
 
     def start(self) -> Dict[str, object]:
-        preview = self.preview()
+        preview = start_preview(self)
         self._validate_installed(preview)
-        bootstrap = self._launchctl(
-            ("/bin/launchctl", "bootstrap", self.domain, str(self.plist_path))
-        )
-        if bootstrap.returncode != 0:
+        loaded = self._launchctl(("/bin/launchctl", "print", f"{self.domain}/{self.label}"))
+        if loaded.returncode == 113:
+            bootstrap = self._launchctl(
+                ("/bin/launchctl", "bootstrap", self.domain, str(self.plist_path))
+            )
+            if bootstrap.returncode != 0:
+                raise ProtocolRefusal(
+                    "wake_daemon_supervisor_start_failed",
+                    "launchctl bootstrap refused the exact user LaunchAgent",
+                )
+        elif loaded.returncode != 0:
+            # OPUS-RULED 2026-12-26
             raise ProtocolRefusal(
                 "wake_daemon_supervisor_start_failed",
-                "launchctl bootstrap refused the exact user LaunchAgent",
+                "launchctl could not determine whether this job is loaded",
             )
         kickstart = self._launchctl(
             ("/bin/launchctl", "kickstart", f"{self.domain}/{self.label}")
@@ -374,7 +406,7 @@ class LaunchAgentManager:
         return self._artifact(preview, "running", None, receipt)
 
     def status(self) -> Dict[str, object]:
-        preview = self.preview()
+        preview = self._job_preview()
         self._validate_installed(preview)
         observed = self.observe(loaded="stopped")
         if observed == "running":
@@ -409,7 +441,7 @@ class LaunchAgentManager:
         # under a clean exit; and a stop of a daemon that is not running
         # says so by name.
         if preview is None:
-            preview = self.preview()
+            preview = self._job_preview()
         self._validate_installed(preview)
         target = f"{self.domain}/{self.label}"
         stop = prove_launchd_stop(
@@ -453,7 +485,7 @@ class LaunchAgentManager:
         return self._artifact(preview, state, reason, receipt, observation=observation)
 
     def remove(self, *, expected_plist_digest: Optional[str] = None) -> Dict[str, object]:
-        preview = self.preview()
+        preview = self._job_preview()
         expected = (
             str(preview["plist_digest"])
             if expected_plist_digest is None
@@ -474,11 +506,9 @@ class LaunchAgentManager:
     def revoke(self, *, idempotency_key: str) -> Dict[str, object]:
         consent = revocable_consent(self.consent, self.coordinate, self.plist_path)
         withdrawn = consent["state"] == "revoked"
-        try:
-            AdapterBindingStore(self.root).read(self.coordinate)
-        except ProtocolRefusal as exc:
-            if exc.code != "wake_daemon_binding_absent":
-                raise
+        # Preserve the existing unbound case. Contents never authorize shutdown.
+        binding = AdapterBindingStore(self.root).path(self.coordinate)
+        if binding.is_symlink() or not binding.is_file():
             reason = (
                 "wake_daemon_unbound_plist_preserved"
                 if self.plist_path.exists() or self.plist_path.is_symlink()
@@ -511,7 +541,7 @@ class LaunchAgentManager:
                 "receipt": receipt,
                 "consent_receipt": revoked,
             }
-        preview = self.preview(consent)
+        preview = self._job_preview(consent)
         process_state = "unknown"
         process_reason: Optional[str] = "wake_daemon_process_unknown"
         stopped = None
@@ -657,7 +687,9 @@ class LaunchAgentManager:
     ) -> Dict[str, object]:
         binding = preview["binding"]
         consent = preview["consent"]
-        if not isinstance(binding, dict) or not isinstance(consent, dict):
+        if not isinstance(consent, dict) or (
+            binding is None and event in {"installed", "started"}
+        ):
             raise ProtocolRefusal(
                 "wake_daemon_supervisor_preview_invalid",
                 "LaunchAgent preview lacks binding or consent testimony",
@@ -670,9 +702,9 @@ class LaunchAgentManager:
             event=event,
             state=state,
             reason_code=reason_code,
-            adapter_digest=str(binding["adapter_digest"]),
+            adapter_digest=str(consent["adapter_digest"]),
             plist_digest=str(preview["plist_digest"]),
-            session_digest=str(binding["session_digest"]),
+            session_digest=None if binding is None else str(binding["session_digest"]),
             predecessor_receipt_id=None if prior is None else str(prior["id"]),
             idempotency_key=f"launchd-{event}-{uuid7_hex()}",
         )

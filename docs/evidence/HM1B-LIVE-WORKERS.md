@@ -65,7 +65,7 @@ unrelated responses and notifications, and completes one real local file
 mutation. The runner then records
 `claim → spawn → drive → bind_artifact → complete`, retains the workspace,
 commits only regular in-workspace files, and binds every path to the exact
-local commit SHA. `.slipway/transcript.jsonl` and app-server stderr remain
+local commit SHA. `.<retired>/transcript.jsonl` and app-server stderr remain
 untracked pointers inside the retained workspace and never enter bus records.
 
 Focused tests distinguish failed turns, malformed envelopes, missing and
@@ -146,7 +146,7 @@ repository `local/work-019fba52a0f77de6a5d41c0a0080b359`, document
 `PROOF.txt`, and commit `746dc783b96f75b586fa77ab9bd1aa90fe730af8`.
 Independent verification observed commit type `commit`, exact tree
 `PROOF.txt`, exact content `FLOATI live worker proof`, and empty
-`git status --porcelain`. The parent, workspace, and `.slipway` directories
+`git status --porcelain`. The parent, workspace, and `.<retired>` directories
 were mode `0700`; transcript and stderr pointers were mode `0600` and remained
 untracked. An exact post-run process query found no
 `/opt/homebrew/bin/codex app-server --stdio` process. Phase A real-provider

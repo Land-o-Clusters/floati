@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import uuid
 
 from . import jsonl, send_prefix
 from .errors import IntegrityFailure, ProtocolRefusal
@@ -18,6 +19,12 @@ from .records import WAKE_HOLD_KINDS
 
 ACK_KINDS = frozenset({"ack_receipt"})
 CACHE_NAME_PREFIX = ".cursor-prefix-"
+
+
+def _large_batch(rows):
+    # Each indexed item stores a copy of its entire receipt, as well as
+    # intermediate summary paths. Bound that work in cursor transactions.
+    return any(len(row["item_ids"]) >= send_prefix.CURSOR_BATCH_ITEMS for row in rows)
 
 
 def _retry_key(session, item_ids):
@@ -32,25 +39,57 @@ class _CursorPrefix(KeyPrefix):
             cache_name=CACHE_NAME_PREFIX + hashlib.sha256(relative.as_posix().encode()).hexdigest(),
             format=name, folds={"mail": 1}, read_only=read_only)
         self.binding["relative"] = relative.as_posix()
+        self._local_entries = None
 
-    def rebuild(self):
+    def rebuild(self, *, persist=False):
         before = send_prefix._identity(self.path)
-        jsonl._read_path_records(self.path, self.root.tenant_id, self.kinds)
+        original = jsonl._read_path_records(self.path, self.root.tenant_id, self.kinds)
         data = self.path.read_bytes() if before is not None else b""
         if before != send_prefix._identity(self.path) or len(data) != (0 if before is None else before[4]):
             raise IntegrityFailure("ledger_identity_changed_during_read", "cursor ledger changed during validation")
         rows = jsonl._decode_path_records(self.path, self.root.tenant_id, self.kinds, data)
-        entries = self.entries(rows)
+        # Large receipts are cheaper to join straight from the native ledger.
+        # Keep all membership, order and retry checks. Only the disposable
+        # on-disk maps and their health summaries are optional. Never publish
+        # an ACK bank that depends on a transaction-local delivery map.
+        if original != rows:
+            raise IntegrityFailure("ledger_identity_changed_during_read", "cursor ledger changed during validation")
+        local = not persist and (_large_batch(rows) or
+            (isinstance(self, AckPrefix) and self.delivery._local_entries is not None))
+        entries = self.entries(rows, summaries=not local)
         if before != send_prefix._identity(self.path):
             raise IntegrityFailure("ledger_identity_changed_during_read", "cursor ledger changed during validation")
         self.check_sources()
+        if local:
+            self._local_entries = entries
+            # A fresh generation prevents a persisted ACK checkpoint from
+            # ever authenticating against a different delivery observation.
+            self.payload = {"identity": before, "count": len(rows), "generation": uuid.uuid4().hex}
+            return
+        self._local_entries = None
         self.rebuild_entries(rows, entries, before, data)
         from .doctor_mail_cache import refresh
         refresh(self, rows)
 
+    def _assert_current(self):
+        if self._local_entries is None:
+            return super()._assert_current()
+        if self.payload["identity"] != send_prefix._identity(self.path):
+            raise send_prefix.CacheMiss()
+
+    def get(self, domain, value):
+        if self._local_entries is None:
+            return super().get(domain, value)
+        self._assert_current()
+        return self._local_entries.get(send_prefix._key(domain, value))
+
     def appended(self, batch, encoded, identity):
         from .doctor_mail_cache import refresh
 
+        # Called after the durable append. Its new identity already invalidates
+        # any prior checkpoint. The next reader must certify the complete join.
+        if self._local_entries is not None or _large_batch(batch):
+            return
         previous = self.payload.copy()
         super().appended(batch, encoded, identity)
         refresh(self, batch, previous=previous)
@@ -184,7 +223,7 @@ class AckPrefix(_CursorPrefix):
                 for row in rows)
         return result
 
-    def entries(self, rows):
+    def entries(self, rows, *, summaries=True):
         self.validate_rows(rows)
         entries = {send_prefix._key("id", row["id"]): row for row in rows}
         for row in rows:
@@ -196,7 +235,7 @@ class AckPrefix(_CursorPrefix):
                 # order. Historical consumption retains the full native join.
                 entries.setdefault(send_prefix._key("message", item_id), row)
         entries[send_prefix._key("consumption", "complete")] = self._consumption_complete(rows)
-        return self._mail_entries(rows, entries)
+        return self._mail_entries(rows, entries) if summaries else entries
 
     def _advance(self, batch, encoded):
         self.validate_rows(batch)
@@ -259,7 +298,7 @@ class DeliveryPrefix(_CursorPrefix):
         if self.binding["events"] != _event_binding(self.root, self.proof):
             raise send_prefix.CacheMiss()
 
-    def entries(self, rows):
+    def entries(self, rows, *, summaries=True):
         wanted = sorted({item for row in rows for item in row["item_ids"]})
         events, _retracted, proof = send_prefix.event_references(self.root, wanted, previous=self.proof)
         if self.binding["events"] != _event_binding(self.root, proof):
@@ -271,7 +310,7 @@ class DeliveryPrefix(_CursorPrefix):
             if row["kind"] in {"delivery_receipt", "delivered_unpresented"}:
                 for item_id in row["item_ids"]:
                     entries.setdefault(send_prefix._key("delivered", item_id), row)
-        return self._mail_entries(rows, entries)
+        return self._mail_entries(rows, entries) if summaries else entries
 
     def _advance(self, batch, encoded):
         for row in batch:
@@ -594,7 +633,7 @@ def warm(root, node, *, worker_session_id=None):
                     prefix = factory()
                     # Fixture warming explicitly certifies the entire map,
                     # even when an old checkpoint has missing unselected nodes.
-                    prefix.rebuild()
+                    prefix.rebuild(persist=True)
                     result[name] = {"identity": prefix.payload["identity"],
                         "count": prefix.payload["count"], "head": prefix.payload["head"]}
                 except send_prefix._CACHE_ERRORS:

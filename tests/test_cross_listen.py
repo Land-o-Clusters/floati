@@ -353,12 +353,12 @@ class InstalledListenerTests(TestCase):
         free = peer.transport._unauthenticated
         with mock.patch("floati.cross_lan._PREFIX_SECONDS", 0.8):
             started = monotonic()
-            strangers = [self.silent(address) for _ in range(16)]
+            strangers = [self.silent(address) for _ in range(4)]
             deadline = monotonic() + 5
-            while free._value and monotonic() < deadline:
+            while free._value > 12 and monotonic() < deadline:
                 sleep(0.01)
-            self.assertEqual(0, free._value, "sixteen silent connections are held side by side")
-            # The seventeenth is turned away at once instead of waiting behind them.
+            self.assertEqual(12, free._value, "one address has only four places")
+            # The fifth is turned away at once instead of waiting behind them.
             self.assertLess(self.closed_after(self.silent(address), monotonic()), 0.5)
             for stream in strangers:
                 self.assertLess(self.closed_after(stream, started), 2)
@@ -366,6 +366,33 @@ class InstalledListenerTests(TestCase):
             while free._value != 16 and monotonic() < deadline:
                 sleep(0.01)
             self.assertEqual(16, free._value, "every place comes back")
+
+    def test_each_address_has_four_places_within_the_global_limit(self):
+        from floati.cross_lan import LanListener, LanTransport
+
+        transport = LanTransport(None, None)
+        listener = LanListener(transport, None, None, None, None)
+        entered = []
+
+        def visit(addresses):
+            if not addresses:
+                return
+            raw = mock.Mock()
+            raw.getpeername.return_value = (addresses[0], 1234)
+            def nested(*args):
+                entered.append(addresses[0])
+                visit(addresses[1:])
+            with mock.patch.object(transport, "_accept", side_effect=nested):
+                listener.authenticate(raw, 0, 1)
+
+        four = ["192.0.2.1"] * 4
+        visit(four + ["::ffff:192.0.2.1"])
+        self.assertEqual(four, entered)
+        entered.clear()
+        addresses = [f"192.0.2.{number}" for number in range(1, 6) for _ in range(4)]
+        visit(addresses)
+        self.assertEqual(addresses[:16], entered)
+        self.assertEqual({}, transport._pending_by_address)
 
     def test_every_ending_returns_its_place(self):
         peer, address, _, _ = self.serving()
@@ -404,8 +431,8 @@ class InstalledListenerTests(TestCase):
     def test_stopping_ends_every_unfinished_handshake_at_once(self):
         peer, address, stop, running = self.serving()
         started = monotonic()
-        strangers = [self.silent(address) for _ in range(5)]
-        while peer.transport._unauthenticated._value > 11 and monotonic() - started < 5:
+        strangers = [self.silent(address) for _ in range(4)]
+        while peer.transport._unauthenticated._value > 12 and monotonic() - started < 5:
             sleep(0.01)
         stopped = monotonic()
         stop.set()

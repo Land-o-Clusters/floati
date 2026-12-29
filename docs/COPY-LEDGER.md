@@ -162,7 +162,7 @@ permitted by `HM1_BRIEF.md`.
 | `cross.peer.dial.cross_transport_unreachable` | nothing answered at its address | peer ask/send result dial phrase |
 | `cross.peer.dial.other` | the connection could not be made | peer ask/send result dial phrase |
 | `cross.peer.dial.remedy` | Run the same command again once it can be reached. | peer ask/send result dial failure |
-| `cross.peer.dial.remedy.ended` | If it keeps failing, the pair may have been ended there. Then end it here with {command} and pair again. | peer ask/send result dial failure; OPUS-RULED 2026-12-23 |
+| `cross.peer.dial.remedy.ended` | If it keeps failing, run floati cross status --root ROOT on the other machine. If it still lists this pair as published, keep it and check the network. If not, end it here with floati cross unpair --root {root} --pair-id {pair} and pair again. | peer ask/send result dial failure; OPUS-RULED 2026-12-26 |
 | `cross.peer.fallback` | Floati cannot tell whether {label} received this message ({code}). | peer ask/send result for any unlisted code |
 | `cross.peer.frame` | The other machine sent something Floati could not accept, so it stopped. | peer ask/send result frame refusal |
 | `cross.peer.frame.remedy` | Run the same command again. If this repeats, floati cross status --root {root} shows the pair's state. | peer ask/send result frame refusal |

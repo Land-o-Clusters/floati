@@ -25,6 +25,7 @@ from .wake_daemon_contract import (
     DaemonLifecycleLedger,
 )
 from .wake_daemon_launchd import (
+    start_preview,
     StopProof, keep_unproven, revocable_consent, stop_for_removal, wait_for_stop_proof,
 )
 
@@ -321,6 +322,16 @@ class SystemdUserUnitManager:
                 "wake_daemon_adapter_digest_mismatch",
                 "systemd user unit consent and adapter binding disagree",
             )
+        return self._job_preview(consent, binding)
+
+    def _job_preview(self, consent=None, binding=None) -> Dict[str, object]:
+        # The exact installed bytes and consent identify the job. Shutdown
+        # never grants execution and does not depend on a live adapter.
+        if consent is None:
+            consent = self.consent.require_active(self.coordinate)
+        if binding is None:
+            from .wake_daemon_contract import observed_binding
+            binding = observed_binding(self.coordinate)
         logs = self.root.resolve_relative(
             Path("state/wake-daemon/logs") / self.coordinate.digest
         )
@@ -450,7 +461,7 @@ class SystemdUserUnitManager:
         return self._artifact(preview, "installed", None, receipt)
 
     def start(self) -> Dict[str, object]:
-        preview = self.preview()
+        preview = start_preview(self)
         self._validate_installed(preview)
         executable = self._resolve_systemctl_executable()
         reload = self._systemctl((executable, "--user", "daemon-reload"))
@@ -473,7 +484,7 @@ class SystemdUserUnitManager:
         return self._artifact(preview, "running", None, receipt)
 
     def status(self) -> Dict[str, object]:
-        preview = self.preview()
+        preview = self._job_preview()
         self._validate_installed(preview)
         observed = self.observe()
         if observed == "running":
@@ -501,7 +512,7 @@ class SystemdUserUnitManager:
         # `unknown` under a clean exit; a stop of a daemon that is not
         # running says so by name.
         if preview is None:
-            preview = self.preview()
+            preview = self._job_preview()
         self._validate_installed(preview)
         executable = self._resolve_systemctl_executable()
 
@@ -555,7 +566,7 @@ class SystemdUserUnitManager:
         return self._artifact(preview, state, reason, receipt, observation=observation)
 
     def remove(self, *, expected_plist_digest: Optional[str] = None) -> Dict[str, object]:
-        preview = self.preview()
+        preview = self._job_preview()
         expected = (
             str(preview["plist_digest"])
             if expected_plist_digest is None
@@ -576,11 +587,9 @@ class SystemdUserUnitManager:
     def revoke(self, *, idempotency_key: str) -> Dict[str, object]:
         consent = revocable_consent(self.consent, self.coordinate, self.unit_path)
         withdrawn = consent["state"] == "revoked"
-        try:
-            AdapterBindingStore(self.root).read(self.coordinate)
-        except ProtocolRefusal as exc:
-            if exc.code != "wake_daemon_binding_absent":
-                raise
+        # Preserve the existing unbound case. Contents never authorize shutdown.
+        binding = AdapterBindingStore(self.root).path(self.coordinate)
+        if binding.is_symlink() or not binding.is_file():
             reason = (
                 "wake_daemon_unbound_plist_preserved"
                 if self.unit_path.exists() or self.unit_path.is_symlink()
@@ -613,7 +622,7 @@ class SystemdUserUnitManager:
                 "receipt": receipt,
                 "consent_receipt": revoked,
             }
-        preview = self.preview(consent)
+        preview = self._job_preview(consent)
         process_state = "unknown"
         process_reason: Optional[str] = "wake_daemon_process_unknown"
         stopped = None
@@ -804,7 +813,9 @@ class SystemdUserUnitManager:
     ) -> Dict[str, object]:
         binding = preview["binding"]
         consent = preview["consent"]
-        if not isinstance(binding, dict) or not isinstance(consent, dict):
+        if not isinstance(consent, dict) or (
+            binding is None and event in {"installed", "started"}
+        ):
             raise ProtocolRefusal(
                 "wake_daemon_supervisor_preview_invalid",
                 "systemd user unit preview lacks binding or consent testimony",
@@ -817,9 +828,9 @@ class SystemdUserUnitManager:
             event=event,
             state=state,
             reason_code=reason_code,
-            adapter_digest=str(binding["adapter_digest"]),
+            adapter_digest=str(consent["adapter_digest"]),
             plist_digest=str(preview["plist_digest"]),
-            session_digest=str(binding["session_digest"]),
+            session_digest=None if binding is None else str(binding["session_digest"]),
             predecessor_receipt_id=None if prior is None else str(prior["id"]),
             idempotency_key=f"systemd-{event}-{uuid7_hex()}",
         )

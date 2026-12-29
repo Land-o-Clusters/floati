@@ -194,6 +194,8 @@ def _check_bus_root(explicit_root, findings):
         ))
         for node, *_ in _roster(records):
             findings.extend(_session_findings(root, node))
+    from .doctor import project_wake_daemon_health
+    findings.extend(project_wake_daemon_health(root, currency_current=True))
     findings.extend(project_claude_installed_hook_findings(root))
     return str(root.path)
 
@@ -261,6 +263,10 @@ def _check_home_and_hooks(codex_hooks, codex_config, findings):
             else "The Codex Stop hook is present and unarmed.",
             row["hook_trust_remediation"],
         )
+        from .doctor import waiter_runtime_finding
+        runtime = waiter_runtime_finding(hooks, row)
+        if runtime is not None:
+            findings.append(runtime)
         finding.update(row)
         findings.append(finding)
 

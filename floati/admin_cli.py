@@ -1440,8 +1440,17 @@ def _wake_daemon_status(args: argparse.Namespace) -> HandlerResult:
                 said = WAKE_DAEMON_STILL_RUNNING_DISPLAY if observed == "running" else WAKE_DAEMON_MAYBE_RUNNING_DISPLAY
                 artifact.update(plist_path=str(manager.plist_path), remedy=command, display=said.format(command=command))
         return "ok", artifact, OK
+    from .wake_daemon_contract import binding_problem
+
     artifact = _wake_daemon_manager(coordinate).status()
     artifact["display"] = _wake_daemon_display(artifact)
+    problem = binding_problem(coordinate)
+    if problem is not None:
+        remedy = getattr(problem, "remedy", None)
+        if not isinstance(remedy, str):
+            remedy = daemon_command("stop", coordinate)
+        artifact.update(reason_code=problem.code, remedy=remedy,
+                        display=f"{artifact['display']} {problem.detail} {remedy}")
     return "ok", artifact, OK
 
 
@@ -1516,11 +1525,34 @@ def _startup_retire_recorded_with_prefix_predecessor(
 
 
 def _wake_daemon_serve(args: argparse.Namespace) -> HandlerResult:
-    from .wake_daemon import WakeDaemon
+    from .errors import ProtocolRefusal
+    from .wake_daemon import terminal_serve_refusal
+
+    try:
+        return _serve_supervised(args)
+    except ProtocolRefusal as exc:
+        if not terminal_serve_refusal(exc):
+            raise
+        # No validated ledger may exist at startup. Leave the reason on
+        # the supervisor stream without creating a root or granting consent.
+        return "ok", {"schema_version": 0, "state": "stopped", "reason_code": exc.code}, OK
+
+
+def _serve_supervised(args: argparse.Namespace) -> HandlerResult:
+    from .wake_daemon import WakeDaemon, maintain_supervisor_logs
+    from .errors import ProtocolRefusal
     from .wake_daemon_adapters import wake_adapter_for
     from .wake_daemon_contract import DaemonConsentLedger, DaemonLifecycleLedger
 
     coordinate = _wake_daemon_coordinate(args)
+    # A fault before the first poll can otherwise grow both supervisor
+    # streams on every restart. Use the same receipted rotation as serve.
+    try:
+        maintain_supervisor_logs(coordinate.root, coordinate.digest, startup=True)
+    except (ProtocolRefusal, OSError):
+        # Do not mask the startup outcome. A running job reports rotation
+        # failures through its existing held-refusal path.
+        pass
     consent = DaemonConsentLedger(coordinate.root).require_active(coordinate)
     if consent["activation_epoch"] != args.activation_epoch:
         # WD-2 (P4): a supervisor whose activation epoch moved is retired,
@@ -1582,7 +1614,7 @@ def _wake_daemon_serve(args: argparse.Namespace) -> HandlerResult:
                 zcode_node_executable=args.zcode_node_executable,
                 zcode_entry_executable=args.zcode_entry_executable,
             ),
-        ).serve(stop.is_set)
+        ).serve(stop.is_set, sleep=stop.wait)
     finally:
         signal.signal(signal.SIGTERM, previous)
     return "ok", {"schema_version": 0, "state": "stopped"}, OK

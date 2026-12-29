@@ -31,6 +31,12 @@ _FORMAT = "send-prefix-v5"
 _GENERATION = re.compile(r"[0-9a-f]{32}\Z")
 _EMPTY_HEAD = hashlib.sha256(b"floati-send-prefix-v1\0").hexdigest()
 CACHE_NAME = ".send-prefix"
+CURSOR_BATCH_ITEMS = 32
+
+
+def dense_selection(items, frames):
+    """Prefer one native pass to random lookups for at least a quarter of the ledger."""
+    return items >= CURSOR_BATCH_ITEMS and items * 4 >= frames
 
 
 class CacheMiss(Exception):
@@ -646,6 +652,20 @@ def event_references(root, item_ids, *, previous=None, physical_order=False, opt
             lock, exclusive=True, relative=coordinate):
         prefix = _prior_prefix(root, EVENT_KINDS, "", None, previous)
         prefix = prefix or open_prefix(root, EVENT_KINDS, revision=revision)
+        # Dense cursor batches otherwise walk two trie paths per item at
+        # every transaction boundary. Validate one complete locked cut and
+        # still return the caller's exact order and the current generation.
+        if (prefix is not None and not physical_order and isinstance(item_ids, (list, tuple))
+                and dense_selection(len(item_ids), prefix.payload["count"])):
+            rows = jsonl._read_path_records(path, root.tenant_id, EVENT_KINDS, unrecognized={})
+            validate_event_records(rows)
+            if _identity(path) != prefix.payload["identity"]:
+                raise IntegrityFailure("ledger_identity_changed_during_read",
+                    "events.jsonl changed during prefix validation")
+            messages = {row["id"]: row for row in rows if row["kind"] == "message_envelope"}
+            retracted = {row["retracted_message_id"] for row in rows if row["kind"] == "message_retracted"}
+            return ([messages[item] for item in item_ids if item in messages],
+                retracted.intersection(item_ids), _SelectedRows([], prefix, "", None))
         for attempt in range(2):
             if prefix is None:
                 break

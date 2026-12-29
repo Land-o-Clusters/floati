@@ -332,7 +332,7 @@ class ReleaseSpellingCheckTests(unittest.TestCase):
         readme = root / "README.md"
         changelog = root / "CHANGELOG.md"
         dated_notes = changelog.read_text(encoding="utf-8")
-        public_link = "[Receipt](https://github.com/Land-o-Clusters/floati/issues/14)\n"
+        public_link = "[Issues](https://github.com/Land-o-Clusters/floati/issues)\n"
         readme.write_text(public_link, encoding="utf-8")
         self.assertEqual([], check_release(root))
         for document, link in (
